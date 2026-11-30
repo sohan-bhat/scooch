@@ -28,7 +28,11 @@ pub fn background(arguments: &[String]) -> bool {
 }
 
 pub fn starts(background: bool, on: bool, tray: bool) -> bool {
-    !background || (on && tray)
+    !background || (on && tray && here())
+}
+
+pub fn here() -> bool {
+    !cfg!(target_os = "macos")
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -75,6 +79,10 @@ pub fn made<R: Runtime>(app: &AppHandle<R>) -> bool {
 }
 
 pub fn make<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    if !here() {
+        eprintln!("scooch-app the menu bar icon lives in the background program, so the window comes alone");
+        return Ok(());
+    }
     let open = MenuItem::with_id(app, OPEN, words("tray.open"), true, None::<&str>)?;
     let on = CheckMenuItem::with_id(app, ON, words("tray.on"), true, facade::is_on(), None::<&str>)?;
     let quit = MenuItem::with_id(app, QUIT, words("tray.quit"), true, None::<&str>)?;
@@ -255,10 +263,19 @@ mod tests {
 
     #[test]
     fn a_background_start_needs_scooch_on_and_a_tray() {
-        assert!(starts(true, true, true));
+        assert_eq!(starts(true, true, true), here());
         assert!(!starts(true, false, true));
         assert!(!starts(true, true, false));
         assert!(starts(false, false, false));
+    }
+
+    #[test]
+    fn on_macos_the_window_comes_alone_and_a_background_start_ends() {
+        assert_eq!(here(), cfg!(not(target_os = "macos")));
+        if cfg!(target_os = "macos") {
+            assert!(!starts(true, true, true));
+            assert!(starts(false, true, true));
+        }
     }
 
     #[test]
