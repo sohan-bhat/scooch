@@ -285,6 +285,7 @@ enum Peer {
 
 pub struct Helper {
     peer: Peer,
+    hushed: Arc<std::sync::atomic::AtomicBool>,
     input: Option<Pipe>,
     replies: mpsc::Receiver<(Instant, Reply)>,
     #[cfg(windows)]
@@ -350,13 +351,20 @@ impl Helper {
         let (commands, heard) = pipe()?;
         let (replies, said) = pipe()?;
         let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hushed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let out: helper::Out = Arc::new(std::sync::Mutex::new(Box::new(replies)));
-        crate::platform::macos::host::start(Box::new(heard), out, ended.clone());
-        Self::connect(Peer::Inner(ended), (said, Some(commands)), std::process::id(), launched, watch)
+        crate::platform::macos::host::start(Box::new(heard), out, (ended.clone(), hushed.clone()));
+        Self::connect_hushed(Peer::Inner(ended), (said, Some(commands)), std::process::id(), launched, watch, hushed)
     }
 
-    fn connect(peer: Peer, (output, input): (impl std::io::Read + Send + 'static, Option<impl Write + Send + 'static>), pid: u32, launched: Instant, watch: Option<Watch>, #[cfg(windows)] guard: Option<job::Guard>) -> Result<Helper> {
+    fn connect(peer: Peer, ends: (impl std::io::Read + Send + 'static, Option<impl Write + Send + 'static>), pid: u32, launched: Instant, watch: Option<Watch>, #[cfg(windows)] guard: Option<job::Guard>) -> Result<Helper> {
+        Self::connect_hushed(peer, ends, pid, launched, watch, Arc::new(std::sync::atomic::AtomicBool::new(false)), #[cfg(windows)] guard)
+    }
+
+    fn connect_hushed(peer: Peer, (output, input): (impl std::io::Read + Send + 'static, Option<impl Write + Send + 'static>), pid: u32, launched: Instant, watch: Option<Watch>, hushed: Arc<std::sync::atomic::AtomicBool>, #[cfg(windows)] guard: Option<job::Guard>) -> Result<Helper> {
         let (sender, replies) = mpsc::channel();
+        let quiet = hushed.clone();
+        let watch = watch.map(|watch| -> Watch { Box::new(move |reply: Option<&Reply>| if !quiet.load(std::sync::atomic::Ordering::SeqCst) { watch(reply) }) });
         std::thread::Builder::new().name("scooch-live-replies".into()).spawn(move || {
             for text in BufReader::new(output).lines() {
                 let Ok(text) = text else { break };
@@ -376,6 +384,7 @@ impl Helper {
         let input = input.map(Pipe::new).transpose()?;
         let mut helper = Helper {
             peer,
+            hushed,
             input,
             replies,
             #[cfg(windows)]
@@ -570,6 +579,7 @@ impl Helper {
 
 impl Drop for Helper {
     fn drop(&mut self) {
+        self.hushed.store(true, std::sync::atomic::Ordering::SeqCst);
         if self.input.is_some() {
             let _ = self.send(&Command::Quit);
         }

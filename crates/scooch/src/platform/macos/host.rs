@@ -209,20 +209,30 @@ thread_local! {
 static POSTED: AtomicBool = AtomicBool::new(false);
 static INSIDE: AtomicBool = AtomicBool::new(false);
 
-pub fn start(input: Box<dyn Read + Send>, out: helper::Out, ended: Arc<AtomicBool>) {
-    let job: Box<dyn FnOnce() + Send> = Box::new(move || host(input, out, ended));
+pub fn start(input: Box<dyn Read + Send>, out: helper::Out, (ended, gone): (Arc<AtomicBool>, Arc<AtomicBool>)) {
+    let waiting = gone.clone();
+    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+        if gone.load(Ordering::SeqCst) {
+            ended.store(true, Ordering::SeqCst);
+            return;
+        }
+        host(input, out, ended);
+    });
     let context = Box::into_raw(Box::new(job)) as usize;
-    if std::env::var_os(crate::live::SLOW_HELLO).is_none() {
-        return post_job(context);
-    }
-    let late = std::thread::Builder::new().name("scooch-live-late".into()).spawn(move || {
-        helper::slow_hello();
+    let Some(late) = helper::hello_lag() else { return post_job(context) };
+    let delayed = std::thread::Builder::new().name("scooch-live-late".into()).spawn(move || {
+        let begun = Instant::now();
+        while begun.elapsed() < late && !waiting.load(Ordering::SeqCst) {
+            std::thread::sleep(LATE_STEP);
+        }
         post_job(context);
     });
-    if late.is_err() {
+    if delayed.is_err() {
         post_job(context);
     }
 }
+
+const LATE_STEP: Duration = Duration::from_millis(20);
 
 fn post_job(context: usize) {
     unsafe { sys::dispatch_async_f(sys::main_queue(), context as *mut c_void, run_job) };

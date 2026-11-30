@@ -41,7 +41,7 @@ pub fn main() -> ExitCode {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-pub use running::{begin, serve, slow_hello, Build, Platform, Served, Ticks};
+pub use running::{begin, hello_lag, serve, Build, Platform, Served, Ticks};
 
 #[cfg(any(windows, target_os = "macos"))]
 mod running {
@@ -1612,9 +1612,13 @@ mod running {
         }
     }
 
+    pub fn hello_lag() -> Option<Duration> {
+        std::env::var(crate::live::SLOW_HELLO).ok().and_then(|value| value.parse::<u64>().ok()).map(|ms| Duration::from_millis(ms.min(10_000)))
+    }
+
     pub fn slow_hello() {
-        if let Some(ms) = std::env::var(crate::live::SLOW_HELLO).ok().and_then(|value| value.parse::<u64>().ok()) {
-            std::thread::sleep(Duration::from_millis(ms.min(10_000)));
+        if let Some(lag) = hello_lag() {
+            std::thread::sleep(lag);
         }
     }
 
