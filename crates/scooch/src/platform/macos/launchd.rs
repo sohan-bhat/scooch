@@ -43,7 +43,7 @@ pub fn plist(exe: &Path, data: &Path, home: Option<&Path>, trace: bool) -> Strin
 		<false/>
 	</dict>
 	<key>ProcessType</key>
-	<string>Standard</string>
+	<string>Interactive</string>
 {environment}	<key>StandardErrorPath</key>
 	<string>{log}</string>
 </dict>
@@ -188,7 +188,7 @@ mod tests {
         assert!(text.contains("<string>/opt/bin/scooch</string>\n\t\t<string>watch</string>"));
         assert!(text.contains("<key>RunAtLoad</key>\n\t<true/>"));
         assert!(text.contains("<key>SuccessfulExit</key>\n\t\t<false/>"));
-        assert!(text.contains("<key>ProcessType</key>\n\t<string>Standard</string>"));
+        assert!(text.contains("<key>ProcessType</key>\n\t<string>Interactive</string>"));
         assert!(text.contains(&format!("<string>{LABEL}</string>")));
         assert!(!text.contains("SCOOCH_HOME"));
     }

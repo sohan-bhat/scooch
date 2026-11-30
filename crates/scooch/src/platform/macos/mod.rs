@@ -2,6 +2,7 @@ pub mod finder;
 pub mod host;
 pub mod launchd;
 pub mod layer;
+pub mod menu;
 pub mod picture;
 pub mod spaces;
 pub mod store;
@@ -63,11 +64,28 @@ pub fn on_main<T: Send>(work: impl FnOnce(MainThreadMarker) -> T + Send) -> T {
     result.expect("the main thread ran the work")
 }
 
+pub fn on_main_later(work: impl FnOnce(MainThreadMarker) + Send + 'static) {
+    let job: Box<dyn FnOnce(MainThreadMarker) + Send> = Box::new(work);
+    let context = Box::into_raw(Box::new(job));
+    unsafe { sys::dispatch_async_f(sys::main_queue(), context.cast(), later) };
+}
+
+extern "C" fn later(context: *mut c_void) {
+    let job = unsafe { Box::from_raw(context as *mut Box<dyn FnOnce(MainThreadMarker) + Send>) };
+    if let Some(marker) = MainThreadMarker::new() {
+        autoreleasepool(|_| job(marker));
+    }
+}
+
 fn trampoline<F: FnMut()>(_: &F) -> sys::Work {
     extern "C" fn call<F: FnMut()>(context: *mut c_void) {
         unsafe { (*(context as *mut F))() }
     }
     call::<F>
+}
+
+pub fn hurry() {
+    unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0) };
 }
 
 pub struct Busy(objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2::runtime::NSObjectProtocol>>);

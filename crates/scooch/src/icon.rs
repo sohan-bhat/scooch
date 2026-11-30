@@ -68,8 +68,34 @@ fn once(flag: &AtomicBool) -> bool {
 }
 
 pub fn after_first_tick(store: &Store) {
+    if cfg!(target_os = "macos") {
+        return;
+    }
     let store = store.clone();
     beside(&STARTED, move || show(&store.load(), &store.log_file()));
+}
+
+pub fn outer_app(program: &Path) -> Option<PathBuf> {
+    found(program, None, Layout::Macos).and_then(|app| app.ancestors().nth(3).map(Path::to_path_buf))
+}
+
+#[cfg(target_os = "macos")]
+static MENU: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn menu_wanted(state: &State, custom_home: bool, forced: bool) -> bool {
+    state.on && (!custom_home || forced)
+}
+
+#[cfg(target_os = "macos")]
+pub fn follow_menu(store: &Store) {
+    use crate::platform::macos::{menu, on_main_later};
+    let custom = std::env::var_os("SCOOCH_HOME").is_some_and(|value| !value.is_empty());
+    let wanted = menu_wanted(&store.load(), custom, menu::forced());
+    let seen = if wanted { 2 } else { 1 };
+    if MENU.swap(seen, Ordering::SeqCst) == seen {
+        return;
+    }
+    on_main_later(move |marker| if wanted { menu::show(marker) } else { menu::hide(marker) });
 }
 
 fn beside(flag: &AtomicBool, work: impl FnOnce() + Send + 'static) -> Option<std::thread::JoinHandle<()>> {
