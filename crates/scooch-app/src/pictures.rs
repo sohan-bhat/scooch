@@ -338,6 +338,21 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    #[test]
+    fn a_picture_that_is_gone_or_no_picture_fails_without_ending_the_window() {
+        let folder = std::env::temp_dir().join(format!("scooch-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let notes = folder.join("notes.jpg");
+        std::fs::write(&notes, b"not a picture").unwrap();
+        let gone = quick::fitted(&folder.join("gone.jpg"), 224, 140);
+        let broken = quick::fitted(&notes, 224, 140);
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(gone.is_err());
+        assert!(broken.is_err());
+    }
+
+    #[cfg(target_os = "macos")]
     fn jpeg_size(bytes: &[u8]) -> (u32, u32) {
         let mut at = 2;
         while at + 9 < bytes.len() {
@@ -454,7 +469,7 @@ mod quick {
 
     impl Owned {
         fn new(raw: Ref) -> Option<Owned> {
-            (!raw.is_null()).then_some(Owned(raw))
+            (!raw.is_null()).then(|| Owned(raw))
         }
     }
 
