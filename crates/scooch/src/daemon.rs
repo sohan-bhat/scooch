@@ -1321,7 +1321,8 @@ impl Daemon {
                 glider.clear(&screen.id);
             }
             entry.placed = Some(placed);
-            trail.skip("kept", "the placement already fits the icons, so the picture stays");
+            let detail = if scooch_core::on_subject(&analysis, scene, &placement) { "no move in reach clears the icons of the subject, so the picture stays" } else { "the placement already fits the icons, so the picture stays" };
+            trail.skip("kept", detail);
             self.tell(glider.as_deref_mut(), &trail);
             return Ok(Outcome::Kept);
         }
