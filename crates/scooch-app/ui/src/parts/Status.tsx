@@ -1,5 +1,5 @@
-import { Button } from '@/components/ui/button';
 import type { Problem, View } from '~/backend/types';
+import { Button } from '~/components/ui/button';
 import { copy, fill } from '~/lib/copy';
 
 export type Act = { label: string; run: () => void; busy?: boolean };
@@ -65,20 +65,19 @@ export function said(view: View, act: (problem: Problem) => void, pick: () => vo
 export function Status({ line, pill, quiet }: { line: string; pill: Act | null; quiet: Act | null }) {
   return (
     <div className="flex min-h-[64px] flex-wrap items-center gap-x-[16px] gap-y-[8px] px-[24px] py-[8px] cramped:min-h-[56px] cramped:px-[16px]">
-      <p key={line} role="status" aria-live="polite" className="line-in m-0 min-w-0 text-[1.125rem] leading-snug font-semibold text-paper cramped:text-base">
+      <p role="status" aria-live="polite" className="m-0 min-w-0 text-[1.125rem] leading-snug font-semibold text-paper cramped:text-base">
         {line}
       </p>
       {quiet && (
-        <Button variant="quiet" size="sm" onClick={quiet.busy ? undefined : quiet.run} aria-disabled={quiet.busy || undefined} className="h-auto min-h-[40px] shrink-0 px-[20px] py-[6px] aria-disabled:pointer-events-none cramped:min-h-[36px] cramped:px-[16px] cramped:text-[0.875rem]">
+        <Button variant="quiet" size="sm" onClick={quiet.busy ? undefined : quiet.run} aria-disabled={quiet.busy || undefined} className="min-h-[40px] shrink-0 px-[20px] py-[6px] aria-disabled:pointer-events-none cramped:min-h-[36px] cramped:px-[16px] cramped:text-[0.875rem]">
           {quiet.label}
         </Button>
       )}
       {pill && (
         <Button
-          size="md"
           onClick={pill.busy ? undefined : pill.run}
           aria-disabled={pill.busy || undefined}
-          className="ml-auto h-auto min-h-[48px] min-w-[136px] px-[24px] py-[8px] aria-disabled:pointer-events-none cramped:min-h-[40px] cramped:min-w-[112px] cramped:px-[20px] cramped:text-[0.9375rem]"
+          className="ml-auto min-h-[48px] min-w-[136px] px-[24px] py-[8px] aria-disabled:pointer-events-none cramped:min-h-[40px] cramped:min-w-[112px] cramped:px-[20px] cramped:text-[0.9375rem]"
         >
           {pill.label}
         </Button>
