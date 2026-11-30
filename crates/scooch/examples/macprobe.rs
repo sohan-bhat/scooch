@@ -1315,6 +1315,7 @@ mod probe {
         }
         let home = home.canonicalize().unwrap_or(home);
         std::env::set_var("SCOOCH_HOME", &home);
+        std::env::set_var(scooch::live::shelf::DISK, "1");
         let Ok(log) = fs::File::create(out.join("raw.log")) else {
             eprintln!("macprobe could not write its log, so check the disk.");
             return ExitCode::from(2);
@@ -4113,7 +4114,15 @@ mod probe {
     }
 
     fn helper_pids(p: &mut Probe) -> Vec<i32> {
-        p.tool("/usr/bin/pgrep", &["-f", "live-helper"]).out.lines().filter_map(|line| line.trim().parse().ok()).collect()
+        let apart: Vec<i32> = p.tool("/usr/bin/pgrep", &["-f", "live-helper"]).out.lines().filter_map(|line| line.trim().parse().ok()).collect();
+        match scooch_pid(p).filter(|_| apart.is_empty()) {
+            Some(daemon) if glide_inside(daemon) => vec![daemon],
+            _ => apart,
+        }
+    }
+
+    fn glide_inside(daemon: i32) -> bool {
+        threads(daemon).iter().any(|(_, name, _, _)| name == "scooch-live-protocol")
     }
 
     fn strong_ink(baseline: &Shot, field: &Shot, rect: &Rect, screen: &Screen) -> Vec<(usize, usize)> {
@@ -4506,7 +4515,8 @@ mod probe {
                 count = now;
                 since = Instant::now();
             }
-            let idle = since.elapsed() >= Duration::from_millis(1500) && scooch_pid(p).is_some_and(|pid| writer_threads(pid).is_empty()) && helpers_now().len() == helpers;
+            let alive = scooch_pid(p).filter(|pid| glide_inside(*pid)).map_or_else(|| helpers_now().len(), |_| 1);
+            let idle = since.elapsed() >= Duration::from_millis(1500) && scooch_pid(p).is_some_and(|pid| writer_threads(pid).is_empty()) && alive == helpers;
             if idle || started.elapsed() >= limit {
                 return (started.elapsed().as_millis(), idle);
             }
@@ -5302,8 +5312,10 @@ mod probe {
 
     fn restart_with_menu(p: &mut Probe) -> Result<bool> {
         std::env::set_var(MENU, "1");
+        std::env::remove_var(scooch::live::shelf::DISK);
         let restarted = restart_daemon(p, false);
         std::env::remove_var(MENU);
+        std::env::set_var(scooch::live::shelf::DISK, "1");
         restarted
     }
 
@@ -5872,9 +5884,13 @@ mod probe {
         drag(from, to);
         let home = p.home.clone();
         let opened = wait_until(Duration::from_secs(5), || new_lines(&fs::read_to_string(home.join("watch.log")).unwrap_or_default(), lines).iter().any(|line| line.contains(" glide open")));
-        let killed = helper_pids(p);
+        let inside = scooch_pid(p).is_some_and(glide_inside);
+        let killed = if inside { Vec::new() } else { helper_pids(p) };
         for pid in &killed {
             let _ = p.tool("/bin/kill", &["-9", &pid.to_string()]);
+        }
+        if inside {
+            p.line("- the daemon draws the glide itself, so there is no helper to kill mid glide and the drag is a plain glide".to_string());
         }
         let _ = wait_until(Duration::from_secs(6), || new_lines(&fs::read_to_string(home.join("watch.log")).unwrap_or_default(), lines).iter().any(|line| line.contains(" tick ")));
         std::thread::sleep(Duration::from_millis(1200));
@@ -5892,7 +5908,7 @@ mod probe {
         let again = watch_drag(p, display, &screen, from, to, &masks).context("the drag after the kill could not be watched")?;
         let glided_again = logged(&again, " glide settled").or_else(|| logged(&again, " glide gave up the settle")).is_some();
         p.line(format!("- the next drag glides again {glided_again}, log {:?}", again.log.iter().map(|line| line.chars().take(160).collect::<String>()).collect::<Vec<_>>()));
-        if !alive || now_shown != recorded || !matches.is_some_and(|share| share >= 0.9) || (!struck && (killed.is_empty() || !glided_again)) {
+        if !alive || now_shown != recorded || !matches.is_some_and(|share| share >= 0.9) || (!struck && ((killed.is_empty() && !inside) || !glided_again)) {
             p.fail("killing the helper mid glide was not handled cleanly");
         }
         let last = Instant::now();
