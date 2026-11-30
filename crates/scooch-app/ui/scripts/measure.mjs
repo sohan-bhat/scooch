@@ -51,7 +51,8 @@ function serve() {
     const height = Number(url.searchParams.get('h'));
     if (file.endsWith('.jpg') && width > 0 && height > 0) file = fitted(file, width, height);
     const kind = types[file.slice(file.lastIndexOf('.'))] ?? 'application/octet-stream';
-    response.writeHead(200, { 'content-type': kind, 'cache-control': 'no-cache' }).end(readFileSync(file));
+    const body = readFileSync(file);
+    response.writeHead(200, { 'content-type': kind, 'content-length': body.length, 'cache-control': 'no-cache', connection: 'close' }).end(body);
   });
   return new Promise((done) => server.listen(port, '127.0.0.1', () => done(server)));
 }
@@ -108,13 +109,15 @@ const probe = () => {
   seen.observe(document, { childList: true, subtree: true });
 };
 
-async function open(page, url) {
-  for (let attempt = 0; attempt < 4; attempt += 1) {
+async function open(context, url, page = null) {
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const tab = page ?? (await context.newPage());
     try {
-      await page.goto(url, { waitUntil: 'load', timeout: 8000 });
-      return;
+      await tab.goto(url, { waitUntil: 'load', timeout: 8000 });
+      return tab;
     } catch (error) {
-      if (attempt === 3) throw error;
+      if (attempt === 5) throw error;
+      if (!page) await tab.close();
     }
   }
 }
@@ -169,8 +172,7 @@ try {
   for (let index = 0; index < runs + 1; index += 1) {
     const context = await fresh();
     try {
-      const page = await context.newPage();
-      await open(page, `${base}?state=mac-on`);
+      const page = await open(context, `${base}?state=mac-on`);
       await ready(page);
       await page.waitForFunction(() => window.__m.events.switchShownPainted);
       const timing = await page.evaluate(() => {
@@ -187,8 +189,7 @@ try {
   for (let index = 0; index < runs; index += 1) {
     const context = await fresh();
     try {
-      const page = await context.newPage();
-      await open(page, `${base}?state=mac-on&press`);
+      const page = await open(context, `${base}?state=mac-on&press`);
       await page.waitForFunction(() => window.__m.events.switchAnsweredPainted, null, { timeout: 10000 });
       report.presses.push(await page.evaluate(() => window.__m.events));
     } finally {
@@ -199,8 +200,7 @@ try {
   for (let round = 0; round < 2; round += 1) {
     const context = await fresh();
     try {
-      const page = await context.newPage();
-      await open(page, `${base}?state=mac-on&lag`);
+      const page = await open(context, `${base}?state=mac-on&lag`);
       await ready(page);
       await page.evaluate(() => new Promise((done) => window.__real.timeout(done, 1500)));
       const loadLag = await page.evaluate(() => window.__m.lag.splice(0));
@@ -276,8 +276,7 @@ try {
   ]) {
     const context = await fresh({ width, height });
     try {
-      const page = await context.newPage();
-      await open(page, `${base}?state=mac-on`);
+      const page = await open(context, `${base}?state=mac-on`);
       await ready(page);
       await page.evaluate(() => new Promise((done) => window.__real.timeout(done, 800)));
       await ready(page);
@@ -293,7 +292,7 @@ try {
       );
       await page.screenshot({ path: join(out, `${label}-mac-on-${width}x${height}.png`) });
       for (const state of ['mac-off', 'mac-automation', 'mac-two']) {
-        await open(page, `${base}?state=${state}`);
+        await open(context, `${base}?state=${state}`, page);
         await ready(page);
         await page.evaluate(() => new Promise((done) => window.__real.timeout(done, 800)));
         await page.screenshot({ path: join(out, `${label}-${state}-${width}x${height}.png`) });
@@ -307,8 +306,7 @@ try {
   if (!quick) {
     const context = await fresh();
     try {
-      const page = await context.newPage();
-      await open(page, `${base}?state=mac-on`);
+      const page = await open(context, `${base}?state=mac-on`);
       await ready(page);
       await page.evaluate(() => new Promise((done) => window.__real.timeout(done, 2000)));
       await page.evaluate(() => {
