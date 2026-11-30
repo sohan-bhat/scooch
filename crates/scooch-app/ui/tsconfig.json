@@ -12,7 +12,7 @@
     "isolatedModules": true,
     "types": ["vite/client", "node"],
     "paths": {
-      "@/*": ["../../../site/src/*"],
+      "~/backend/chosen": ["./src/backend/tauri.ts"],
       "~/*": ["./src/*"],
       "react": ["./node_modules/@types/react"],
       "react/*": ["./node_modules/@types/react/*"],

@@ -60,3 +60,5 @@ export const mock: Backend = {
     return () => drops.delete(listener);
   },
 };
+
+export { mock as backend };

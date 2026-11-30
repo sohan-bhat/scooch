@@ -1,4 +1,3 @@
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import type { SwitchName, Switches as Values } from '~/backend/types';
 import { Label } from '~/components/ui/label';
 import { Switch } from '~/components/ui/switch';
@@ -13,17 +12,12 @@ export function Switches({ values, onChange }: { values: Values; onChange: (name
       {shown.map((name) => {
         const id = `switch-${name}`;
         return (
-          <Tooltip key={name}>
-            <TooltipTrigger asChild>
-              <div className="flex items-center gap-[10px]">
-                <Label htmlFor={id} className="cramped:text-[0.875rem]">
-                  {copy.switch[name].label}
-                </Label>
-                <Switch id={id} checked={values[name] ?? false} onCheckedChange={(on) => onChange(name, on)} />
-              </div>
-            </TooltipTrigger>
-            <TooltipContent side="bottom">{copy.switch[name].tip}</TooltipContent>
-          </Tooltip>
+          <div key={name} title={copy.switch[name].tip} className="flex items-center gap-[10px]">
+            <Label htmlFor={id} className="cramped:text-[0.875rem]">
+              {copy.switch[name].label}
+            </Label>
+            <Switch id={id} checked={values[name] ?? false} onCheckedChange={(on) => onChange(name, on)} />
+          </div>
         );
       })}
     </div>

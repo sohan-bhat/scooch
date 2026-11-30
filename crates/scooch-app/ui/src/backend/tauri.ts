@@ -86,8 +86,8 @@ export const tauri: Backend = {
   },
   turnOn: () => during('starting', 'turn-on', () => invoke('turn_on')),
   turnOff: () => during('stopping', 'turn-off', () => invoke('turn_off')),
-  set: (name: SwitchName, on: boolean) => quietly('other', () => invoke('set', { switch: name, on })),
-  use: (path: string) => quietly('other', () => invoke('use_picture', { path })),
+  set: (name: SwitchName, on: boolean) => attempt('other', () => invoke('set', { switch: name, on })),
+  use: (path: string) => attempt('other', () => invoke('use_picture', { path })),
   pick: () => invoke<string | null>('pick'),
   fix: (problem: Problem) => (problem.kind === 'stopped' || problem.kind === 'other' ? during('starting', 'fix', () => invoke('fix')) : quietly('fix', () => invoke('fix'))),
   firstOpen: () => invoke<boolean>('first_open'),
@@ -110,3 +110,5 @@ export const tauri: Backend = {
     };
   },
 };
+
+export { tauri as backend };
