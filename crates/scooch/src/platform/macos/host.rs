@@ -1,4 +1,4 @@
-use super::{layer, picture};
+use super::{layer, picture, sys};
 use crate::live::helper::{self, Build, Commit, Platform, Waker};
 use crate::live::{Hints, Reveal};
 use crate::platform::Screen;
@@ -7,8 +7,12 @@ use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use scooch_core::RgbImage;
 use scooch_live::Target;
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::io::Read;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,6 +26,7 @@ pub struct Host {
     app: bool,
     reveal: Reveal,
     revealed: Vec<(&'static str, u64)>,
+    inner: bool,
 }
 
 impl Platform for Host {
@@ -138,7 +143,11 @@ impl Platform for Host {
     }
 
     fn waker(&self) -> Waker {
-        Arc::new(layer::nudge)
+        if self.inner {
+            Arc::new(post)
+        } else {
+            Arc::new(layer::nudge)
+        }
     }
 
     fn composed() {
@@ -151,10 +160,23 @@ impl Platform for Host {
 
     fn rest(&mut self) {
         self.busy = None;
+        if self.inner {
+            crate::cache::let_pictures_go(&crate::state::Store::open());
+        }
     }
 
     fn decode(path: &Path) -> Result<RgbImage> {
         objc2::rc::autoreleasepool(|_| picture::decode(path))
+    }
+
+    fn picture(path: &Path) -> Result<Arc<RgbImage>> {
+        if !INSIDE.load(Ordering::SeqCst) {
+            return Self::decode(path).map(Arc::new);
+        }
+        match crate::cache::key(path) {
+            Ok(key) => crate::cache::picture_once(&crate::state::Store::open(), key, || Self::decode(path)),
+            Err(_) => Self::decode(path).map(Arc::new),
+        }
     }
 
     fn frame<T>(work: impl FnOnce() -> T) -> T {
@@ -166,5 +188,139 @@ pub fn serve() -> ExitCode {
     let Some(marker) = MainThreadMarker::new() else {
         return helper::refuse("the helper has to run on the main thread");
     };
-    helper::serve(Host { marker, busy: None, app: false, reveal: Reveal::chosen(), revealed: Vec::new() })
+    helper::serve(Host { marker, busy: None, app: false, reveal: Reveal::chosen(), revealed: Vec::new(), inner: false })
 }
+
+const FAR: Duration = Duration::from_secs(1 << 19);
+const LEEWAY: u64 = 1_000_000;
+
+struct Hosted {
+    served: helper::Served<Host>,
+    ended: Arc<AtomicBool>,
+}
+
+thread_local! {
+    static HOSTED: RefCell<Vec<Hosted>> = const { RefCell::new(Vec::new()) };
+    static TIMER: Cell<usize> = const { Cell::new(0) };
+    static TURNING: Cell<bool> = const { Cell::new(false) };
+    static AGAIN: Cell<bool> = const { Cell::new(false) };
+}
+
+static POSTED: AtomicBool = AtomicBool::new(false);
+static INSIDE: AtomicBool = AtomicBool::new(false);
+
+pub fn start(input: Box<dyn Read + Send>, out: helper::Out, ended: Arc<AtomicBool>) {
+    let job: Box<dyn FnOnce() + Send> = Box::new(move || host(input, out, ended));
+    let context = Box::into_raw(Box::new(job)) as usize;
+    if std::env::var_os(crate::live::SLOW_HELLO).is_none() {
+        return post_job(context);
+    }
+    let late = std::thread::Builder::new().name("scooch-live-late".into()).spawn(move || {
+        helper::slow_hello();
+        post_job(context);
+    });
+    if late.is_err() {
+        post_job(context);
+    }
+}
+
+fn post_job(context: usize) {
+    unsafe { sys::dispatch_async_f(sys::main_queue(), context as *mut c_void, run_job) };
+}
+
+extern "C" fn run_job(context: *mut c_void) {
+    let job = unsafe { Box::from_raw(context as *mut Box<dyn FnOnce() + Send>) };
+    job();
+}
+
+fn host(input: Box<dyn Read + Send>, out: helper::Out, ended: Arc<AtomicBool>) {
+    let Some(marker) = MainThreadMarker::new() else {
+        ended.store(true, Ordering::SeqCst);
+        return;
+    };
+    INSIDE.store(true, Ordering::SeqCst);
+    let platform = Host { marker, busy: None, app: false, reveal: Reveal::chosen(), revealed: Vec::new(), inner: true };
+    match objc2::rc::autoreleasepool(|_| helper::begin(platform, input, out)) {
+        Some(served) => {
+            HOSTED.with(|hosted| hosted.borrow_mut().push(Hosted { served, ended }));
+            post();
+        }
+        None => ended.store(true, Ordering::SeqCst),
+    }
+}
+
+fn post() {
+    if !POSTED.swap(true, Ordering::SeqCst) {
+        unsafe { sys::dispatch_async_f(sys::main_queue(), std::ptr::null_mut(), posted) };
+    }
+}
+
+extern "C" fn posted(_context: *mut c_void) {
+    POSTED.store(false, Ordering::SeqCst);
+    step();
+}
+
+extern "C" fn timed(_context: *mut c_void) {
+    step();
+}
+
+fn step() {
+    if TURNING.get() {
+        AGAIN.set(true);
+        return;
+    }
+    TURNING.set(true);
+    let mut done = Vec::new();
+    loop {
+        AGAIN.set(false);
+        objc2::rc::autoreleasepool(|_| {
+            layer::refresh();
+            HOSTED.with(|hosted| {
+                let mut hosted = hosted.borrow_mut();
+                let mut index = 0;
+                while index < hosted.len() {
+                    if hosted[index].served.turn() {
+                        index += 1;
+                    } else {
+                        done.push(hosted.remove(index));
+                    }
+                }
+            });
+        });
+        if !AGAIN.get() {
+            break;
+        }
+    }
+    let pause = HOSTED.with(|hosted| hosted.borrow().iter().map(|hosted| hosted.served.pause()).min());
+    arm(pause);
+    TURNING.set(false);
+    for Hosted { served, ended } in done {
+        objc2::rc::autoreleasepool(|_| drop(served));
+        ended.store(true, Ordering::SeqCst);
+    }
+}
+
+fn arm(pause: Option<Duration>) {
+    let mut timer = TIMER.get() as sys::Ref;
+    if timer.is_null() {
+        if pause.is_none() {
+            return;
+        }
+        timer = unsafe { sys::dispatch_source_create(&sys::_dispatch_source_type_timer as *const c_void, 0, 0, sys::main_queue()) };
+        if timer.is_null() {
+            return;
+        }
+        unsafe {
+            sys::dispatch_source_set_event_handler_f(timer, timed);
+            sys::dispatch_source_set_timer(timer, sys::DISPATCH_TIME_FOREVER, sys::DISPATCH_TIME_FOREVER, LEEWAY);
+            sys::dispatch_resume(timer);
+        }
+        TIMER.set(timer as usize);
+    }
+    let start = match pause {
+        Some(pause) if pause < FAR => unsafe { sys::dispatch_time(sys::DISPATCH_TIME_NOW, pause.as_nanos().min(i64::MAX as u128) as i64) },
+        _ => sys::DISPATCH_TIME_FOREVER,
+    };
+    unsafe { sys::dispatch_source_set_timer(timer, start, sys::DISPATCH_TIME_FOREVER, LEEWAY) };
+}
+

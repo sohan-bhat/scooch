@@ -134,6 +134,9 @@ extern "C" {
 extern "C" {
     pub static _dispatch_main_q: c_void;
     pub static _dispatch_source_type_vnode: c_void;
+    pub static _dispatch_source_type_timer: c_void;
+    pub fn dispatch_source_set_timer(source: Ref, start: u64, interval: u64, leeway: u64);
+    pub fn dispatch_time(when: u64, delta: i64) -> u64;
     pub fn dispatch_sync_f(queue: Ref, context: *mut c_void, work: Work);
     pub fn dispatch_async_f(queue: Ref, context: *mut c_void, work: Work);
     pub fn dispatch_source_create(kind: Ref, handle: usize, mask: usize, queue: Ref) -> Ref;
@@ -145,6 +148,9 @@ extern "C" {
     pub fn dispatch_resume(object: Ref);
     pub fn dispatch_release(object: Ref);
 }
+
+pub const DISPATCH_TIME_NOW: u64 = 0;
+pub const DISPATCH_TIME_FOREVER: u64 = u64::MAX;
 
 pub fn main_queue() -> Ref {
     unsafe { &_dispatch_main_q as *const c_void }

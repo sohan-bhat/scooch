@@ -10,7 +10,7 @@ pub const LAYER_IDLE: Duration = Duration::from_secs(5);
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 pub type Commit = Box<dyn Fn() + Send>;
 
-type Out = Arc<Mutex<Box<dyn Write + Send>>>;
+pub type Out = Arc<Mutex<Box<dyn Write + Send>>>;
 
 fn say(out: &Out, reply: &Reply) {
     let text = line(reply).unwrap_or_else(|error| line(&Reply::Failed { id: None, why: format!("an answer could not be written {error:#}") }).unwrap_or_default());
@@ -41,7 +41,7 @@ pub fn main() -> ExitCode {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-pub use running::{serve, Build, Platform, Ticks};
+pub use running::{begin, serve, slow_hello, Build, Platform, Served, Ticks};
 
 #[cfg(any(windows, target_os = "macos"))]
 mod running {
@@ -122,6 +122,12 @@ mod running {
         fn decode(path: &Path) -> Result<RgbImage>
         where
             Self: Sized;
+        fn picture(path: &Path) -> Result<Arc<RgbImage>>
+        where
+            Self: Sized,
+        {
+            Self::decode(path).map(Arc::new)
+        }
         fn frame<T>(work: impl FnOnce() -> T) -> T
         where
             Self: Sized,
@@ -663,7 +669,7 @@ mod running {
     type Prepared = (PathBuf, (u32, u32, u64), Side);
 
     fn side_of(gpu: &Gpu, path: &Path) -> Result<((u32, u32, u64), Side), String> {
-        let bytes = std::fs::read(path).map_err(|error| format!("could not read {} {error}", path.display()))?;
+        let bytes = crate::live::shelf::read(path).map_err(|error| format!("could not read {} {error}", path.display()))?;
         let key = crate::live::canvas::tables_canvas(&bytes).ok_or_else(|| format!("{} {}", path.display(), scooch_core::TablesError::Short))?;
         let bundle = Bundle::tables_for(&bytes, key.0, key.1, key.2).map_err(|error| format!("{} {error}", path.display()))?;
         Ok((key, gpu.side(&bundle)?))
@@ -675,7 +681,7 @@ mod running {
             None => side_of(gpu, a)?,
         };
         let picture = loaded.iter().find(|loaded| (loaded.picture.width, loaded.picture.height, loaded.print) == key).ok_or("glide needs a warm with a picture first")?;
-        let bytes = std::fs::read(b).map_err(|error| format!("could not read {} {error}", b.display()))?;
+        let bytes = crate::live::shelf::read(b).map_err(|error| format!("could not read {} {error}", b.display()))?;
         let bundle = Bundle::tables_for(&bytes, key.0, key.1, key.2).map_err(|error| format!("{} {error}", b.display()))?;
         let second = gpu.side(&bundle)?;
         gpu.glide_between(&picture.picture, &first, &second)
@@ -1016,7 +1022,7 @@ mod running {
                         }
                         Err(why) => {
                             from = Some(if why.is_empty() { "picture".to_string() } else { format!("picture, {why}") });
-                            let image = P::decode(&path).map_err(|error| format!("{error:#}"))?;
+                            let image = P::picture(&path).map_err(|error| format!("{error:#}"))?;
                             let (width, height) = if width == 0 || height == 0 { (image.width(), image.height()) } else { (width, height) };
                             gpu.fits(width.max(1), height.max(1))?;
                             let canvas = scooch_core::canvas(&image, width.max(1), height.max(1));
@@ -1606,15 +1612,37 @@ mod running {
         }
     }
 
-    fn slow_hello() {
+    pub fn slow_hello() {
         if let Some(ms) = std::env::var(crate::live::SLOW_HELLO).ok().and_then(|value| value.parse::<u64>().ok()) {
             std::thread::sleep(Duration::from_millis(ms.min(10_000)));
         }
     }
 
-    pub fn serve<P: Platform>(mut platform: P) -> ExitCode {
-        let out: Out = Arc::new(Mutex::new(Box::new(std::io::stdout())));
-        slow_hello();
+    pub struct Served<P: Platform> {
+        helper: Helper<P>,
+        inbox: Receiver<Event>,
+    }
+
+    impl<P: Platform> Served<P> {
+        pub fn pause(&self) -> Duration {
+            self.helper.pause()
+        }
+
+        pub fn wait(&mut self, pause: Duration) {
+            self.helper.platform.wait(pause);
+        }
+
+        pub fn turn(&mut self) -> bool {
+            while let Ok(event) = self.inbox.try_recv() {
+                self.helper.event(event);
+            }
+            self.helper.advance();
+            self.helper.sweep();
+            !(self.helper.leaving && self.helper.layers.is_empty())
+        }
+    }
+
+    pub fn begin<P: Platform>(mut platform: P, input: Box<dyn std::io::Read + Send>, out: Out) -> Option<Served<P>> {
         say(&out, &Reply::Hello { version: VERSION, pid: std::process::id() });
         platform.prepare();
         let (events, inbox) = mpsc::channel();
@@ -1622,7 +1650,7 @@ mod running {
         let (reader, wake) = (events.clone(), waker.clone());
         let reply = out.clone();
         let started = std::thread::Builder::new().name("scooch-live-protocol".into()).spawn(move || {
-            for text in std::io::stdin().lock().lines() {
+            for text in std::io::BufReader::new(input).lines() {
                 let Ok(text) = text else { break };
                 match read(&text) {
                     Ok(command) => {
@@ -1639,18 +1667,19 @@ mod running {
         });
         if started.is_err() {
             say(&out, &Reply::Failed { id: None, why: "could not start the protocol thread".into() });
-            return ExitCode::from(1);
+            return None;
         }
-        let mut helper = Helper::new(platform, out, events, waker);
+        Some(Served { helper: Helper::new(platform, out, events, waker), inbox })
+    }
+
+    pub fn serve<P: Platform>(platform: P) -> ExitCode {
+        let out: Out = Arc::new(Mutex::new(Box::new(std::io::stdout())));
+        slow_hello();
+        let Some(mut served) = begin(platform, Box::new(std::io::stdin()), out) else { return ExitCode::from(1) };
         loop {
-            let pause = helper.pause();
-            helper.platform.wait(pause);
-            while let Ok(event) = inbox.try_recv() {
-                helper.event(event);
-            }
-            helper.advance();
-            helper.sweep();
-            if helper.leaving && helper.layers.is_empty() {
+            let pause = served.pause();
+            served.wait(pause);
+            if !served.turn() {
                 break;
             }
         }
