@@ -65,6 +65,10 @@ pub fn hooks(hooks: Hooks) {
     let _ = HOOKS.set(hooks);
 }
 
+pub fn has_app() -> bool {
+    HOOKS.get().is_some_and(|hooks| hooks.app.is_some())
+}
+
 pub fn forced() -> bool {
     std::env::var_os(FORCE).is_some_and(|value| !value.is_empty() && value != "0")
 }

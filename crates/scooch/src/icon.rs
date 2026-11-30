@@ -75,6 +75,7 @@ pub fn after_first_tick(store: &Store) {
     beside(&STARTED, move || show(&store.load(), &store.log_file()));
 }
 
+#[cfg(target_os = "macos")]
 pub fn outer_app(program: &Path) -> Option<PathBuf> {
     found(program, None, Layout::Macos).and_then(|app| app.ancestors().nth(3).map(Path::to_path_buf))
 }
@@ -82,15 +83,16 @@ pub fn outer_app(program: &Path) -> Option<PathBuf> {
 #[cfg(target_os = "macos")]
 static MENU: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-pub fn menu_wanted(state: &State, custom_home: bool, forced: bool) -> bool {
-    state.on && (!custom_home || forced)
+#[cfg(any(target_os = "macos", test))]
+pub fn menu_wanted(state: &State, (app, custom_home): (bool, bool), forced: bool) -> bool {
+    state.on && ((app && !custom_home) || forced)
 }
 
 #[cfg(target_os = "macos")]
 pub fn follow_menu(store: &Store) {
     use crate::platform::macos::{menu, on_main_later};
     let custom = std::env::var_os("SCOOCH_HOME").is_some_and(|value| !value.is_empty());
-    let wanted = menu_wanted(&store.load(), custom, menu::forced());
+    let wanted = menu_wanted(&store.load(), (menu::has_app(), custom), menu::forced());
     let seen = if wanted { 2 } else { 1 };
     if MENU.swap(seen, Ordering::SeqCst) == seen {
         return;
@@ -237,6 +239,27 @@ mod tests {
         std::fs::write(&log, "1.000 set out\n").unwrap();
         append(&log, "2.000 icon started /usr/bin/scooch-app in 1.0 ms");
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "1.000 set out\n2.000 icon started /usr/bin/scooch-app in 1.0 ms\n");
+    }
+
+    #[test]
+    fn the_menu_bar_icon_shows_for_the_app_while_on_and_otherwise_only_when_asked() {
+        assert!(menu_wanted(&state(true, false), (true, false), false));
+        assert!(!menu_wanted(&state(false, true), (true, false), true));
+        assert!(!menu_wanted(&state(true, false), (true, true), false));
+        assert!(!menu_wanted(&state(true, false), (false, false), false));
+        assert!(menu_wanted(&state(true, false), (false, true), true));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_menu_opens_the_outer_bundle_around_the_daemon() {
+        let folder = crate::state::scratch("outer-app");
+        let outer = folder.join("Scooch.app");
+        let program = outer.join("Contents/Helpers/Scooch.app/Contents/MacOS/scooch");
+        std::fs::create_dir_all(outer.join("Contents/MacOS")).unwrap();
+        std::fs::write(outer.join("Contents/MacOS/scooch-app"), b"app").unwrap();
+        assert_eq!(outer_app(&program), Some(outer));
+        assert_eq!(outer_app(&folder.join("scooch")), None);
     }
 
     #[test]
