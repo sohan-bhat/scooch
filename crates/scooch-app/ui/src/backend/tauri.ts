@@ -110,3 +110,5 @@ export const tauri: Backend = {
     };
   },
 };
+
+export { tauri as backend };
