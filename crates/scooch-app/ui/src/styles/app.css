@@ -119,8 +119,19 @@
 }
 
 @utility strip {
-  scrollbar-width: thin;
-  scrollbar-color: var(--color-steel) transparent;
+  &::-webkit-scrollbar {
+    height: 6px;
+    background: transparent;
+  }
+
+  &::-webkit-scrollbar-thumb {
+    border-radius: 999px;
+    background: var(--color-steel);
+  }
+
+  &::-webkit-scrollbar-thumb:hover {
+    background: var(--color-steel-2);
+  }
 }
 
 [data-slot]:focus-visible {
