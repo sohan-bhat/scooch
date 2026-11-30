@@ -328,6 +328,17 @@ jobs:
       - name: Probe
         timeout-minutes: 30
         run: bash .github/app/probe-macos.sh built appprobe
+      - name: Crash reports
+        if: always()
+        run: |
+          mkdir -p appprobe/crashes
+          find ~/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports -iname '*scooch*' -exec cp {} appprobe/crashes/ \; 2>/dev/null || true
+          for report in appprobe/crashes/*; do
+            [ -f "$report" ] || continue
+            echo "== $report"
+            head -c 6000 "$report"
+            echo
+          done
       - name: Upload
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
