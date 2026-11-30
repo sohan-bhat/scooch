@@ -144,11 +144,14 @@ APPLESCRIPT
   fi
 }
 press_switch() { press "$1" >/dev/null; sleep 1; }
-close_window() { limited 30 osascript -e 'tell application "System Events" to tell (first process whose bundle identifier is "me.sohanbhat.scooch.window") to click (first button of window 1 whose subrole is "AXCloseButton")' >/dev/null 2>&1; wait_for 15 window_gone >/dev/null; if state_off; then wait_for 15 no_window_app >/dev/null; fi; }
+close_window() { limited 30 osascript -e 'tell application "System Events" to tell (first process whose bundle identifier is "me.sohanbhat.scooch.window") to click (first button of window 1 whose subrole is "AXCloseButton")' >/dev/null 2>&1; wait_for 15 window_gone >/dev/null; wait_for 15 no_window_app >/dev/null; }
 window_gone() { [ -z "$(window_id)" ]; }
 open_window() { limited 20 open "$app" >/dev/null 2>&1; wait_for 40 has_window >/dev/null; sleep 4; }
 
 close_window
+line "- closed the window with Scooch on, window process $(no_window_app && echo ended || echo still runs), daemons $(pgrep -f 'MacOS/scooch watch' | wc -l | tr -d ' ')"
+expect "closing the window with Scooch on ends the window app" no_window_app
+expect "closing the window with Scooch on leaves the daemon" pgrep -f 'MacOS/scooch watch'
 open_window
 line "- the row and switches read $(states 'probe canoe,probe sky,seagull sky,Slide,Clouds,Flip,Quick drop')"
 
