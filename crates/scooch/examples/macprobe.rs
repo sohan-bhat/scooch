@@ -4122,7 +4122,7 @@ mod probe {
     }
 
     fn glide_inside(daemon: i32) -> bool {
-        threads(daemon).iter().any(|(_, name, _, _)| name == "scooch-live-protocol")
+        threads(daemon).iter().any(|(_, name, _, _)| name == "scooch-live-protocol" || name == "scooch-live-late")
     }
 
     fn strong_ink(baseline: &Shot, field: &Shot, rect: &Rect, screen: &Screen) -> Vec<(usize, usize)> {
