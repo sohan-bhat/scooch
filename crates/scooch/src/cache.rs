@@ -52,7 +52,43 @@ pub fn key(source: &Path) -> Result<u64> {
 }
 
 pub fn entry(store: &Store, key: u64) -> PathBuf {
-    store.cache().join(format!("{key:016x}.json"))
+    store.cache().join(format!("{key:016x}.analysis"))
+}
+
+const LEGACY: [&str; 2] = ["json", "rgb"];
+
+static ANALYSES: std::sync::Mutex<Vec<(PathBuf, u64, Analysis)>> = std::sync::Mutex::new(Vec::new());
+
+fn analyses() -> std::sync::MutexGuard<'static, Vec<(PathBuf, u64, Analysis)>> {
+    ANALYSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn held_analysis(store: &Store, key: u64) -> Option<Analysis> {
+    analyses().iter().find(|(root, held, _)| *root == store.root && *held == key).map(|(_, _, analysis)| analysis.clone())
+}
+
+fn hold_analysis(store: &Store, key: u64, analysis: &Analysis) {
+    let mut held = analyses();
+    held.retain(|(root, _, _)| *root != store.root);
+    held.push((store.root.clone(), key, analysis.clone()));
+}
+
+fn packed(analysis: &Analysis) -> Result<Vec<u8>> {
+    Ok(miniz_oxide::deflate::compress_to_vec(&serde_json::to_vec(analysis)?, 6))
+}
+
+fn unpacked(bytes: &[u8]) -> Option<Analysis> {
+    serde_json::from_slice(&miniz_oxide::inflate::decompress_to_vec(bytes).ok()?).ok()
+}
+
+pub fn sweep_legacy(store: &Store) {
+    let Ok(found) = fs::read_dir(store.cache()) else { return };
+    for entry in found.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|kind| LEGACY.iter().any(|legacy| kind == *legacy)) && (pictures_in_memory() || path.extension().is_some_and(|kind| kind == "json")) {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 pub fn pixel_file(store: &Store, key: u64) -> PathBuf {
@@ -60,14 +96,19 @@ pub fn pixel_file(store: &Store, key: u64) -> PathBuf {
 }
 
 pub fn analysis(store: &Store, key: u64, fresh: impl FnOnce() -> Result<Analysis>) -> Result<Analysis> {
+    if let Some(found) = held_analysis(store, key) {
+        return Ok(found);
+    }
     let file = entry(store, key);
-    if let Some(found) = fs::read(&file).ok().and_then(|bytes| serde_json::from_slice::<Analysis>(&bytes).ok()) {
+    if let Some(found) = fs::read(&file).ok().and_then(|bytes| unpacked(&bytes)) {
+        hold_analysis(store, key, &found);
         return Ok(found);
     }
     let made = fresh()?;
     fs::create_dir_all(store.cache())?;
-    write_atomic(&file, &serde_json::to_vec(&made)?)?;
-    trim(&store.cache(), "json", KEPT);
+    write_atomic(&file, &packed(&made)?)?;
+    trim(&store.cache(), "analysis", KEPT);
+    hold_analysis(store, key, &made);
     Ok(made)
 }
 
@@ -101,6 +142,52 @@ pub fn keep_pixels(store: &Store, key: u64, image: &RgbImage) {
     if write_parts(&file, &[&header, image.as_raw()]).is_ok() {
         trim(&store.cache(), "rgb", 1);
     }
+}
+
+type Held = (PathBuf, u64, std::sync::Arc<RgbImage>);
+
+static PICTURES: std::sync::Mutex<Vec<Held>> = std::sync::Mutex::new(Vec::new());
+
+pub fn pictures_in_memory() -> bool {
+    cfg!(target_os = "macos")
+}
+
+fn pictures() -> std::sync::MutexGuard<'static, Vec<Held>> {
+    PICTURES.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub fn held_picture(store: &Store, key: u64) -> Option<std::sync::Arc<RgbImage>> {
+    pictures().iter().find(|(root, held, _)| *root == store.root && *held == key).map(|(_, _, image)| image.clone())
+}
+
+pub fn hold_picture(store: &Store, key: u64, image: std::sync::Arc<RgbImage>) {
+    let mut held = pictures();
+    held.retain(|(root, _, _)| *root != store.root);
+    held.push((store.root.clone(), key, image));
+}
+
+static DECODING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn picture_once(store: &Store, key: u64, decode: impl FnOnce() -> Result<RgbImage>) -> Result<std::sync::Arc<RgbImage>> {
+    if let Some(held) = held_picture(store, key) {
+        return Ok(held);
+    }
+    let _turn = DECODING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(held) = held_picture(store, key) {
+        return Ok(held);
+    }
+    let image = std::sync::Arc::new(decode()?);
+    hold_picture(store, key, image.clone());
+    Ok(image)
+}
+
+pub fn let_pictures_go(store: &Store) {
+    pictures().retain(|(root, _, _)| *root != store.root);
+    analyses().retain(|(root, _, _)| *root != store.root);
+}
+
+pub fn held_pictures() -> usize {
+    pictures().iter().map(|(_, _, image)| image.as_raw().len()).sum()
 }
 
 pub fn map_file(store: &Store, screen: &str, key: u64) -> PathBuf {

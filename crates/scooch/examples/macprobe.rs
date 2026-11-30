@@ -1315,6 +1315,7 @@ mod probe {
         }
         let home = home.canonicalize().unwrap_or(home);
         std::env::set_var("SCOOCH_HOME", &home);
+        std::env::set_var(scooch::live::shelf::DISK, "1");
         let Ok(log) = fs::File::create(out.join("raw.log")) else {
             eprintln!("macprobe could not write its log, so check the disk.");
             return ExitCode::from(2);
@@ -1394,6 +1395,7 @@ mod probe {
         probe.section("5d Drags after a start", cold_drags_check);
         probe.section("5e Quiet minutes and a move after them", rest_check);
         probe.section("5f Finder after the drop", finder_after_drop);
+        probe.section("5i One light process", slim_check);
         probe.section("6 Idle", idle);
         probe.section("7 Off", off);
         probe.section("8 Second cycle", second_cycle);
@@ -4112,7 +4114,15 @@ mod probe {
     }
 
     fn helper_pids(p: &mut Probe) -> Vec<i32> {
-        p.tool("/usr/bin/pgrep", &["-f", "live-helper"]).out.lines().filter_map(|line| line.trim().parse().ok()).collect()
+        let apart: Vec<i32> = p.tool("/usr/bin/pgrep", &["-f", "live-helper"]).out.lines().filter_map(|line| line.trim().parse().ok()).collect();
+        match scooch_pid(p).filter(|_| apart.is_empty()) {
+            Some(daemon) if glide_inside(daemon) => vec![daemon],
+            _ => apart,
+        }
+    }
+
+    fn glide_inside(daemon: i32) -> bool {
+        threads(daemon).iter().any(|(_, name, _, _)| name == "scooch-live-protocol" || name == "scooch-live-late")
     }
 
     fn strong_ink(baseline: &Shot, field: &Shot, rect: &Rect, screen: &Screen) -> Vec<(usize, usize)> {
@@ -4505,7 +4515,8 @@ mod probe {
                 count = now;
                 since = Instant::now();
             }
-            let idle = since.elapsed() >= Duration::from_millis(1500) && scooch_pid(p).is_some_and(|pid| writer_threads(pid).is_empty()) && helpers_now().len() == helpers;
+            let alive = scooch_pid(p).filter(|pid| glide_inside(*pid)).map_or_else(|| helpers_now().len(), |_| 1);
+            let idle = since.elapsed() >= Duration::from_millis(1500) && scooch_pid(p).is_some_and(|pid| writer_threads(pid).is_empty()) && alive == helpers;
             if idle || started.elapsed() >= limit {
                 return (started.elapsed().as_millis(), idle);
             }
@@ -5249,6 +5260,162 @@ mod probe {
         result
     }
 
+    const SEQUOIA: &str = "/System/Library/Desktop Pictures/.wallpapers/Sequoia Sunrise/Sequoia Sunrise.heic";
+    const SLIM_MOVES: usize = 20;
+    const STATUS_LAYER: i64 = 25;
+    const MENU: &str = "SCOOCH_MENU";
+
+    struct Running {
+        pid: i32,
+        command: String,
+        resident: f64,
+        footprint: f64,
+    }
+
+    fn scooch_now() -> Vec<Running> {
+        let listed = Command::new("/bin/ps").args(["-axo", "pid=,command="]).output().map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default();
+        listed
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                let (pid, command) = line.split_once(' ')?;
+                let program = command.split(" --").next().unwrap_or(command).split(" watch").next().unwrap_or(command);
+                let named = Path::new(program.trim()).file_name().is_some_and(|name| name == "scooch" || name == "scooch-app");
+                let pid: i32 = pid.trim().parse().ok()?;
+                let usage = rusage(pid)?;
+                named.then(|| Running { pid, command: command.chars().take(120).collect(), resident: usage.resident as f64 / 1_048_576.0, footprint: usage.footprint as f64 / 1_048_576.0 })
+            })
+            .collect()
+    }
+
+    fn told(running: &[Running]) -> String {
+        let each: Vec<String> = running.iter().map(|one| format!("{} `{}` resident {:.1} MB footprint {:.1} MB", one.pid, one.command, one.resident, one.footprint)).collect();
+        format!("{} processes, resident {:.1} MB and footprint {:.1} MB in all, {each:?}", running.len(), running.iter().map(|one| one.resident).sum::<f64>(), running.iter().map(|one| one.footprint).sum::<f64>())
+    }
+
+    fn folder_files(folder: &Path) -> Vec<(String, u64)> {
+        let mut found = Vec::new();
+        let mut waiting = vec![folder.to_path_buf()];
+        while let Some(at) = waiting.pop() {
+            for entry in fs::read_dir(&at).into_iter().flatten().flatten() {
+                let path = entry.path();
+                match entry.metadata() {
+                    Ok(meta) if meta.is_dir() => waiting.push(path),
+                    Ok(meta) => found.push((path.strip_prefix(folder).unwrap_or(&path).to_string_lossy().into_owned(), meta.len())),
+                    Err(_) => {}
+                }
+            }
+        }
+        found.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+        found
+    }
+
+    fn restart_with_menu(p: &mut Probe) -> Result<bool> {
+        std::env::set_var(MENU, "1");
+        std::env::remove_var(scooch::live::shelf::DISK);
+        let restarted = restart_daemon(p, false);
+        std::env::remove_var(MENU);
+        std::env::set_var(scooch::live::shelf::DISK, "1");
+        restarted
+    }
+
+    fn slim_check(p: &mut Probe) -> Result<()> {
+        let since = daemon_log(p).lines().count();
+        if !restart_with_menu(p)? {
+            p.line("- the daemon here is the login item, so the light process checks were skipped".to_string());
+            return Ok(());
+        }
+        let result = slim(p, since);
+        put_motion_back(p);
+        restart_daemon(p, false)?;
+        result
+    }
+
+    fn slim(p: &mut Probe, since: usize) -> Result<()> {
+        let screen = main_screen(p)?;
+        let name = PROBES[0].0;
+        if dismiss_prompt(p).is_none() {
+            p.line("- the moves need Apple Events to Finder, which the open consent window blocks, so they were skipped".to_string());
+            return Ok(());
+        }
+        if scooch_pid(p).is_none() {
+            p.fail("no daemon runs for the light process checks");
+            return Ok(());
+        }
+        set_motion(p, false);
+        poke(p);
+        if state(p)["glide"] != serde_json::json!(true) {
+            let _ = p.scooch(&["glide"], LIMIT);
+        }
+        if wait_parked(p, since, Duration::from_secs(60)).is_none() {
+            p.fail("the glide never parked within 60 s of the daemon's start, so the light process checks were not judged");
+            return Ok(());
+        }
+        let sequoia = Path::new(SEQUOIA);
+        let picture = if sequoia.is_file() { sequoia.to_path_buf() } else { p.subject.clone().context("the probe made no subject picture")? };
+        let ran = p.scooch(&["use", &picture.to_string_lossy()], Duration::from_secs(60));
+        let switched = wait_render(p, Duration::from_secs(45), Some(&picture), false);
+        p.line(format!("- the picture for these moves {}, Sequoia Sunrise on this runner {}, scooch use exit {:?}, rendered after {:?} ms, screen {}x{} pixels", picture.display(), sequoia.is_file(), ran.code, switched.map(|time| time.as_millis()), pixels(&screen).0, pixels(&screen).1));
+        quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
+        let since = daemon_log(p).lines().count();
+        restart_with_menu(p)?;
+        let parked = wait_parked(p, since, Duration::from_secs(60));
+        p.line(format!("- the daemon restarted, the glide parked {} ms after its launch", parked.map_or("never".to_string(), |ms| ms.to_string())));
+        let subject = (screen.frame.x + screen.frame.w * 0.5, screen.frame.y + screen.frame.h * 0.5);
+        let aside = (screen.frame.x + screen.frame.w * 0.38, screen.frame.y + screen.frame.h * 0.5);
+        let mut last = Instant::now();
+        let first = cold_one(p, &screen, name, (subject, aside), ("first after the start", 0), &mut last);
+        let line_set = first.said.as_deref().and_then(|line| number_after(line, ", set "));
+        p.line(format!("- the first move after a start, set {:?} ms after the drop by the probe and {} ms by the daemon's line, glided {}", first.set, rounded(line_set), first.glided));
+        let daemon = scooch_pid(p);
+        let menu = daemon.map(|pid| layer::every_window().into_iter().filter(|window| window.pid == pid as i64 && window.layer == STATUS_LAYER).count());
+        p.line(format!("- after the start, Scooch {}, menu bar windows of the daemon {menu:?}", told(&scooch_now())));
+        let (mut firsts, mut sets, mut probed, mut glided, mut during) = (Vec::new(), Vec::new(), Vec::new(), 0, Vec::new());
+        for index in 0..SLIM_MOVES {
+            quiet_log(p, Duration::from_millis(800), Duration::from_secs(10));
+            let desktop = platform::current().ok();
+            let before = desktop.as_ref().and_then(|desktop| desktop.wallpaper(&screen).ok().flatten());
+            let from = position(p, name).unwrap_or(subject);
+            let to = if (from.0 - subject.0).abs() < 5.0 { aside } else { subject };
+            let lines = daemon_log(p).lines().count();
+            drag(from, to);
+            let acted = Instant::now();
+            if index == SLIM_MOVES / 2 {
+                std::thread::sleep(Duration::from_millis(150));
+                during = scooch_now();
+            }
+            let set = wait_until(Duration::from_secs(12), || desktop.as_ref().and_then(|desktop| desktop.wallpaper(&screen).ok().flatten()) != before).map(|_| acted.elapsed().as_millis() as f64);
+            let home = p.home.clone();
+            let _ = wait_until(Duration::from_secs(6), || move_line(&new_lines(&fs::read_to_string(home.join("watch.log")).unwrap_or_default(), lines)).is_some());
+            let said = move_line(&new_lines(&daemon_log(p), lines));
+            glided += usize::from(said.as_deref().is_some_and(|line| line.contains(" glide slid")));
+            firsts.extend(said.as_deref().and_then(|line| number_after(line, ", first moving frame ")));
+            sets.extend(said.as_deref().and_then(|line| number_after(line, ", set ")));
+            probed.extend(set);
+        }
+        p.line(format!("- {SLIM_MOVES} moves, {glided} glided, from the drop the first moving frame {}, the set by the daemon's line {}, the set by the probe {}", stats(&firsts), stats(&sets), stats(&probed)));
+        p.line(format!("- during a slide, 150 ms after the drop, Scooch {}", told(&during)));
+        quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
+        std::thread::sleep(Duration::from_secs(35));
+        p.line(format!("- at rest, 35 s after the last move, Scooch {}", told(&scooch_now())));
+        if let Some(pid) = scooch_pid(p) {
+            quiet_minute(p, pid, "the daemon with its menu bar icon asked for")?;
+        }
+        let (width, height) = pixels(&screen);
+        let other = picture_file(p, "probe-slim.jpg", &subject_picture(width, height, (0.35, 0.55)))?;
+        let ran = p.scooch(&["use", &other.to_string_lossy()], Duration::from_secs(60));
+        let switched = wait_render(p, Duration::from_secs(45), Some(&other), false);
+        quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
+        std::thread::sleep(Duration::from_secs(3));
+        let files = folder_files(&p.home);
+        let total: u64 = files.iter().map(|(_, size)| size).sum();
+        let log: u64 = files.iter().filter(|(name, _)| name == "watch.log").map(|(_, size)| size).sum();
+        let big: Vec<String> = files.iter().filter(|(_, size)| *size >= 50_000).map(|(name, size)| format!("{name} {:.2} MB", *size as f64 / 1_048_576.0)).collect();
+        p.line(format!("- a picture change, scooch use exit {:?}, rendered after {:?} ms", ran.code, switched.map(|time| time.as_millis())));
+        p.line(format!("- the data folder after {SLIM_MOVES} moves and one picture change holds {:.2} MB in {} files, {:.2} MB without the traced watch.log, files of 50 KB or more {big:?}", total as f64 / 1_048_576.0, files.len(), total.saturating_sub(log) as f64 / 1_048_576.0));
+        Ok(())
+    }
+
     fn plain_slides(p: &mut Probe, count: usize) -> Result<()> {
         let screen = main_screen(p)?;
         let name = PROBES[0].0;
@@ -5717,9 +5884,13 @@ mod probe {
         drag(from, to);
         let home = p.home.clone();
         let opened = wait_until(Duration::from_secs(5), || new_lines(&fs::read_to_string(home.join("watch.log")).unwrap_or_default(), lines).iter().any(|line| line.contains(" glide open")));
-        let killed = helper_pids(p);
+        let inside = scooch_pid(p).is_some_and(glide_inside);
+        let killed = if inside { Vec::new() } else { helper_pids(p) };
         for pid in &killed {
             let _ = p.tool("/bin/kill", &["-9", &pid.to_string()]);
+        }
+        if inside {
+            p.line("- the daemon draws the glide itself, so there is no helper to kill mid glide and the drag is a plain glide".to_string());
         }
         let _ = wait_until(Duration::from_secs(6), || new_lines(&fs::read_to_string(home.join("watch.log")).unwrap_or_default(), lines).iter().any(|line| line.contains(" tick ")));
         std::thread::sleep(Duration::from_millis(1200));
@@ -5737,7 +5908,7 @@ mod probe {
         let again = watch_drag(p, display, &screen, from, to, &masks).context("the drag after the kill could not be watched")?;
         let glided_again = logged(&again, " glide settled").or_else(|| logged(&again, " glide gave up the settle")).is_some();
         p.line(format!("- the next drag glides again {glided_again}, log {:?}", again.log.iter().map(|line| line.chars().take(160).collect::<String>()).collect::<Vec<_>>()));
-        if !alive || now_shown != recorded || !matches.is_some_and(|share| share >= 0.9) || (!struck && (killed.is_empty() || !glided_again)) {
+        if !alive || now_shown != recorded || !matches.is_some_and(|share| share >= 0.9) || (!struck && ((killed.is_empty() && !inside) || !glided_again)) {
             p.fail("killing the helper mid glide was not handled cleanly");
         }
         let last = Instant::now();
