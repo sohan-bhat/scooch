@@ -61,7 +61,7 @@ strip = true
 panic = "abort"
 
 [profile.release.package."*"]
-opt-level = "s"
+opt-level = "z"
 
 [profile.release.package.scooch]
 opt-level = 3
