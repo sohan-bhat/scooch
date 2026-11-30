@@ -4762,6 +4762,93 @@ pub mod tests {
         }
     }
 
+    fn folder_bytes(folder: &Path) -> Vec<(String, u64)> {
+        let mut found = Vec::new();
+        let mut waiting = vec![folder.to_path_buf()];
+        while let Some(at) = waiting.pop() {
+            for entry in std::fs::read_dir(&at).into_iter().flatten().flatten() {
+                let path = entry.path();
+                match entry.metadata() {
+                    Ok(meta) if meta.is_dir() => waiting.push(path),
+                    Ok(meta) => found.push((path.strip_prefix(folder).unwrap_or(&path).to_string_lossy().into_owned(), meta.len())),
+                    Err(_) => {}
+                }
+            }
+        }
+        found.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+        found
+    }
+
+    fn lap_table(laps: &str) -> Vec<(String, u64)> {
+        laps.split(", ").filter_map(|part| part.rsplit_once(' ')).filter_map(|(name, ms)| Some((name.to_string(), ms.parse().ok()?))).collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn the_owners_moves_timed_and_the_folder_they_leave() {
+        let sequoia = Path::new("/System/Library/Desktop Pictures/.wallpapers/Sequoia Sunrise/Sequoia Sunrise.heic");
+        let began = Instant::now();
+        let image = crate::platform::macos::picture::decode(sequoia).unwrap();
+        println!("decode Sequoia Sunrise {}x{} as the system does {} ms", image.width(), image.height(), began.elapsed().as_millis());
+        let began = Instant::now();
+        let hashed = cache::key(sequoia).unwrap();
+        println!("hash the picture file for its key {} ms, key {hashed:016x}", began.elapsed().as_millis());
+        let (mut daemon, fake, _) = rig("owner-moves", vec![Screen { id: "main".into(), frame: Rect { x: 0.0, y: 0.0, w: 2880.0, h: 1800.0 }, scale: 1.0 }]);
+        daemon.grace = Duration::ZERO;
+        *fake.live.lock().unwrap() = true;
+        daemon.glider = Arc::new(Mutex::new(crate::glide::tests::parked(crate::glide::tests::FakeSpawner::new(fake.events.clone()))));
+        let mut state = daemon.store.load();
+        state.options = Options { strength: 1.0, max_zoom: 1.3, mirror: false, pads: 0.7, scenery: scooch_core::Scenery::Auto };
+        daemon.store.save(&state).unwrap();
+        let pictures = scratch("owner-moves-pictures");
+        let source = pictures.join("sequoia.png");
+        std::fs::write(&source, scooch_core::encode_png(&image).unwrap()).unwrap();
+        fake.show("main", &source);
+        let owner = [(2622.0, 1360.0, 256.0, 224.0), (2651.552, 16.0, 196.89578, 190.0), (2662.1433, 464.0, 175.71318, 190.0), (2664.2092, 240.0, 171.58144, 190.0), (2675.709, 688.0, 148.58185, 190.0), (2686.0, 1136.0, 128.0, 190.0)];
+        let icons: Vec<Rect> = owner.iter().map(|&(x, y, w, h)| Rect { x, y, w, h }).collect();
+        fake.place(icons.clone());
+        println!("first tick {:?}", timed_tick(&daemon));
+        writers_done();
+        println!("tick after the first set {:?}", timed_tick(&daemon));
+        writers_done();
+        let spots = [(1300.0, 800.0), (2400.0, 1360.0), (600.0, 300.0), (2622.0, 1360.0), (1440.0, 900.0), (200.0, 1500.0), (2000.0, 200.0), (900.0, 1200.0), (2622.0, 1360.0), (1700.0, 600.0)];
+        let mut laps: HashMap<String, Vec<u64>> = HashMap::new();
+        let mut outcomes = Vec::new();
+        for index in 0..20 {
+            let (x, y) = spots[index % spots.len()];
+            let mut placed = icons.clone();
+            placed[0] = Rect { x, y, ..icons[0] };
+            fake.place(placed);
+            let (outcome, said) = timed_tick(&daemon);
+            outcomes.push(outcome);
+            for (name, ms) in lap_table(&said) {
+                laps.entry(name).or_default().push(ms);
+            }
+            writers_done();
+        }
+        println!("twenty moves {outcomes:?}");
+        let mut names: Vec<&String> = laps.keys().collect();
+        names.sort();
+        for name in names {
+            let mut values = laps[name].clone();
+            values.sort();
+            println!("lap {name}: median {} max {} of {}", values[values.len() / 2], values[values.len() - 1], values.len());
+        }
+        let after_moves = folder_bytes(&daemon.store.root);
+        println!("after twenty moves {} bytes in {:?}", after_moves.iter().map(|(_, size)| size).sum::<u64>(), after_moves);
+        let other = pictures.join("other.png");
+        let flipped = RgbImage::from_fn(image.width(), image.height(), |x, y| *image.get_pixel(image.width() - 1 - x, y));
+        std::fs::write(&other, scooch_core::encode_png(&flipped).unwrap()).unwrap();
+        fake.show("main", &other);
+        println!("picture change {:?}", timed_tick(&daemon));
+        writers_done();
+        println!("tick after the change {:?}", timed_tick(&daemon));
+        writers_done();
+        let after_change = folder_bytes(&daemon.store.root);
+        println!("after the picture change {} bytes in {:?}", after_change.iter().map(|(_, size)| size).sum::<u64>(), after_change);
+    }
+
     #[test]
     fn the_tick_line_gives_the_cpu_from_the_wake_to_the_set_and_the_writers_beside_it() {
         let woke = Spent { thread: Duration::from_millis(10), process: Duration::from_millis(30), writers: 1 };
