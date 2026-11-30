@@ -15,8 +15,8 @@ const EMPTY: Record<WallpaperKind, Icon> = { slideshow: Slideshow, video: FilmSt
 
 type Held = { switches: Values; current?: string };
 
-function useView(backend: Backend) {
-  const [base, setBase] = useState<View | null>(null);
+function useView(backend: Backend, first: View | null, later: Promise<View | null>) {
+  const [base, setBase] = useState<View | null>(first);
   const [held, setHeld] = useState<Held>({ switches: {} });
   const loop = useRef({ running: false, dirty: false, waiting: [] as (() => void)[] });
 
@@ -77,6 +77,16 @@ function useView(backend: Backend) {
     [backend, refresh]
   );
 
+  useEffect(() => {
+    let live = true;
+    later.then((seen) => {
+      if (live && seen) setBase((now) => now ?? seen);
+    });
+    return () => {
+      live = false;
+    };
+  }, [later]);
+
   const view = useMemo(() => (base ? { ...base, switches: { ...base.switches, ...held.switches }, current: held.current ?? base.current } : null), [base, held]);
   return { view, known: base?.current ?? null, refresh, set, use };
 }
@@ -92,15 +102,12 @@ function Header({ system, children }: { system?: View['system']; children?: Reac
   );
 }
 
-export function App({ backend }: { backend: Backend }) {
-  const { view, known, refresh, set, use } = useView(backend);
+export function App({ backend, first, later }: { backend: Backend; first: View | null; later: Promise<View | null> }) {
+  const { view, known, refresh, set, use } = useView(backend, first, later);
   const [pictures, setPictures] = useState<Picture[]>([]);
   const [dropping, setDropping] = useState(false);
 
-  useEffect(() => {
-    refresh();
-    return backend.subscribe(() => refresh());
-  }, [backend, refresh]);
+  useEffect(() => backend.subscribe(() => refresh()), [backend, refresh]);
   useEffect(() => {
     backend.pictures().then(setPictures, () => undefined);
   }, [backend, known]);
