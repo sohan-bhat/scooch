@@ -6,7 +6,7 @@ cd "$root"
 work="$RUNNER_TEMP/solve"
 mkdir -p "$work"
 
-fast=(image png zune-jpeg zune-core image-webp tiff weezl fdeflate miniz_oxide fax jpeg-encoder rayon rayon-core)
+fast=(image png zune-jpeg zune-core image-webp tiff weezl fdeflate miniz_oxide fax jpeg-encoder rayon rayon-core crossbeam-deque crossbeam-epoch crossbeam-utils either num-traits bytemuck byteorder-lite moxcms pxfm simd-adler32 crc32fast adler2 libm)
 app=(--config 'profile.release.package."*".opt-level="s"')
 for name in "${fast[@]}"; do
   app+=(--config "profile.release.package.$name.opt-level=3")

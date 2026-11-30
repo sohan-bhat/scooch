@@ -111,6 +111,45 @@ opt-level = 3
 [profile.release.package.rayon-core]
 opt-level = 3
 
+[profile.release.package.crossbeam-deque]
+opt-level = 3
+
+[profile.release.package.crossbeam-epoch]
+opt-level = 3
+
+[profile.release.package.crossbeam-utils]
+opt-level = 3
+
+[profile.release.package.either]
+opt-level = 3
+
+[profile.release.package.num-traits]
+opt-level = 3
+
+[profile.release.package.bytemuck]
+opt-level = 3
+
+[profile.release.package.byteorder-lite]
+opt-level = 3
+
+[profile.release.package.moxcms]
+opt-level = 3
+
+[profile.release.package.pxfm]
+opt-level = 3
+
+[profile.release.package.simd-adler32]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.adler2]
+opt-level = 3
+
+[profile.release.package.libm]
+opt-level = 3
+
 [profile.release.package.jxl-oxide]
 opt-level = 3
 
