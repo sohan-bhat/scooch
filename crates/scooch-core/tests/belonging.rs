@@ -177,7 +177,7 @@ fn verdict(name: &str) -> (Expect, Expect) {
     match name {
         "balloon-sky" | "deep-sky" => (Keep, Nothing),
         "moon-sky" | "sky-gradient" => (Pin, Nothing),
-        "lone-canoe" | "flat-water" | "lagoon" | "deep-sea" | "pool" => (Nothing, Keep),
+        "lone-canoe" | "flat-water" | "lagoon" | "deep-sea" | "pool" | "glass-cubes" => (Nothing, Keep),
         _ => (Nothing, Nothing),
     }
 }

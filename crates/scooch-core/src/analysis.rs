@@ -29,6 +29,12 @@ const FLAT_SHARE: f64 = 1e-4;
 const PALETTE: usize = 5;
 const PALETTE_ROUNDS: usize = 8;
 const CENTER: Rect = Rect { x: 0.25, y: 0.25, w: 0.5, h: 0.5 };
+const UPRIGHT_GATE: (f32, f32) = (0.4, 0.5);
+const UPRIGHT_CALM: f32 = 0.6;
+const UPRIGHT_OPEN: f64 = 0.3;
+const UPRIGHT_WIDTH: (f64, f64) = (0.04, 0.25);
+const UPRIGHT_HEIGHT: f64 = 0.3;
+const UPRIGHT_LEVEL: f32 = 0.8;
 
 pub fn grid_size(source_width: u32, source_height: u32) -> (usize, usize) {
     if source_width == 0 || source_height == 0 {
@@ -277,6 +283,61 @@ fn fill(saliency: &[f32], width: usize, height: usize) -> Vec<f32> {
     saliency.iter().zip(&envelope).map(|(s, e)| s.max(FILL_LEVEL * smoothstep(FILL_FROM, FILL_AT, (e / top).clamp(0.0, 1.0)))).collect()
 }
 
+fn runs(keep: &[bool], count: usize, along: usize, at: impl Fn(usize, usize) -> usize, (least, most): (usize, usize)) -> Vec<bool> {
+    let mut out = vec![false; keep.len()];
+    for line in 0..count {
+        let mut k = 0;
+        while k < along {
+            if !keep[at(line, k)] {
+                k += 1;
+                continue;
+            }
+            let start = k;
+            while k < along && keep[at(line, k)] {
+                k += 1;
+            }
+            if (least..=most).contains(&(k - start)) {
+                (start..k).for_each(|j| out[at(line, j)] = true);
+            }
+        }
+    }
+    out
+}
+
+fn upright(busy: &[f32], width: usize, height: usize) -> Vec<f32> {
+    let n = width * height;
+    let gate = smoothstep(UPRIGHT_GATE.0, UPRIGHT_GATE.1, quantile(busy, 0.5));
+    if gate <= 0.0 {
+        return vec![0.0; n];
+    }
+    let calm: Vec<bool> = busy.iter().map(|b| *b < UPRIGHT_CALM).collect();
+    let mut open = vec![false; n];
+    let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    let wide = (UPRIGHT_OPEN * width as f64).ceil() as usize;
+    for (x, starts) in runs(&calm, 1, width, |_, x| x, (wide, width)).iter().enumerate() {
+        if *starts {
+            open[x] = true;
+            queue.push_back(x);
+        }
+    }
+    while let Some(i) = queue.pop_front() {
+        let (x, y) = (i % width, i / width);
+        for j in [(x > 0).then(|| i - 1), (x + 1 < width).then(|| i + 1), (y > 0).then(|| i - width), (y + 1 < height).then(|| i + width)].into_iter().flatten() {
+            if calm[j] && !open[j] {
+                open[j] = true;
+                queue.push_back(j);
+            }
+        }
+    }
+    let shut: Vec<bool> = calm.iter().zip(&open).map(|(c, o)| *c && !o).collect();
+    let span = |share: f64, of: usize| ((share * of as f64).round() as usize).max(1);
+    let narrow = runs(&shut, height, width, |y, x| y * width + x, (span(UPRIGHT_WIDTH.0, width), span(UPRIGHT_WIDTH.1, width)));
+    let tall = runs(&narrow, width, height, |x, y| y * width + x, (span(UPRIGHT_HEIGHT, height), height));
+    let level = UPRIGHT_LEVEL * gate;
+    let marked: Vec<f32> = tall.iter().map(|t| if *t { level } else { 0.0 }).collect();
+    blur::gaussian(&marked, width, height, SMOOTH_SIGMA)
+}
+
 fn subject(weights: &[f32], width: usize, height: usize) -> Option<Rect> {
     let (mut total, mut mx, mut my) = (0.0f64, 0.0f64, 0.0f64);
     for y in 0..height {
@@ -357,7 +418,7 @@ pub fn analyze(image: &RgbImage) -> Analysis {
     let shaped = contrast.iter().any(|c| *c >= STRUCTURE_FLOOR);
     let raw = saliency(&lab, &contrast, width, height);
     let solid = shaped && subject(&raw, width, height).is_some();
-    let saliency = if solid { fill(&raw, width, height) } else { vec![0.0; width * height] };
+    let saliency = if solid { fill(&raw, width, height).iter().zip(upright(&busy, width, height)).map(|(s, u)| s.max(u)).collect() } else { vec![0.0; width * height] };
     let found = subject(&saliency, width, height).filter(|_| solid);
     Analysis {
         width: width as u32,

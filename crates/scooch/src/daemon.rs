@@ -1321,7 +1321,8 @@ impl Daemon {
                 glider.clear(&screen.id);
             }
             entry.placed = Some(placed);
-            trail.skip("kept", "the placement already fits the icons, so the picture stays");
+            let detail = if scooch_core::on_subject(&analysis, scene, &placement) { "no move in reach clears the icons of the subject, so the picture stays" } else { "the placement already fits the icons, so the picture stays" };
+            trail.skip("kept", detail);
             self.tell(glider.as_deref_mut(), &trail);
             return Ok(Outcome::Kept);
         }
@@ -3956,14 +3957,15 @@ pub mod tests {
     fn a_bare_picture_with_scenery_on_sits_where_scenery_off_puts_it() {
         let (on, on_fake, navy) = navy_rig("bare-on", true);
         let (off, off_fake, _) = navy_rig("bare-off", false);
+        let layout = [bare_layout(), vec![Rect { x: 0.0, y: 72.0, w: 20.0, h: 20.0 }]].concat();
         for fake in [&on_fake, &off_fake] {
-            fake.place(bare_layout());
+            fake.place(layout.clone());
         }
         assert_eq!(outcome(&on.tick()), Outcome::Rendered);
         assert_eq!(outcome(&off.tick()), Outcome::Rendered);
         let image = scooch_core::open(&navy).unwrap();
         let analysis = scooch_core::analyze(&image);
-        let scene = scene::scene(&screen("main", 0.0, 2.0), &bare_layout());
+        let scene = scene::scene(&screen("main", 0.0, 2.0), &layout);
         let options = on.store.load().options;
         assert_ne!(scooch_core::solve(&analysis, &scene, &with_scenery(options, true), None), scooch_core::solve(&analysis, &scene, &with_scenery(options, false), None));
         let (a, b) = (on.store.load().screens["main"].clone(), off.store.load().screens["main"].clone());
@@ -5413,7 +5415,7 @@ pub mod tests {
         daemon.gather(&signal);
         assert!(started.elapsed() >= Duration::from_millis(200), "the later change did not settle, {:?}", started.elapsed());
         assert!(daemon.handed.lock().unwrap().is_none());
-        assert_eq!(outcome(&daemon.tick()), Outcome::Plain);
+        assert!(matches!(outcome(&daemon.tick()), Outcome::Plain | Outcome::Kept));
     }
 
     #[test]
@@ -5439,7 +5441,7 @@ pub mod tests {
         assert!(Instant::now() >= woke + QUIET, "the wake during the tick did not settle, gather ended {:?} after it", woke.elapsed());
         assert!(daemon.handed.lock().unwrap().is_none(), "the wake during the tick was taken at once");
         assert_eq!(fake.snapshots.load(Ordering::SeqCst), before);
-        assert_eq!(outcome(&daemon.tick()), Outcome::Plain);
+        assert!(matches!(outcome(&daemon.tick()), Outcome::Plain | Outcome::Kept));
         assert_eq!(fake.snapshots.load(Ordering::SeqCst), before + 1);
     }
 

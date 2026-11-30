@@ -291,6 +291,11 @@ pub fn hidden_share(analysis: &Analysis, scene: &Scene, placement: &Placement) -
     solver::hidden_share(analysis, scene, placement)
 }
 
+/// Whether the icons still sit on the subject of the picture with this placement.
+pub fn on_subject(analysis: &Analysis, scene: &Scene, placement: &Placement) -> bool {
+    solver::on_subject(analysis, scene, placement)
+}
+
 #[doc(hidden)]
 pub use solver::{FLIP_FLOOR, FLIP_SHARE};
 
@@ -302,6 +307,11 @@ pub fn flip_sides(analysis: &Analysis, scene: &Scene, options: &Options, previou
 #[doc(hidden)]
 pub fn placement_cost(analysis: &Analysis, scene: &Scene, options: &Options, placement: &Placement) -> f64 {
     solver::placement_cost(analysis, scene, options, placement)
+}
+
+#[doc(hidden)]
+pub fn placement_parts(analysis: &Analysis, scene: &Scene, options: &Options, placement: &Placement) -> [f64; 7] {
+    solver::placement_parts(analysis, scene, options, placement)
 }
 
 pub fn saliency_image(analysis: &Analysis) -> GrayImage {
