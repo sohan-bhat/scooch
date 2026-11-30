@@ -113,7 +113,7 @@ async function open(context, url, page = null) {
   for (let attempt = 0; attempt < 6; attempt += 1) {
     const tab = page ?? (await context.newPage());
     try {
-      await tab.goto(url, { waitUntil: 'load', timeout: 8000 });
+      await tab.goto(url, { waitUntil: 'load', timeout: 20000 });
       return tab;
     } catch (error) {
       if (attempt === 5) throw error;
