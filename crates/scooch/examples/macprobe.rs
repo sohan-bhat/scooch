@@ -5486,6 +5486,23 @@ mod probe {
         Some(sum / (GRID * GRID) as f64)
     }
 
+    fn picture_size(p: &mut Probe, picture: &str) -> Option<(u32, u32)> {
+        let read = p.tool("/usr/bin/sips", &["-g", "pixelWidth", "-g", "pixelHeight", picture]);
+        let value = |key: &str| read.out.lines().find_map(|line| line.trim().strip_prefix(key).and_then(|rest| rest.trim().parse::<u32>().ok()));
+        value("pixelWidth:").zip(value("pixelHeight:"))
+    }
+
+    fn plain_placement((width, height): (u32, u32), (screen_width, screen_height): (u32, u32)) -> scooch_core::Placement {
+        let (picture, shown) = (width as f32 / height.max(1) as f32, screen_width as f32 / screen_height.max(1) as f32);
+        let (cw, ch) = if picture > shown { (shown / picture, 1.0) } else { (1.0, picture / shown) };
+        let (x0, y0) = ((1.0 - cw) / 2.0, (1.0 - ch) / 2.0);
+        scooch_core::Placement { fx: vec![x0, x0 + cw], fy: vec![y0, y0 + ch], zoom: 1.0, mirrored: false, crop: [x0, y0, cw, ch], shift: [0.0, 0.0] }
+    }
+
+    fn from_plain(plain: Option<&scooch_core::Placement>, placement: Option<&scooch_core::Placement>, size: (u32, u32)) -> String {
+        plain.zip(placement).and_then(|(plain, placement)| moved_pixels(plain, placement, size)).map_or("an unread number of".to_string(), |moved| format!("{moved:.0}"))
+    }
+
     fn screen_entry(p: &Probe, screen: &Screen) -> serde_json::Value {
         let state = state(p);
         let screens = state["screens"].as_object().cloned().unwrap_or_default();
@@ -5557,8 +5574,10 @@ mod probe {
         poke(p);
         quiet_log(p, Duration::from_millis(1500), Duration::from_secs(20));
         let start = placement_now(p, screen);
+        let plain = picture_size(p, SEQUOIA).map(|picture| plain_placement(picture, size));
         let spots: Vec<String> = names.iter().map(|name| position(p, name).map_or("unread".to_string(), |at| format!("{:.0},{:.0}", at.0, at.1))).collect();
         p.line(format!("- Sequoia Sunrise on a {}x{} pixel screen at scale {}, scooch use exit {:?}, rendered after {:?} ms, {} icons in the owner's right column at {spots:?}, placement {}", size.0, size.1, screen.scale, ran.code, rendered.map(|time| time.as_millis()), names.len(), told_placement(start.as_ref())));
+        p.line(format!("- that placement sits {} px from the plain centred picture of {:?}", from_plain(plain.as_ref(), start.as_ref(), size), plain.as_ref().map(|plain| plain.crop)));
         let mut previous = start.clone();
         let (mut sizes, mut zooms, mut answered) = (Vec::new(), Vec::new(), 0);
         for index in OWNER_MOVERS..names.len() {
@@ -5579,7 +5598,7 @@ mod probe {
             let moved = previous.as_ref().zip(now.as_ref()).and_then(|(before, after)| moved_pixels(before, after, size));
             let landed = position(p, name);
             p.line(format!(
-                "- move {} of {}, an icon dragged from {:.0},{:.0} to {:.0},{:.0} and Finder has it at {landed:?}, the picture moved {} px at {}, the daemon said {:?}",
+                "- move {} of {}, an icon dragged from {:.0},{:.0} to {:.0},{:.0} and Finder has it at {landed:?}, the picture moved {} px at {}, {} px from the plain centred picture, the daemon said {:?}",
                 index - OWNER_MOVERS + 1,
                 names.len() - OWNER_MOVERS,
                 from.0,
@@ -5588,6 +5607,7 @@ mod probe {
                 to.1,
                 moved.map_or("an unread".to_string(), |moved| format!("{moved:.0}")),
                 told_placement(now.as_ref()),
+                from_plain(plain.as_ref(), now.as_ref(), size),
                 said.as_deref().map(|line| line.split(" glide ").nth(1).unwrap_or(line).split(", times from the").next().unwrap_or(line).chars().take(240).collect::<String>())
             ));
             sizes.extend(moved);
@@ -5597,12 +5617,13 @@ mod probe {
         let whole = start.as_ref().zip(previous.as_ref()).and_then(|(before, after)| moved_pixels(before, after, size));
         let icons = screen_entry(p, screen)["places"]["icons"].as_array().map(|icons| icons.iter().map(|icon| format!("{:.0},{:.0} {:.0}x{:.0}", icon["x"].as_f64().unwrap_or(0.0), icon["y"].as_f64().unwrap_or(0.0), icon["w"].as_f64().unwrap_or(0.0), icon["h"].as_f64().unwrap_or(0.0))).collect::<Vec<_>>()).unwrap_or_default();
         p.line(format!(
-            "- the owner's layout on Sequoia Sunrise at {}x{}: moves {:?} px, zooms {:?}, from the column to the owner's layout {} px, the largest move {:.1} % of the screen width, a move of 3 % is {:.0} px, the daemon saw the icons at {icons:?}",
+            "- the owner's layout on Sequoia Sunrise at {}x{}: moves {:?} px, zooms {:?}, from the column to the owner's layout {} px, the owner's layout sits {} px from the plain centred picture, the largest move {:.1} % of the screen width, a move of 3 % is {:.0} px, the daemon saw the icons at {icons:?}",
             size.0,
             size.1,
             sizes.iter().map(|size| size.round()).collect::<Vec<_>>(),
             zooms,
             whole.map_or("an unread".to_string(), |whole| format!("{whole:.0}")),
+            from_plain(plain.as_ref(), previous.as_ref(), size),
             sizes.iter().cloned().fold(0.0, f64::max) / size.0 as f64 * 100.0,
             size.0 as f64 * 0.03
         ));
