@@ -1171,6 +1171,7 @@ mod probe {
             "5d Cold drags" => 1_421_507,
             "5e Bare wakes" => 600_083,
             "5f Finder after the drop" => 60_000,
+            "5j The owner's layout on Sequoia Sunrise" => 120_000,
             "6 Idle" => 71_080,
             "7 Off" => 2_687,
             "8 Second cycle" => 277_539,
@@ -1396,6 +1397,7 @@ mod probe {
         probe.section("5e Quiet minutes and a move after them", rest_check);
         probe.section("5f Finder after the drop", finder_after_drop);
         probe.section("5i One light process", slim_check);
+        probe.section("5j The owner's layout on Sequoia Sunrise", owner_check);
         probe.section("6 Idle", idle);
         probe.section("7 Off", off);
         probe.section("8 Second cycle", second_cycle);
@@ -5413,6 +5415,200 @@ mod probe {
         let big: Vec<String> = files.iter().filter(|(_, size)| *size >= 50_000).map(|(name, size)| format!("{name} {:.2} MB", *size as f64 / 1_048_576.0)).collect();
         p.line(format!("- a picture change, scooch use exit {:?}, rendered after {:?} ms", ran.code, switched.map(|time| time.as_millis())));
         p.line(format!("- the data folder after {SLIM_MOVES} moves and one picture change holds {:.2} MB in {} files, {:.2} MB without the traced watch.log, files of 50 KB or more {big:?}", total as f64 / 1_048_576.0, files.len(), total.saturating_sub(log) as f64 / 1_048_576.0));
+        Ok(())
+    }
+
+    const OWNER_SCREEN: (f32, f32) = (2880.0, 1800.0);
+    const OWNER_COLUMN: f32 = 2750.0;
+    const OWNER_SLOTS: [f32; 7] = [16.0, 240.0, 464.0, 688.0, 912.0, 1136.0, 1360.0];
+    const OWNER_LAYOUT: [[f32; 4]; 7] = [
+        [2651.552, 16.0, 196.896, 190.0],
+        [2664.5, 240.0, 171.0, 190.0],
+        [2661.5, 464.0, 177.0, 190.0],
+        [505.5, 533.0, 253.0, 224.0],
+        [1049.5, 443.0, 256.0, 224.0],
+        [1474.5, 632.0, 148.0, 190.0],
+        [1969.5, 573.0, 128.0, 190.0],
+    ];
+    const OWNER_MOVERS: usize = 3;
+    const OWNER_EXTRA: [&str; 3] = ["scooch-owner-5.txt", "scooch-owner-6.txt", "scooch-owner-7.txt"];
+    const ICON_DROP: f32 = 24.0;
+    const GRID: usize = 33;
+
+    fn owner_spot(screen: &Screen, centre: (f32, f32)) -> (f32, f32) {
+        let x = screen.frame.x + centre.0 / OWNER_SCREEN.0 * screen.frame.w;
+        let y = screen.frame.y + centre.1 / OWNER_SCREEN.1 * screen.frame.h - ICON_DROP;
+        (x.clamp(screen.frame.x + 60.0, screen.frame.x + screen.frame.w - 60.0), y.clamp(screen.frame.y + 60.0, screen.frame.y + screen.frame.h - 80.0))
+    }
+
+    fn owner_target(screen: &Screen, index: usize) -> (f32, f32) {
+        let [x, y, w, h] = OWNER_LAYOUT[index];
+        owner_spot(screen, (x + w / 2.0, y + h / 2.0))
+    }
+
+    fn owner_start(screen: &Screen, index: usize) -> (f32, f32) {
+        owner_spot(screen, (OWNER_COLUMN, OWNER_SLOTS[index] + 95.0))
+    }
+
+    fn table_at(table: &[f32], t: f64) -> f64 {
+        let f = t.clamp(0.0, 1.0) * (table.len() - 1) as f64;
+        let k = (f as usize).min(table.len() - 2);
+        table[k] as f64 + (table[k + 1] as f64 - table[k] as f64) * (f - k as f64)
+    }
+
+    fn table_back(table: &[f32], x: f64) -> f64 {
+        let last = table.len() - 1;
+        let rising = table[last] > table[0];
+        let value = |k: usize| if rising { table[k] as f64 } else { table[last - k] as f64 };
+        let k = (0..last).find(|k| x <= value(k + 1)).unwrap_or(last - 1);
+        let (a, b) = (value(k), value(k + 1));
+        let t = (k as f64 + (x - a) / (b - a).max(1e-12)) / last as f64;
+        if rising {
+            t
+        } else {
+            1.0 - t
+        }
+    }
+
+    fn moved_pixels(old: &scooch_core::Placement, new: &scooch_core::Placement, (width, height): (u32, u32)) -> Option<f64> {
+        if [&old.fx, &old.fy, &new.fx, &new.fy].iter().any(|table| table.len() < 2) {
+            return None;
+        }
+        let (w, h) = (width as f64, height as f64);
+        let mut sum = 0.0;
+        for i in 0..GRID {
+            for j in 0..GRID {
+                let (u, v) = (i as f64 / (GRID - 1) as f64, j as f64 / (GRID - 1) as f64);
+                let (u0, v0) = (table_back(&old.fx, table_at(&new.fx, u)), table_back(&old.fy, table_at(&new.fy, v)));
+                sum += (((u - u0) * w).powi(2) + ((v - v0) * h).powi(2)).sqrt();
+            }
+        }
+        Some(sum / (GRID * GRID) as f64)
+    }
+
+    fn screen_entry(p: &Probe, screen: &Screen) -> serde_json::Value {
+        let state = state(p);
+        let screens = state["screens"].as_object().cloned().unwrap_or_default();
+        screens.get(&screen.id).or_else(|| screens.values().next()).cloned().unwrap_or_default()
+    }
+
+    fn placement_now(p: &Probe, screen: &Screen) -> Option<scooch_core::Placement> {
+        serde_json::from_value(screen_entry(p, screen)["placement"].clone()).ok()
+    }
+
+    fn told_placement(placement: Option<&scooch_core::Placement>) -> String {
+        placement.map_or("none".to_string(), |placement| format!("zoom {:.2} crop [{:.3} {:.3} {:.3} {:.3}]", placement.zoom, placement.crop[0], placement.crop[1], placement.crop[2], placement.crop[3]))
+    }
+
+    fn owner_check(p: &mut Probe) -> Result<()> {
+        let sequoia = Path::new(SEQUOIA);
+        if !sequoia.is_file() {
+            p.limit("Sequoia Sunrise is not on this runner, so the owner's layout was not tried on it");
+            return Ok(());
+        }
+        if dismiss_prompt(p).is_none() {
+            p.line("- the moves need Apple Events to Finder, which the open consent window blocks, so they were skipped".to_string());
+            return Ok(());
+        }
+        if scooch_pid(p).is_none() {
+            p.fail("no daemon runs for the owner's layout");
+            return Ok(());
+        }
+        let screen = main_screen(p)?;
+        let mut names: Vec<String> = PROBES.iter().map(|(name, _)| name.to_string()).collect();
+        for extra in OWNER_EXTRA {
+            let path = p.desktop.join(extra);
+            fs::write(&path, b"scooch probe")?;
+            p.made.push(path);
+            names.push(extra.to_string());
+        }
+        let kept: Vec<Option<(f32, f32)>> = PROBES.iter().map(|(name, _)| position(p, name)).collect();
+        set_motion(p, false);
+        if state(p)["glide"] != serde_json::json!(true) {
+            let _ = p.scooch(&["glide"], LIMIT);
+        }
+        let result = owner_moves(p, &screen, &names);
+        for ((name, _), at) in PROBES.iter().zip(kept) {
+            if let Some(at) = at {
+                let _ = place(p, name, at);
+            }
+        }
+        for extra in OWNER_EXTRA {
+            let path = p.desktop.join(extra);
+            let _ = fs::remove_file(&path);
+            p.made.retain(|made| made != &path);
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        poke(p);
+        quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
+        put_motion_back(p);
+        result
+    }
+
+    fn owner_moves(p: &mut Probe, screen: &Screen, names: &[String]) -> Result<()> {
+        let size = pixels(screen);
+        std::thread::sleep(Duration::from_millis(1500));
+        for (index, name) in names.iter().enumerate() {
+            let _ = place(p, name, owner_start(screen, index));
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        let ran = p.scooch(&["use", SEQUOIA], Duration::from_secs(60));
+        let rendered = wait_render(p, Duration::from_secs(45), Some(Path::new(SEQUOIA)), false);
+        poke(p);
+        quiet_log(p, Duration::from_millis(1500), Duration::from_secs(20));
+        let start = placement_now(p, screen);
+        let spots: Vec<String> = names.iter().map(|name| position(p, name).map_or("unread".to_string(), |at| format!("{:.0},{:.0}", at.0, at.1))).collect();
+        p.line(format!("- Sequoia Sunrise on a {}x{} pixel screen at scale {}, scooch use exit {:?}, rendered after {:?} ms, {} icons in the owner's right column at {spots:?}, placement {}", size.0, size.1, screen.scale, ran.code, rendered.map(|time| time.as_millis()), names.len(), told_placement(start.as_ref())));
+        let mut previous = start.clone();
+        let (mut sizes, mut zooms, mut answered) = (Vec::new(), Vec::new(), 0);
+        for index in OWNER_MOVERS..names.len() {
+            quiet_log(p, Duration::from_millis(800), Duration::from_secs(10));
+            let name = &names[index];
+            let from = position(p, name).unwrap_or(owner_start(screen, index));
+            let to = owner_target(screen, index);
+            let lines = daemon_log(p).lines().count();
+            let counter = screen_entry(p, screen)["counter"].clone();
+            drag(from, to);
+            let home = p.home.clone();
+            let heard = wait_until(Duration::from_secs(12), || move_line(&new_lines(&fs::read_to_string(home.join("watch.log")).unwrap_or_default(), lines)).is_some());
+            let _ = wait_until(Duration::from_secs(3), || screen_entry(p, screen)["counter"] != counter);
+            std::thread::sleep(Duration::from_millis(800));
+            let said = move_line(&new_lines(&daemon_log(p), lines));
+            answered += usize::from(heard.is_some());
+            let now = placement_now(p, screen);
+            let moved = previous.as_ref().zip(now.as_ref()).and_then(|(before, after)| moved_pixels(before, after, size));
+            let landed = position(p, name);
+            p.line(format!(
+                "- move {} of {}, an icon dragged from {:.0},{:.0} to {:.0},{:.0} and Finder has it at {landed:?}, the picture moved {} px at {}, the daemon said {:?}",
+                index - OWNER_MOVERS + 1,
+                names.len() - OWNER_MOVERS,
+                from.0,
+                from.1,
+                to.0,
+                to.1,
+                moved.map_or("an unread".to_string(), |moved| format!("{moved:.0}")),
+                told_placement(now.as_ref()),
+                said.as_deref().map(|line| line.split(" glide ").nth(1).unwrap_or(line).split(", times from the").next().unwrap_or(line).chars().take(240).collect::<String>())
+            ));
+            sizes.extend(moved);
+            zooms.extend(now.as_ref().map(|placement| (placement.zoom as f64 * 100.0).round() / 100.0));
+            previous = now;
+        }
+        let whole = start.as_ref().zip(previous.as_ref()).and_then(|(before, after)| moved_pixels(before, after, size));
+        let icons = screen_entry(p, screen)["places"]["icons"].as_array().map(|icons| icons.iter().map(|icon| format!("{:.0},{:.0} {:.0}x{:.0}", icon["x"].as_f64().unwrap_or(0.0), icon["y"].as_f64().unwrap_or(0.0), icon["w"].as_f64().unwrap_or(0.0), icon["h"].as_f64().unwrap_or(0.0))).collect::<Vec<_>>()).unwrap_or_default();
+        p.line(format!(
+            "- the owner's layout on Sequoia Sunrise at {}x{}: moves {:?} px, zooms {:?}, from the column to the owner's layout {} px, the largest move {:.1} % of the screen width, a move of 3 % is {:.0} px, the daemon saw the icons at {icons:?}",
+            size.0,
+            size.1,
+            sizes.iter().map(|size| size.round()).collect::<Vec<_>>(),
+            zooms,
+            whole.map_or("an unread".to_string(), |whole| format!("{whole:.0}")),
+            sizes.iter().cloned().fold(0.0, f64::max) / size.0 as f64 * 100.0,
+            size.0 as f64 * 0.03
+        ));
+        if answered == 0 {
+            p.fail("no drag of the owner's layout brought a line from the daemon");
+        }
         Ok(())
     }
 
