@@ -264,29 +264,17 @@ line
 line "#### Flip with the icon column full"
 wide=$(limited 15 osascript -l JavaScript -e 'ObjC.import("AppKit"); String(Math.round($.NSScreen.mainScreen.frame.size.width))' 2>/dev/null)
 left_of=$(( ${wide:-0} * 2 / 5 ))
-left_icons() {
-  limited 60 osascript - "$1" <<'APPLESCRIPT' 2>/dev/null
-on run argv
-  set limit to (item 1 of argv) as integer
-  set found to {}
-  tell application "Finder"
-    repeat with entry in (every item of desktop whose name starts with "probe-icon-")
-      if (item 1 of (desktop position of entry)) < limit then set end of found to (name of entry as text)
-    end repeat
-  end tell
-  set AppleScript's text item delimiters to linefeed
-  return found as text
-end run
-APPLESCRIPT
-}
-leftmost=$(left_icons "$left_of")
 trimmed=0
-while read -r name; do
-  [ -n "$name" ] || continue
-  rm -f "$desk/$name" && trimmed=$((trimmed + 1))
-done <<<"$leftmost"
+seen=0
+for file in "$desk"/probe-icon-*.txt; do
+  name=$(basename "$file")
+  x=$(limited 15 osascript -e "tell application \"Finder\" to get desktop position of item \"$name\" of desktop" 2>/dev/null | cut -d, -f1 | tr -d ' ')
+  case "$x" in '' | *[!0-9-]*) continue ;; esac
+  seen=$((seen + 1))
+  if [ "$x" -lt "$left_of" ]; then rm -f "$file" && trimmed=$((trimmed + 1)); fi
+done
 sleep 4
-line "- the screen is $wide points wide, so the $trimmed probe files left of $left_of points went and the icons cover the right three fifths where the subject sits, as in the daemon's flip case test"
+line "- the screen is $wide points wide, Finder gave the place of $seen probe files, and the $trimmed of them left of $left_of points went and the icons cover the right three fifths where the subject sits, as in the daemon's flip case test"
 "$daemon" use "$pics/probe-flip.png" >"$out/flip-use.txt" 2>&1
 helps() { names "$pics/probe-flip.png" && ours && screens_say flip_helps true && status_text | grep -q "Run scooch flip"; }
 wait_for 60 helps >/dev/null
