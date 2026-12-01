@@ -15,6 +15,10 @@ path = "src/main.rs"
 name = "scoochw"
 path = "src/bin/scoochw.rs"
 
+[[test]]
+name = "inside"
+harness = false
+
 [[example]]
 name = "macprobe"
 test = true
@@ -32,6 +36,7 @@ serde_json = "1"
 dirs = "6"
 dialoguer = { version = "0.11", default-features = false, features = ["fuzzy-select"] }
 jpeg-encoder = { version = "0.7", features = ["simd"] }
+miniz_oxide = "0.8"
 
 [dev-dependencies]
 blocking = "~1.6.2"
@@ -112,14 +117,23 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSAccessibility",
     "NSApplication",
     "NSAttributedString",
+    "NSButton",
+    "NSCell",
     "NSColor",
+    "NSControl",
     "NSEvent",
     "NSFont",
     "NSFontDescriptor",
     "NSGraphics",
+    "NSImage",
+    "NSMenu",
+    "NSMenuItem",
     "NSResponder",
     "NSRunningApplication",
     "NSScreen",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
     "NSView",
     "NSWindow",
     "NSWorkspace",

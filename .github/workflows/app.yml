@@ -123,6 +123,70 @@ jobs:
           path: dist
           if-no-files-found: error
 
+  sizes-macos:
+    needs: bundle-macos
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: app-macos
+          path: ${{ runner.temp }}/bundle
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/scooch-app/ui/package-lock.json
+      - name: Bundle sizes
+        run: bash .github/app/sizes-macos.sh "$RUNNER_TEMP/bundle" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  size-parts-macos:
+    needs: build-macos
+    if: ${{ github.workflow == 'app' }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: compiled-macos
+          path: ${{ runner.temp }}/compiled
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/scooch-app/ui/package-lock.json
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - name: Size of the parts
+        run: bash .github/app/size-parts.sh "$RUNNER_TEMP/compiled" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  solve-time:
+    if: ${{ github.workflow == 'app' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - name: Solve time per release profile
+        run: bash .github/app/solve-time.sh | tee -a "$GITHUB_STEP_SUMMARY"
+
   bundle-windows:
     needs: [guard, build-windows]
     strategy:
@@ -264,6 +328,17 @@ jobs:
       - name: Probe
         timeout-minutes: 30
         run: bash .github/app/probe-macos.sh built appprobe
+      - name: Crash reports
+        if: always()
+        run: |
+          mkdir -p appprobe/crashes
+          find ~/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports -iname '*scooch*' -exec cp {} appprobe/crashes/ \; 2>/dev/null || true
+          for report in appprobe/crashes/*; do
+            [ -f "$report" ] || continue
+            echo "== $report"
+            head -c 6000 "$report"
+            echo
+          done
       - name: Upload
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

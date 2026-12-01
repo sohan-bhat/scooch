@@ -1,6 +1,6 @@
 use crate::platform::{Desktop, DragHooks, Format, Screen, Snapshot};
 use crate::state::{display_of, file_safe, parse, same, write_atomic, Entry, Lock, Places, State, Store, Tally};
-use crate::glide::{Glider, Move, Plan, Prime, Program, Warmup};
+use crate::glide::{Glider, Move, Plan, Prime, Warmup};
 use crate::live::Stills;
 use crate::{cache, poke, scene};
 use anyhow::{Context, Result};
@@ -418,6 +418,7 @@ pub struct Daemon {
     stills: Mutex<HashMap<String, Duration>>,
     saves: Mutex<Option<Instant>>,
     planned: Mutex<HashMap<String, PathBuf>>,
+    dragging: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub marks: Mutex<Option<crate::glide::tests::Events>>,
     #[cfg(test)]
@@ -452,10 +453,10 @@ pub struct Spent {
 
 static WRITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 struct Writing;
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 impl Writing {
     fn begin() -> Writing {
         WRITERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -463,7 +464,7 @@ impl Writing {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 impl Drop for Writing {
     fn drop(&mut self) {
         WRITERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -631,8 +632,8 @@ pub fn stamp() -> String {
 impl Daemon {
     pub fn new(desktop: Arc<dyn Desktop>, store: Store) -> Self {
         let grace = std::env::var(crate::live::READ_LAG).ok().and_then(|ms| ms.parse::<u64>().ok()).map_or_else(|| desktop.read_lag(), |ms| Duration::from_millis(ms.min(60_000)));
-        let glider = Arc::new(Mutex::new(Glider::new(Box::new(Program(crate::glide::program())))));
-        Self { desktop, store, grace, recent: Mutex::new(HashMap::new()), last_wake: Mutex::new(None), canvases: Arc::new(Mutex::new(HashSet::new())), ledger: Mutex::new(Ledger::default()), glider, woke: Mutex::new(None), reaping: Arc::new(std::sync::atomic::AtomicBool::new(false)), motion: std::sync::atomic::AtomicU8::new(0), sessions: Arc::new(Mutex::new(HashMap::new())), used: Arc::new(Mutex::new(Instant::now())), seen: Mutex::new(None), prints: Mutex::new(HashMap::new()), moved: Mutex::new(Vec::new()), handed: Mutex::new(None), icons: Mutex::new(None), quick_hold: Mutex::new(None), mapped: Mutex::new(HashMap::new()), last_screens: Mutex::new(Vec::new()), stills: Mutex::new(HashMap::new()), saves: Mutex::new(None), planned: Mutex::new(HashMap::new()), #[cfg(test)] marks: Mutex::new(None), #[cfg(test)] clock: Mutex::new(None) }
+        let glider = Arc::new(Mutex::new(Glider::new(crate::glide::spawner())));
+        Self { desktop, store, grace, recent: Mutex::new(HashMap::new()), last_wake: Mutex::new(None), canvases: Arc::new(Mutex::new(HashSet::new())), ledger: Mutex::new(Ledger::default()), glider, woke: Mutex::new(None), reaping: Arc::new(std::sync::atomic::AtomicBool::new(false)), motion: std::sync::atomic::AtomicU8::new(0), sessions: Arc::new(Mutex::new(HashMap::new())), used: Arc::new(Mutex::new(Instant::now())), seen: Mutex::new(None), prints: Mutex::new(HashMap::new()), moved: Mutex::new(Vec::new()), handed: Mutex::new(None), icons: Mutex::new(None), quick_hold: Mutex::new(None), mapped: Mutex::new(HashMap::new()), last_screens: Mutex::new(Vec::new()), stills: Mutex::new(HashMap::new()), saves: Mutex::new(None), planned: Mutex::new(HashMap::new()), dragging: std::sync::atomic::AtomicBool::new(false), #[cfg(test)] marks: Mutex::new(None), #[cfg(test)] clock: Mutex::new(None) }
     }
 
     #[cfg(test)]
@@ -648,10 +649,17 @@ impl Daemon {
     pub fn quick_look(&self) -> bool {
         let started = Instant::now();
         if self.desktop.dropped() {
-            return self.look(started, false) || {
-                std::thread::sleep(QUICK);
-                self.look(started, false)
-            };
+            let dragged = self.dragging.swap(false, std::sync::atomic::Ordering::SeqCst);
+            if self.look(started, false) {
+                return true;
+            }
+            for wait in if dragged { &AGAIN[..] } else { &AGAIN[..1] } {
+                std::thread::sleep(*wait);
+                if self.look(started, false) {
+                    return true;
+                }
+            }
+            return false;
         }
         let held = self.quick_hold.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some_and(|hold| match hold {
             Hold::Taking => true,
@@ -755,6 +763,7 @@ impl Daemon {
         if !self.over_icon(point) || !self.desktop.desktop_at(point) {
             return false;
         }
+        self.dragging.store(true, std::sync::atomic::Ordering::SeqCst);
         let daemon = self.clone();
         let _ = std::thread::Builder::new().name("scooch-drag".into()).spawn(move || {
             daemon.launch_at_drag(point);
@@ -794,7 +803,7 @@ impl Daemon {
     fn stills_of(&self, output: &Path, key: u64) -> Stills {
         let raw = self.store.still_for(output);
         let tables = self.store.tables_for(output, key);
-        Stills { still: Some(output.to_path_buf()), raw: raw.is_file().then_some(raw), tables: tables.is_file().then_some(tables) }
+        Stills { still: Some(output.to_path_buf()), raw: raw.is_file().then_some(raw), tables: tables_there(&tables).then_some(tables) }
     }
 
     fn glide_block(&self, state: &State) -> Option<&'static str> {
@@ -851,7 +860,7 @@ impl Daemon {
         self.with_session(screen, key, |session| session.tables_shared(image, analysis, placement, scene, options))
     }
 
-    fn bare(&self, entry: &mut Entry, screen: &str, (source, key): (&Path, u64), (image, analysis, scene, options): (&mut Option<RgbImage>, &Analysis, &Scene, &Options)) -> Result<bool> {
+    fn bare(&self, entry: &mut Entry, screen: &str, (source, key): (&Path, u64), (image, analysis, scene, options): (&mut Option<Arc<RgbImage>>, &Analysis, &Scene, &Options)) -> Result<bool> {
         if !crate::state::scenery_on(options) || scene.icons.is_empty() {
             return Ok(false);
         }
@@ -929,7 +938,7 @@ impl Daemon {
     }
 
     pub fn held_bytes(&self) -> usize {
-        self.sessions.lock().map(|sessions| sessions.values().map(|(_, session)| session.bytes()).sum()).unwrap_or(0)
+        self.sessions.lock().map(|sessions| sessions.values().map(|(_, session)| session.bytes()).sum::<usize>()).unwrap_or(0) + cache::held_pictures()
     }
 
     fn reap_later(&self) {
@@ -937,7 +946,7 @@ impl Daemon {
         if !holding || self.reaping.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        let (reaping, sessions, used) = (self.reaping.clone(), self.sessions.clone(), self.used.clone());
+        let (reaping, sessions, used, store) = (self.reaping.clone(), self.sessions.clone(), self.used.clone(), self.store.clone());
         let spawned = std::thread::Builder::new().name("scooch-reap".into()).spawn(move || loop {
             std::thread::sleep(REAP_EVERY);
             let idle = used.lock().map(|used| used.elapsed() >= REST).unwrap_or(true);
@@ -945,6 +954,7 @@ impl Daemon {
             if idle && !sessions.is_empty() {
                 let held: usize = sessions.values().map(|(_, session)| session.bytes()).sum();
                 sessions.clear();
+                cache::let_pictures_go(&store);
                 relieve();
                 if trace() {
                     eprintln!("{} sessions let go of {} MB after {} s at rest", stamp(), held >> 20, REST.as_secs());
@@ -961,10 +971,15 @@ impl Daemon {
     }
 
     fn tidy_tables(&self, state: &State) {
-        let Ok(found) = std::fs::read_dir(self.store.tables()) else { return };
         let mut kept: Vec<PathBuf> = state.screens.values().filter_map(|entry| Some(self.store.tables_for(entry.output.as_ref()?, tables_key(&entry.source, &state.options).ok()?))).collect();
-        kept.extend(state.screens.values().filter_map(|entry| Some(self.store.still_for(entry.output.as_ref()?))));
-        kept.extend(state.screens.iter().filter_map(|(id, entry)| Some(self.store.canvas_for(id, tables_key(&entry.source, &state.options).ok()?))));
+        if crate::live::shelf::used() {
+            crate::live::shelf::keep(&self.store.tables(), &kept);
+            kept.clear();
+        } else {
+            kept.extend(state.screens.values().filter_map(|entry| Some(self.store.still_for(entry.output.as_ref()?))));
+            kept.extend(state.screens.iter().filter_map(|(id, entry)| Some(self.store.canvas_for(id, tables_key(&entry.source, &state.options).ok()?))));
+        }
+        let Ok(found) = std::fs::read_dir(self.store.tables()) else { return };
         for file in found.flatten() {
             let path = file.path();
             let writing = file.file_name().to_string_lossy().starts_with('.') && file.metadata().ok().and_then(|meta| meta.modified().ok()).and_then(|at| at.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(60));
@@ -1118,7 +1133,7 @@ impl Daemon {
         let Some(output) = entry.output.as_ref().filter(|output| output.is_file()) else { return };
         let Ok(key) = tables_key(&entry.source, options) else { return };
         let tables = self.store.tables_for(output, key);
-        if !tables.is_file() || !current.is_some_and(|shown| same(shown, output)) || stale_tables(&tables).is_some() {
+        if !tables_there(&tables) || !current.is_some_and(|shown| same(shown, output)) || stale_tables(&tables).is_some() {
             return;
         }
         let canvas = Some(self.store.canvas_for(&screen.id, key)).filter(|canvas| canvas.is_file());
@@ -1259,7 +1274,7 @@ impl Daemon {
         let source = entry.source.clone();
         let mut trail = Move::new(&screen.id, *self.woke.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
         let changed = entry.placement.is_none();
-        let mut image: Option<RgbImage> = None;
+        let mut image: Option<Arc<RgbImage>> = None;
         let key = cache::key(&source)?;
         let analysis = cache::analysis(&self.store, key, || {
             let decoded = self.pixels(&source, key)?;
@@ -1321,7 +1336,8 @@ impl Daemon {
                 glider.clear(&screen.id);
             }
             entry.placed = Some(placed);
-            trail.skip("kept", "the placement already fits the icons, so the picture stays");
+            let detail = if scooch_core::on_subject(&analysis, scene, &placement) { "no move in reach clears the icons of the subject, so the picture stays" } else { "the placement already fits the icons, so the picture stays" };
+            trail.skip("kept", detail);
             self.tell(glider.as_deref_mut(), &trail);
             return Ok(Outcome::Kept);
         }
@@ -1383,8 +1399,8 @@ impl Daemon {
                 lap("map");
             }
             self.mark("read tables", &screen.id);
-            let from = tables_key.zip(shown.as_deref()).map(|(tables_key, output)| self.store.tables_for(output, tables_key)).filter(|from| from.is_file());
-            let on_screen = from.as_deref().and_then(|from| std::fs::read(from).ok());
+            let from = tables_key.zip(shown.as_deref()).map(|(tables_key, output)| self.store.tables_for(output, tables_key)).filter(|from| tables_there(from));
+            let on_screen = from.as_deref().and_then(tables_bytes);
             let stale = from.as_deref().zip(on_screen.as_deref()).and_then(|(from, bytes)| stale_bytes(from, bytes));
             lap("read");
             let canvas = tables_key.map(|tables_key| self.store.canvas_for(&screen.id, tables_key)).filter(|canvas| canvas.is_file());
@@ -1404,14 +1420,14 @@ impl Daemon {
                         lap("bundle");
                         trail.tables = Some(Instant::now());
                         let fresh = tables.tables_to_bytes();
-                        if on_screen.as_deref() == Some(fresh.as_slice()) {
+                        if on_screen.as_deref().map(Vec::as_slice) == Some(fresh.as_slice()) {
                             trail.skip("nothing moves", "the new tables are the tables on screen");
                         } else {
                             finished = Some(beside(&mut || {
                                 let Some(id) = glider.prepare(&plan, &mut trail) else { return };
                                 let (_, next) = self.fresh_name(&screen.id, entry, format.extension(), (current, seen));
                                 let target = self.store.tables_for(&next, tables_key);
-                                match std::fs::create_dir_all(self.store.tables()).map_err(anyhow::Error::from).and_then(|_| crate::state::write_unsynced(&target, &fresh)) {
+                                match put_tables(&self.store, &target, &fresh) {
                                     Ok(()) => {
                                         match glider.go(id, &from, &target, std::mem::take(&mut trail)) {
                                             Ok(()) => flight = Some(id),
@@ -1523,7 +1539,7 @@ impl Daemon {
                 }
             }
             if let Some(made) = made.as_ref().filter(|_| !settling) {
-                let _ = std::fs::remove_file(made);
+                drop_tables(made);
             }
             if flight.is_none() {
                 trail.also("the set did not happen");
@@ -1549,9 +1565,9 @@ impl Daemon {
         if let (Some(bundle), Some(output), Some(tables_key)) = (bundle, entry.output.clone(), tables_key) {
             let wanted = self.store.tables_for(&output, tables_key);
             let written = match &made {
-                Some(made) if *made != wanted => crate::state::replace(made, &wanted).map_err(anyhow::Error::from),
+                Some(made) if *made != wanted => move_tables(made, &wanted),
                 Some(_) => Ok(()),
-                None => std::fs::create_dir_all(self.store.tables()).map_err(anyhow::Error::from).and_then(|_| crate::state::write_unsynced(&wanted, &bundle.tables_to_bytes())),
+                None => put_tables(&self.store, &wanted, &bundle.tables_to_bytes()),
             };
             if let (Some(glider), Some(id)) = (glider.as_deref_mut(), flight) {
                 glider.settle(id, &output, set, crossing.then_some(crate::glide::GLIDE_MS));
@@ -1582,10 +1598,10 @@ impl Daemon {
         let (Some(output), Some(placement)) = (entry.output.as_ref().filter(|output| output.is_file()), entry.placement.as_ref()) else { return };
         let Ok(key) = tables_key(&entry.source, options) else { return };
         let tables = self.store.tables_for(output, key);
-        if !self.store.still_for(output).is_file() {
+        if cfg!(windows) && !self.store.still_for(output).is_file() {
             self.keep_still(output, None);
         }
-        let tables_ready = tables.is_file() && stale_tables(&tables).is_none();
+        let tables_ready = tables_there(&tables) && stale_tables(&tables).is_none();
         if tables_ready && self.canvas_ready(&screen.id, key) {
             return;
         }
@@ -1595,20 +1611,20 @@ impl Daemon {
         let bare_off = Options { scenery: scooch_core::Scenery::Off, ..*options };
         let options = if entry.belongs.is_some_and(|known| known.key == pixel_key && !known.answer) { &bare_off } else { options };
         let bundle = self.session_tables(&screen.id, pixel_key, (&decoded, &analysis, placement, scene, options));
-        if std::fs::create_dir_all(self.store.tables()).is_ok() && (tables_ready || crate::state::write_unsynced(&tables, &bundle.tables_to_bytes()).is_ok()) {
+        if tables_ready || put_tables(&self.store, &tables, &bundle.tables_to_bytes()).is_ok() {
             self.keep_canvas(&screen.id, key, bundle);
         }
     }
 
     fn canvas_ready(&self, screen: &str, key: u64) -> bool {
         let canvas = self.store.canvas_for(screen, key);
-        cfg!(not(any(windows, target_os = "macos"))) || canvas.is_file() || self.canvases.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(&canvas)
+        cfg!(not(windows)) || canvas.is_file() || self.canvases.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(&canvas)
     }
 
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(windows))]
     fn keep_canvas(&self, _screen: &str, _key: u64, _bundle: Arc<scooch_core::Bundle>) {}
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(windows)]
     fn keep_canvas(&self, screen: &str, key: u64, bundle: Arc<scooch_core::Bundle>) {
         let path = self.store.canvas_for(screen, key);
         if path.is_file() || !self.canvases.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(path.clone()) {
@@ -1629,10 +1645,10 @@ impl Daemon {
         }
     }
 
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(windows))]
     fn keep_still(&self, _output: &Path, _picture: Option<Arc<RgbImage>>) {}
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(windows)]
     fn keep_still(&self, output: &Path, picture: Option<Arc<RgbImage>>) {
         let (target, source, desktop) = (self.store.still_for(output), output.to_path_buf(), self.desktop.clone());
         let busy = Writing::begin();
@@ -1779,13 +1795,16 @@ impl Daemon {
         SystemTime::now().duration_since(UNIX_EPOCH).map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX)).unwrap_or(0)
     }
 
-    fn pixels(&self, source: &Path, key: u64) -> Result<RgbImage> {
+    fn pixels(&self, source: &Path, key: u64) -> Result<Arc<RgbImage>> {
+        if cache::pictures_in_memory() {
+            return cache::picture_once(&self.store, key, || self.decode(source));
+        }
         if let Some(image) = cache::pixels(&self.store, key) {
-            return Ok(image);
+            return Ok(Arc::new(image));
         }
         let image = self.decode(source)?;
         cache::keep_pixels(&self.store, key, &image);
-        Ok(image)
+        Ok(Arc::new(image))
     }
 
     fn decode(&self, source: &Path) -> Result<RgbImage> {
@@ -1855,6 +1874,7 @@ pub fn merge(mine: &State, before: &State, fresh: &State) -> State {
 }
 
 pub const QUICK: Duration = Duration::from_millis(60);
+pub const AGAIN: [Duration; 3] = [QUICK, Duration::from_millis(100), Duration::from_millis(160)];
 
 pub fn holds(rect: &Rect, (x, y): (f32, f32)) -> bool {
     x >= rect.x && x < rect.x + rect.w && y >= rect.y && y < rect.y + rect.h
@@ -1888,7 +1908,47 @@ fn print_of<'a>(icons: impl Iterator<Item = &'a Rect>) -> u64 {
 }
 
 fn stale_tables(path: &Path) -> Option<String> {
-    stale_bytes(path, &std::fs::read(path).ok()?)
+    stale_bytes(path, &tables_bytes(path)?)
+}
+
+fn tables_there(path: &Path) -> bool {
+    if crate::live::shelf::used() {
+        crate::live::shelf::has(path)
+    } else {
+        path.is_file()
+    }
+}
+
+fn tables_bytes(path: &Path) -> Option<Arc<Vec<u8>>> {
+    if crate::live::shelf::used() {
+        crate::live::shelf::get(path)
+    } else {
+        std::fs::read(path).ok().map(Arc::new)
+    }
+}
+
+fn put_tables(store: &Store, path: &Path, bytes: &[u8]) -> Result<()> {
+    if crate::live::shelf::used() {
+        crate::live::shelf::put(path, bytes.to_vec());
+        return Ok(());
+    }
+    std::fs::create_dir_all(store.tables())?;
+    crate::state::write_unsynced(path, bytes)
+}
+
+fn move_tables(from: &Path, to: &Path) -> Result<()> {
+    if crate::live::shelf::used() {
+        return if crate::live::shelf::rename(from, to) { Ok(()) } else { Err(anyhow::anyhow!("the tables {} were not held", from.display())) };
+    }
+    crate::state::replace(from, to).map_err(anyhow::Error::from)
+}
+
+fn drop_tables(path: &Path) {
+    if crate::live::shelf::used() {
+        crate::live::shelf::remove(path);
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn stale_bytes(path: &Path, bytes: &[u8]) -> Option<String> {
@@ -2039,15 +2099,15 @@ pub fn release(desktop: &dyn Desktop, store: &Store, report: &Report, stop: &Sto
     }
 }
 
-pub fn off_here(daemon: &Daemon) {
+pub fn off_here(daemon: &Daemon, why: &str) {
     let _lock = daemon.store.command_lock(crate::state::COMMAND_PATIENCE).ok();
     match crate::commands::wind_down(daemon.desktop.as_ref(), &daemon.store) {
-        Ok(off) => eprintln!("{} program in the Trash, Scooch turned off with {off:?}", stamp()),
-        Err(error) => eprintln!("{} program in the Trash, but Scooch could not turn off, {error:#}", stamp()),
+        Ok(off) => eprintln!("{} {why}, Scooch turned off with {off:?}", stamp()),
+        Err(error) => eprintln!("{} {why}, but Scooch could not turn off, {error:#}", stamp()),
     }
     match daemon.desktop.leave_login() {
-        Ok(()) => eprintln!("{} program in the Trash, the login item removed", stamp()),
-        Err(error) => eprintln!("{} program in the Trash, but the login item could not be removed, {error:#}", stamp()),
+        Ok(()) => eprintln!("{} {why}, the login item removed", stamp()),
+        Err(error) => eprintln!("{} {why}, but the login item could not be removed, {error:#}", stamp()),
     }
 }
 
@@ -2158,6 +2218,7 @@ pub fn watch(desktop: Arc<dyn Desktop>, store: Store) -> Result<()> {
     prime(desktop.as_ref(), &signal);
     log_to(store.log_file());
     trim_log();
+    cache::sweep_legacy(&store);
     let daemon = Arc::new(Daemon::new(desktop.clone(), store.clone()));
     let nudged = signal.clone();
     daemon.glider.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).nudge_with(Arc::new(move || nudged.wake()));
@@ -2166,11 +2227,27 @@ pub fn watch(desktop: Arc<dyn Desktop>, store: Store) -> Result<()> {
     let worker = signal.clone();
     let tracing = trace();
     let trashed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let quitting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(target_os = "macos")]
+    {
+        let (asked, woken) = (quitting.clone(), signal.clone());
+        let program = std::env::current_exe().ok().map(|exe| crate::state::canonical(&exe).unwrap_or(exe));
+        let app = program.as_deref().and_then(crate::icon::outer_app);
+        crate::platform::macos::menu::hooks(crate::platform::macos::menu::Hooks {
+            app,
+            off: Box::new(move || {
+                asked.store(true, std::sync::atomic::Ordering::SeqCst);
+                woken.wake();
+            }),
+        });
+    }
     #[cfg(target_os = "macos")]
     crate::program::watch_self(trashed.clone(), signal.clone());
     #[cfg(target_os = "linux")]
     let origin = crate::program::linux::Watcher::start(trashed.clone(), signal.clone());
     std::thread::Builder::new().name("scooch-tick".into()).spawn(move || {
+        #[cfg(target_os = "macos")]
+        crate::platform::macos::hurry();
         let mut said: Option<String> = None;
         let mut tries = 0;
         loop {
@@ -2182,7 +2259,10 @@ pub fn watch(desktop: Arc<dyn Desktop>, store: Store) -> Result<()> {
                 return;
             }
             if trashed.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                off_here(&daemon);
+                off_here(&daemon, "program in the Trash");
+            }
+            if quitting.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                off_here(&daemon, "quit from the menu bar");
             }
             let started = Instant::now();
             let report = daemon.tick();
@@ -2215,6 +2295,8 @@ pub fn watch(desktop: Arc<dyn Desktop>, store: Store) -> Result<()> {
             }
             tries = rearm(&worker, &report, tries);
             crate::icon::after_first_tick(&daemon.store);
+            #[cfg(target_os = "macos")]
+            crate::icon::follow_menu(&daemon.store);
         }
     })?;
     signal.wake();
@@ -2776,7 +2858,7 @@ pub mod tests {
         fake.place(vec![corner()]);
         let first = outcome(&daemon.tick());
         let cold = fake.decodes.load(Ordering::SeqCst);
-        let _ = std::fs::remove_file(cache::pixel_file(&daemon.store, cache::key(&busy).unwrap()));
+        forget_pixels(&daemon, &busy);
         fake.place(vec![Rect { x: 120.0, ..corner() }]);
         let second = outcome(&daemon.tick());
         let warm = fake.decodes.load(Ordering::SeqCst) - cold;
@@ -2809,7 +2891,8 @@ pub mod tests {
         daemon.store.save(&state).unwrap();
         fake.place(vec![subject()]);
         daemon.tick();
-        assert!(cache::pixel_file(&daemon.store, cache::key(&original).unwrap()).exists());
+        let key = cache::key(&original).unwrap();
+        assert!(cache::pixel_file(&daemon.store, key).exists() || cache::held_picture(&daemon.store, key).is_some());
         fake.place(vec![subject(), corner()]);
         assert!(matches!(outcome(&daemon.tick()), Outcome::Rendered | Outcome::Kept));
         assert_eq!(fake.decodes.load(Ordering::SeqCst), 1);
@@ -3883,7 +3966,7 @@ pub mod tests {
         fake.place(vec![subject()]);
         assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
         fake.connect(Vec::new());
-        off_here(&daemon);
+        off_here(&daemon, "program in the Trash");
         assert_eq!(fake.leaves.load(Ordering::SeqCst), 1, "the login item stayed while a screen was pending");
         assert_eq!(fake.installs.load(Ordering::SeqCst), 0);
         let state = daemon.store.load();
@@ -3945,7 +4028,27 @@ pub mod tests {
     }
 
     fn forget_pixels(daemon: &Daemon, picture: &Path) {
-        std::fs::remove_file(cache::pixel_file(&daemon.store, cache::key(picture).unwrap())).unwrap();
+        let _ = std::fs::remove_file(cache::pixel_file(&daemon.store, cache::key(picture).unwrap()));
+        cache::let_pictures_go(&daemon.store);
+    }
+
+    fn held_tables(daemon: &Daemon) -> Vec<PathBuf> {
+        if crate::live::shelf::used() {
+            return crate::live::shelf::listed(&daemon.store.tables());
+        }
+        std::fs::read_dir(daemon.store.tables()).map(|found| found.flatten().map(|entry| entry.path()).collect()).unwrap_or_default()
+    }
+
+    fn table_names(daemon: &Daemon) -> Vec<String> {
+        held_tables(daemon).iter().filter_map(|path| path.file_name().map(|name| name.to_string_lossy().into_owned())).collect()
+    }
+
+    fn read_tables(path: &Path) -> Vec<u8> {
+        tables_bytes(path).map(|bytes| bytes.to_vec()).unwrap()
+    }
+
+    fn write_tables(daemon: &Daemon, path: &Path, bytes: &[u8]) {
+        put_tables(&daemon.store, path, bytes).unwrap();
     }
 
     fn with_scenery(options: Options, on: bool) -> Options {
@@ -3956,14 +4059,15 @@ pub mod tests {
     fn a_bare_picture_with_scenery_on_sits_where_scenery_off_puts_it() {
         let (on, on_fake, navy) = navy_rig("bare-on", true);
         let (off, off_fake, _) = navy_rig("bare-off", false);
+        let layout = [bare_layout(), vec![Rect { x: 0.0, y: 72.0, w: 20.0, h: 20.0 }]].concat();
         for fake in [&on_fake, &off_fake] {
-            fake.place(bare_layout());
+            fake.place(layout.clone());
         }
         assert_eq!(outcome(&on.tick()), Outcome::Rendered);
         assert_eq!(outcome(&off.tick()), Outcome::Rendered);
         let image = scooch_core::open(&navy).unwrap();
         let analysis = scooch_core::analyze(&image);
-        let scene = scene::scene(&screen("main", 0.0, 2.0), &bare_layout());
+        let scene = scene::scene(&screen("main", 0.0, 2.0), &layout);
         let options = on.store.load().options;
         assert_ne!(scooch_core::solve(&analysis, &scene, &with_scenery(options, true), None), scooch_core::solve(&analysis, &scene, &with_scenery(options, false), None));
         let (a, b) = (on.store.load().screens["main"].clone(), off.store.load().screens["main"].clone());
@@ -4438,7 +4542,7 @@ pub mod tests {
         let (daemon, fake, _, spawned) = glide_rig("glide-order", true);
         fake.place(vec![subject()]);
         assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
-        if cfg!(any(windows, target_os = "macos")) {
+        if cfg!(windows) {
             let key = tables_key(&daemon.store.load().screens["main"].source, &Options::default()).unwrap();
             let first = [daemon.store.canvas_for("main", key), daemon.store.still_for(&fake.showing("main"))];
             let started = Instant::now();
@@ -4461,8 +4565,9 @@ pub mod tests {
         assert_eq!(*spawned.lock().unwrap(), 1);
         assert_eq!(std::fs::read(&second).unwrap(), today("glide-order-today"));
         let key = tables_key(&daemon.store.load().screens["main"].source, &Options::default()).unwrap();
+        assert!(tables_there(&daemon.store.tables_for(&second, key)), "no tables for the new picture");
         let mut wanted = vec![daemon.store.tables_for(&second, key)];
-        if cfg!(any(windows, target_os = "macos")) {
+        if cfg!(windows) {
             wanted.push(daemon.store.canvas_for("main", key));
             wanted.push(daemon.store.still_for(&second));
             let started = Instant::now();
@@ -4478,7 +4583,10 @@ pub mod tests {
             assert!(raw.rgba().as_chunks::<4>().0.iter().zip(decoded.as_raw().as_chunks::<3>().0).all(|(raw, rgb)| raw[..3] == rgb[..]), "the raw still is not the picture set");
             assert!(events.iter().any(|event| event.starts_with("warm ") && event.contains(" canvas")), "{events:?}");
         }
-        let mut kept: Vec<_> = std::fs::read_dir(daemon.store.tables()).unwrap().flatten().map(|file| file.path()).collect();
+        let mut kept = held_tables(&daemon);
+        if crate::live::shelf::used() {
+            assert!(!daemon.store.tables().exists() || std::fs::read_dir(daemon.store.tables()).unwrap().next().is_none(), "a file was left in the tables folder");
+        }
         kept.sort();
         wanted.sort();
         assert_eq!(kept, wanted);
@@ -4567,15 +4675,15 @@ pub mod tests {
         let tables = daemon.store.tables_for(&output, tables_key(&state.screens["main"].source, &state.options).unwrap());
         let raw = daemon.store.still_for(&output);
         let started = Instant::now();
-        while !(tables.is_file() && (raw.is_file() || cfg!(not(any(windows, target_os = "macos"))))) && started.elapsed() < Duration::from_secs(10) {
+        while !(tables_there(&tables) && (raw.is_file() || cfg!(not(windows)))) && started.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(20));
         }
-        let made = std::fs::read(&tables).unwrap();
-        std::fs::remove_file(&tables).unwrap();
+        let made = read_tables(&tables);
+        drop_tables(&tables);
         let _ = std::fs::remove_file(&raw);
         assert_eq!(outcome(&daemon.tick()), Outcome::Unchanged);
-        assert_eq!(std::fs::read(&tables).ok(), Some(made), "the tables made again differ from the tables of the set");
-        if cfg!(any(windows, target_os = "macos")) {
+        assert_eq!(tables_bytes(&tables).map(|bytes| bytes.to_vec()), Some(made), "the tables made again differ from the tables of the set");
+        if cfg!(windows) {
             let started = Instant::now();
             while !raw.is_file() && started.elapsed() < Duration::from_secs(10) {
                 std::thread::sleep(Duration::from_millis(20));
@@ -4587,7 +4695,7 @@ pub mod tests {
         assert!(events(&fake).iter().any(|event| event.starts_with("glide ")), "{:?}", events(&fake));
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(windows)]
     #[test]
     fn a_late_canvas_thread_leaves_the_canvas_on_screen_and_a_missing_canvas_is_made_before_a_move() {
         let (daemon, fake, _, _) = glide_rig("glide-late-canvas", true);
@@ -4624,6 +4732,7 @@ pub mod tests {
         fake.place(vec![subject()]);
         assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
         let (fresh, stale, stray) = (daemon.store.tables().join(".main-9.jpg.still.1.2.part"), daemon.store.tables().join(".main-8.jpg.still.1.1.part"), daemon.store.tables().join("main-7.jpg.still"));
+        std::fs::create_dir_all(daemon.store.tables()).unwrap();
         for file in [&fresh, &stale, &stray] {
             std::fs::write(file, b"part").unwrap();
         }
@@ -4645,14 +4754,14 @@ pub mod tests {
             daemon.store.tables_for(state.screens["main"].output.as_ref().unwrap(), tables_key(&state.screens["main"].source, &state.options).unwrap())
         };
         let torn = tables_of(&daemon);
-        let bytes = std::fs::read(&torn).unwrap();
-        std::fs::write(&torn, &bytes[..bytes.len() / 2]).unwrap();
+        let bytes = read_tables(&torn);
+        write_tables(&daemon, &torn, &bytes[..bytes.len() / 2]);
         fake.events.lock().unwrap().clear();
         fake.place(vec![moved_subject()]);
         assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
         assert!(!events(&fake).iter().any(|event| event.starts_with("glide ")), "a torn tables file glided");
         let fresh = tables_of(&daemon);
-        assert!(fresh != torn && fresh.is_file() && stale_tables(&fresh).is_none(), "{fresh:?}");
+        assert!(fresh != torn && tables_there(&fresh) && stale_tables(&fresh).is_none(), "{fresh:?}");
     }
 
     fn engine(events: &[String]) -> Vec<String> {
@@ -4762,6 +4871,100 @@ pub mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn folder_bytes(folder: &Path) -> Vec<(String, u64)> {
+        let mut found = Vec::new();
+        let mut waiting = vec![folder.to_path_buf()];
+        while let Some(at) = waiting.pop() {
+            for entry in std::fs::read_dir(&at).into_iter().flatten().flatten() {
+                let path = entry.path();
+                match entry.metadata() {
+                    Ok(meta) if meta.is_dir() => waiting.push(path),
+                    Ok(meta) => found.push((path.strip_prefix(folder).unwrap_or(&path).to_string_lossy().into_owned(), meta.len())),
+                    Err(_) => {}
+                }
+            }
+        }
+        found.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+        found
+    }
+
+    #[cfg(target_os = "macos")]
+    fn lap_table(laps: &str) -> Vec<(String, u64)> {
+        laps.split(", ").filter_map(|part| part.rsplit_once(' ')).filter_map(|(name, ms)| Some((name.to_string(), ms.parse().ok()?))).collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn the_owners_moves_timed_and_the_folder_they_leave() {
+        let hurried = std::env::var_os("SCOOCH_HURRY").is_some();
+        if hurried {
+            crate::platform::macos::hurry();
+        }
+        println!("threads at the user interactive quality of service {hurried}");
+        let sequoia = Path::new("/System/Library/Desktop Pictures/.wallpapers/Sequoia Sunrise/Sequoia Sunrise.heic");
+        let began = Instant::now();
+        let image = crate::platform::macos::picture::decode(sequoia).unwrap();
+        println!("decode Sequoia Sunrise {}x{} as the system does {} ms", image.width(), image.height(), began.elapsed().as_millis());
+        let began = Instant::now();
+        let hashed = cache::key(sequoia).unwrap();
+        println!("hash the picture file for its key {} ms, key {hashed:016x}", began.elapsed().as_millis());
+        let (mut daemon, fake, _) = rig("owner-moves", vec![Screen { id: "main".into(), frame: Rect { x: 0.0, y: 0.0, w: 2880.0, h: 1800.0 }, scale: 1.0 }]);
+        daemon.grace = Duration::ZERO;
+        *fake.live.lock().unwrap() = true;
+        daemon.glider = Arc::new(Mutex::new(crate::glide::tests::parked(crate::glide::tests::FakeSpawner::new(fake.events.clone()))));
+        let mut state = daemon.store.load();
+        state.options = Options { strength: 1.0, max_zoom: 1.3, mirror: false, pads: 0.7, scenery: scooch_core::Scenery::Auto };
+        daemon.store.save(&state).unwrap();
+        let pictures = scratch("owner-moves-pictures");
+        let source = pictures.join("sequoia.png");
+        std::fs::write(&source, scooch_core::encode_png(&image).unwrap()).unwrap();
+        fake.show("main", &source);
+        let owner = [(2622.0, 1360.0, 256.0, 224.0), (2651.552, 16.0, 196.89578, 190.0), (2662.1433, 464.0, 175.71318, 190.0), (2664.2092, 240.0, 171.58144, 190.0), (2675.709, 688.0, 148.58185, 190.0), (2686.0, 1136.0, 128.0, 190.0)];
+        let icons: Vec<Rect> = owner.iter().map(|&(x, y, w, h)| Rect { x, y, w, h }).collect();
+        fake.place(icons.clone());
+        println!("first tick {:?}", timed_tick(&daemon));
+        writers_done();
+        println!("tick after the first set {:?}", timed_tick(&daemon));
+        writers_done();
+        let spots = [(1300.0, 800.0), (2400.0, 1360.0), (600.0, 300.0), (2622.0, 1360.0), (1440.0, 900.0), (200.0, 1500.0), (2000.0, 200.0), (900.0, 1200.0), (2622.0, 1360.0), (1700.0, 600.0)];
+        let mut laps: HashMap<String, Vec<u64>> = HashMap::new();
+        let mut outcomes = Vec::new();
+        for index in 0..20 {
+            let (x, y) = spots[index % spots.len()];
+            let mut placed = icons.clone();
+            placed[0] = Rect { x, y, ..icons[0] };
+            fake.place(placed);
+            let (outcome, said) = timed_tick(&daemon);
+            outcomes.push(outcome);
+            for (name, ms) in lap_table(&said) {
+                laps.entry(name).or_default().push(ms);
+            }
+            writers_done();
+        }
+        println!("twenty moves {outcomes:?}");
+        let mut names: Vec<&String> = laps.keys().collect();
+        names.sort();
+        for name in names {
+            let mut values = laps[name].clone();
+            values.sort();
+            println!("lap {name}: median {} max {} of {}", values[values.len() / 2], values[values.len() - 1], values.len());
+        }
+        let after_moves = folder_bytes(&daemon.store.root);
+        println!("after twenty moves {} bytes in {:?}", after_moves.iter().map(|(_, size)| size).sum::<u64>(), after_moves);
+        let other = pictures.join("other.png");
+        let flipped = RgbImage::from_fn(image.width(), image.height(), |x, y| *image.get_pixel(image.width() - 1 - x, y));
+        std::fs::write(&other, scooch_core::encode_png(&flipped).unwrap()).unwrap();
+        fake.show("main", &other);
+        println!("picture change {:?}", timed_tick(&daemon));
+        writers_done();
+        println!("tick after the change {:?}", timed_tick(&daemon));
+        writers_done();
+        let after_change = folder_bytes(&daemon.store.root);
+        println!("after the picture change {} bytes in {:?}", after_change.iter().map(|(_, size)| size).sum::<u64>(), after_change);
+    }
+
     #[test]
     fn the_tick_line_gives_the_cpu_from_the_wake_to_the_set_and_the_writers_beside_it() {
         let woke = Spent { thread: Duration::from_millis(10), process: Duration::from_millis(30), writers: 1 };
@@ -4809,7 +5012,7 @@ pub mod tests {
                 assert!(at(&cold, "set ") < at(&cold, "tables main"), "{cold:?}");
             }
             let name = name_of(&fake.showing("main"));
-            let tables: Vec<String> = std::fs::read_dir(daemon.store.tables()).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+            let tables = table_names(&daemon);
             assert!(tables.iter().any(|file| file.starts_with(&format!("{name}.")) && file.ends_with(".tables")), "scenery {scenery} {tables:?}");
         }
     }
@@ -4822,7 +5025,7 @@ pub mod tests {
         let state = daemon.store.load();
         let entry = &state.screens["main"];
         let on_screen = daemon.store.tables_for(entry.output.as_ref().unwrap(), tables_key(&entry.source, &state.options).unwrap());
-        std::fs::write(&on_screen, b"SCBT torn").unwrap();
+        write_tables(&daemon, &on_screen, b"SCBT torn");
         script.lock().unwrap().slow_hello = Duration::from_secs(60);
         daemon.glider.lock().unwrap().reset_for_test();
         daemon.glider.lock().unwrap().keep_parked();
@@ -4858,7 +5061,7 @@ pub mod tests {
         for scenery in [true, false] {
             let (daemon, fake, script, _) = cold_skip(&format!("cold-skip-next-{scenery}"), scenery);
             let name = name_of(&fake.showing("main"));
-            let tables: Vec<String> = std::fs::read_dir(daemon.store.tables()).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+            let tables = table_names(&daemon);
             assert!(tables.iter().any(|file| file.starts_with(&format!("{name}.")) && file.ends_with(".tables")), "scenery {scenery} {tables:?}");
             script.lock().unwrap().slow_hello = Duration::ZERO;
             fake.events.lock().unwrap().clear();
@@ -5116,14 +5319,14 @@ pub mod tests {
         daemon.tick();
         let output = daemon.store.load().screens["main"].output.clone().unwrap();
         let name = output.file_name().unwrap().to_string_lossy().into_owned();
-        let file = std::fs::read_dir(daemon.store.tables()).unwrap().flatten().map(|entry| entry.path()).find(|path| path.file_name().is_some_and(|file| file.to_string_lossy().starts_with(&name)) && path.extension().is_some_and(|ext| ext == "tables")).unwrap();
-        let mut bytes = std::fs::read(&file).unwrap();
+        let file = held_tables(&daemon).into_iter().find(|path| path.file_name().is_some_and(|file| file.to_string_lossy().starts_with(&name)) && path.extension().is_some_and(|ext| ext == "tables")).unwrap();
+        let mut bytes = read_tables(&file);
         assert_eq!(bytes[4..8], scooch_core::TABLES_VERSION.to_le_bytes());
         bytes[4..8].copy_from_slice(&(scooch_core::TABLES_VERSION - 1).to_le_bytes());
         let body = bytes.len() - 8;
         let sum = crate::live::canvas::fingerprint(0, 0, &bytes[..body]);
         bytes[body..].copy_from_slice(&sum.to_le_bytes());
-        std::fs::write(&file, &bytes).unwrap();
+        write_tables(&daemon, &file, &bytes);
         fake.events.lock().unwrap().clear();
         let before = *spawned.lock().unwrap();
         fake.place(vec![moved_subject()]);
@@ -5292,6 +5495,27 @@ pub mod tests {
     }
 
     #[test]
+    fn a_drop_after_a_drag_start_is_read_again_while_finder_lags() {
+        let (daemon, fake, _) = rig("quick-lag", vec![screen("main", 0.0, 1.0)]);
+        fake.place(vec![subject()]);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        for (dragged, lag) in [(true, 110), (false, 250)] {
+            fake.place(vec![subject()]);
+            daemon.tick();
+            *fake.drop_seen.lock().unwrap() = true;
+            daemon.dragging.store(dragged, Ordering::SeqCst);
+            let later = fake.clone();
+            let moving = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(lag));
+                later.place(vec![moved_subject()]);
+            });
+            assert_eq!(daemon.quick_look(), dragged, "dragged {dragged}");
+            moving.join().unwrap();
+            daemon.tick();
+        }
+    }
+
+    #[test]
     fn a_move_seen_only_on_the_second_read_is_still_taken() {
         let (daemon, fake, _) = rig("quick-second", vec![screen("main", 0.0, 1.0)]);
         fake.place(vec![subject()]);
@@ -5413,7 +5637,7 @@ pub mod tests {
         daemon.gather(&signal);
         assert!(started.elapsed() >= Duration::from_millis(200), "the later change did not settle, {:?}", started.elapsed());
         assert!(daemon.handed.lock().unwrap().is_none());
-        assert_eq!(outcome(&daemon.tick()), Outcome::Plain);
+        assert!(matches!(outcome(&daemon.tick()), Outcome::Plain | Outcome::Kept));
     }
 
     #[test]
@@ -5439,7 +5663,7 @@ pub mod tests {
         assert!(Instant::now() >= woke + QUIET, "the wake during the tick did not settle, gather ended {:?} after it", woke.elapsed());
         assert!(daemon.handed.lock().unwrap().is_none(), "the wake during the tick was taken at once");
         assert_eq!(fake.snapshots.load(Ordering::SeqCst), before);
-        assert_eq!(outcome(&daemon.tick()), Outcome::Plain);
+        assert!(matches!(outcome(&daemon.tick()), Outcome::Plain | Outcome::Kept));
         assert_eq!(fake.snapshots.load(Ordering::SeqCst), before + 1);
     }
 
@@ -5663,7 +5887,7 @@ pub mod tests {
         let state = daemon.store.load();
         let output = state.screens["main"].output.clone().unwrap();
         let tables = daemon.store.tables_for(&output, tables_key(&state.screens["main"].source, &state.options).unwrap());
-        (std::fs::read(&output).unwrap(), std::fs::read(tables).unwrap())
+        (std::fs::read(&output).unwrap(), read_tables(&tables))
     }
 
     #[test]
@@ -5959,11 +6183,12 @@ pub mod tests {
         fake.place(vec![subject()]);
         daemon.tick();
         let started = Instant::now();
-        while std::fs::remove_dir_all(daemon.store.tables()).is_err() && started.elapsed() < Duration::from_secs(10) {
+        while daemon.store.tables().exists() && std::fs::remove_dir_all(daemon.store.tables()).is_err() && started.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(50));
         }
         std::thread::sleep(Duration::from_millis(300));
         let _ = std::fs::remove_dir_all(daemon.store.tables());
+        crate::live::shelf::keep(&daemon.store.tables(), &[]);
         fake.place(vec![moved_subject()]);
         assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
         assert!(!layered(&fake), "{:?}", events(&fake));

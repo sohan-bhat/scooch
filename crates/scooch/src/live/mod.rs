@@ -2,6 +2,70 @@ pub mod canvas;
 pub mod still;
 pub mod helper;
 
+pub mod shelf {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    static HELD: Mutex<Vec<(PathBuf, Arc<Vec<u8>>)>> = Mutex::new(Vec::new());
+
+    pub const DISK: &str = "SCOOCH_TABLES_ON_DISK";
+
+    pub fn used() -> bool {
+        static USED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *USED.get_or_init(|| cfg!(target_os = "macos") && std::env::var_os(DISK).is_none_or(|value| value.is_empty() || value == "0"))
+    }
+
+    fn held() -> std::sync::MutexGuard<'static, Vec<(PathBuf, Arc<Vec<u8>>)>> {
+        HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn put(path: &Path, bytes: Vec<u8>) {
+        let mut held = held();
+        held.retain(|(kept, _)| kept != path);
+        held.push((path.to_path_buf(), Arc::new(bytes)));
+    }
+
+    pub fn get(path: &Path) -> Option<Arc<Vec<u8>>> {
+        held().iter().find(|(kept, _)| kept == path).map(|(_, bytes)| bytes.clone())
+    }
+
+    pub fn has(path: &Path) -> bool {
+        held().iter().any(|(kept, _)| kept == path)
+    }
+
+    pub fn rename(from: &Path, to: &Path) -> bool {
+        let mut held = held();
+        let Some(index) = held.iter().position(|(kept, _)| kept == from) else { return false };
+        let (_, bytes) = held.remove(index);
+        held.retain(|(kept, _)| kept != to);
+        held.push((to.to_path_buf(), bytes));
+        true
+    }
+
+    pub fn remove(path: &Path) {
+        held().retain(|(kept, _)| kept != path);
+    }
+
+    pub fn keep(folder: &Path, wanted: &[PathBuf]) {
+        held().retain(|(kept, _)| !kept.starts_with(folder) || wanted.contains(kept));
+    }
+
+    pub fn listed(folder: &Path) -> Vec<PathBuf> {
+        held().iter().filter(|(kept, _)| kept.starts_with(folder)).map(|(kept, _)| kept.clone()).collect()
+    }
+
+    pub fn bytes() -> usize {
+        held().iter().map(|(_, bytes)| bytes.len()).sum()
+    }
+
+    pub fn read(path: &Path) -> std::io::Result<Arc<Vec<u8>>> {
+        match get(path) {
+            Some(bytes) => Ok(bytes),
+            None => std::fs::read(path).map(Arc::new),
+        }
+    }
+}
+
 use crate::platform::Screen;
 use anyhow::{anyhow, bail, Context, Result};
 use scooch_core::Rect;
@@ -9,7 +73,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -189,7 +253,7 @@ struct Pipe {
 }
 
 impl Pipe {
-    fn new(mut input: ChildStdin) -> Result<Pipe> {
+    fn new(mut input: impl Write + Send + 'static) -> Result<Pipe> {
         let (lines, waiting) = mpsc::channel::<String>();
         let backlog = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let written = backlog.clone();
@@ -213,8 +277,15 @@ impl Pipe {
     }
 }
 
+enum Peer {
+    Child(Child),
+    #[cfg(target_os = "macos")]
+    Inner(Arc<std::sync::atomic::AtomicBool>),
+}
+
 pub struct Helper {
-    child: Child,
+    peer: Peer,
+    hushed: Arc<std::sync::atomic::AtomicBool>,
     input: Option<Pipe>,
     replies: mpsc::Receiver<(Instant, Reply)>,
     #[cfg(windows)]
@@ -269,7 +340,31 @@ impl Helper {
         #[cfg(windows)]
         let guard = job::guard(&child).ok();
         let output = child.stdout.take().context("the helper has no output")?;
+        let pid = child.id();
+        let input = child.stdin.take();
+        Self::connect(Peer::Child(child), (output, input), pid, launched, watch, #[cfg(windows)] guard)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn inner(watch: Option<Watch>) -> Result<Helper> {
+        let launched = Instant::now();
+        let (commands, heard) = pipe()?;
+        let (replies, said) = pipe()?;
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hushed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let out: helper::Out = Arc::new(std::sync::Mutex::new(Box::new(replies)));
+        crate::platform::macos::host::start(Box::new(heard), out, (ended.clone(), hushed.clone()));
+        Self::connect_hushed(Peer::Inner(ended), (said, Some(commands)), std::process::id(), launched, watch, hushed)
+    }
+
+    fn connect(peer: Peer, ends: (impl std::io::Read + Send + 'static, Option<impl Write + Send + 'static>), pid: u32, launched: Instant, watch: Option<Watch>, #[cfg(windows)] guard: Option<job::Guard>) -> Result<Helper> {
+        Self::connect_hushed(peer, ends, pid, launched, watch, Arc::new(std::sync::atomic::AtomicBool::new(false)), #[cfg(windows)] guard)
+    }
+
+    fn connect_hushed(peer: Peer, (output, input): (impl std::io::Read + Send + 'static, Option<impl Write + Send + 'static>), pid: u32, launched: Instant, watch: Option<Watch>, hushed: Arc<std::sync::atomic::AtomicBool>, #[cfg(windows)] guard: Option<job::Guard>) -> Result<Helper> {
         let (sender, replies) = mpsc::channel();
+        let quiet = hushed.clone();
+        let watch = watch.map(|watch| -> Watch { Box::new(move |reply: Option<&Reply>| if !quiet.load(std::sync::atomic::Ordering::SeqCst) { watch(reply) }) });
         std::thread::Builder::new().name("scooch-live-replies".into()).spawn(move || {
             for text in BufReader::new(output).lines() {
                 let Ok(text) = text else { break };
@@ -286,10 +381,10 @@ impl Helper {
                 watch(None);
             }
         })?;
-        let pid = child.id();
-        let input = child.stdin.take().map(Pipe::new).transpose()?;
+        let input = input.map(Pipe::new).transpose()?;
         let mut helper = Helper {
-            child,
+            peer,
+            hushed,
             input,
             replies,
             #[cfg(windows)]
@@ -451,11 +546,23 @@ impl Helper {
     }
 
     pub fn exited(&mut self) -> bool {
-        self.child.try_wait().ok().flatten().is_some()
+        match &mut self.peer {
+            Peer::Child(child) => child.try_wait().ok().flatten().is_some(),
+            #[cfg(target_os = "macos")]
+            Peer::Inner(ended) => ended.load(std::sync::atomic::Ordering::SeqCst),
+        }
     }
 
     pub fn broke(&mut self) -> bool {
-        self.child.try_wait().ok().flatten().is_some_and(|status| !status.success())
+        match &mut self.peer {
+            Peer::Child(child) => child.try_wait().ok().flatten().is_some_and(|status| !status.success()),
+            #[cfg(target_os = "macos")]
+            Peer::Inner(_) => false,
+        }
+    }
+
+    pub fn inside(&self) -> bool {
+        !matches!(self.peer, Peer::Child(_))
     }
 
     pub fn wait_exit(&mut self, limit: Duration) -> Option<Duration> {
@@ -472,17 +579,37 @@ impl Helper {
 
 impl Drop for Helper {
     fn drop(&mut self) {
+        self.hushed.store(true, std::sync::atomic::Ordering::SeqCst);
         if self.input.is_some() {
             let _ = self.send(&Command::Quit);
         }
         self.input = None;
         if self.wait_exit(QUIT_WAIT).is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            match &mut self.peer {
+                Peer::Child(child) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                #[cfg(target_os = "macos")]
+                Peer::Inner(_) => {}
+            }
         }
         #[cfg(windows)]
         drop(self.guard.take());
     }
+}
+
+#[cfg(target_os = "macos")]
+fn pipe() -> Result<(std::fs::File, std::fs::File)> {
+    use std::os::fd::FromRawFd;
+    let mut ends = [0; 2];
+    if unsafe { libc::pipe(ends.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("the pipe to the glide could not be made");
+    }
+    for end in ends {
+        unsafe { libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    Ok(unsafe { (std::fs::File::from_raw_fd(ends[1]), std::fs::File::from_raw_fd(ends[0])) })
 }
 
 #[cfg(windows)]

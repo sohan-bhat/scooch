@@ -1171,6 +1171,7 @@ mod probe {
             "5d Cold drags" => 1_421_507,
             "5e Bare wakes" => 600_083,
             "5f Finder after the drop" => 60_000,
+            "5j The owner's layout on Sequoia Sunrise" => 120_000,
             "6 Idle" => 71_080,
             "7 Off" => 2_687,
             "8 Second cycle" => 277_539,
@@ -1315,6 +1316,7 @@ mod probe {
         }
         let home = home.canonicalize().unwrap_or(home);
         std::env::set_var("SCOOCH_HOME", &home);
+        std::env::set_var(scooch::live::shelf::DISK, "1");
         let Ok(log) = fs::File::create(out.join("raw.log")) else {
             eprintln!("macprobe could not write its log, so check the disk.");
             return ExitCode::from(2);
@@ -1394,6 +1396,8 @@ mod probe {
         probe.section("5d Drags after a start", cold_drags_check);
         probe.section("5e Quiet minutes and a move after them", rest_check);
         probe.section("5f Finder after the drop", finder_after_drop);
+        probe.section("5i One light process", slim_check);
+        probe.section("5j The owner's layout on Sequoia Sunrise", owner_check);
         probe.section("6 Idle", idle);
         probe.section("7 Off", off);
         probe.section("8 Second cycle", second_cycle);
@@ -4112,7 +4116,15 @@ mod probe {
     }
 
     fn helper_pids(p: &mut Probe) -> Vec<i32> {
-        p.tool("/usr/bin/pgrep", &["-f", "live-helper"]).out.lines().filter_map(|line| line.trim().parse().ok()).collect()
+        let apart: Vec<i32> = p.tool("/usr/bin/pgrep", &["-f", "live-helper"]).out.lines().filter_map(|line| line.trim().parse().ok()).collect();
+        match scooch_pid(p).filter(|_| apart.is_empty()) {
+            Some(daemon) if glide_inside(daemon) => vec![daemon],
+            _ => apart,
+        }
+    }
+
+    fn glide_inside(daemon: i32) -> bool {
+        threads(daemon).iter().any(|(_, name, _, _)| name == "scooch-live-protocol" || name == "scooch-live-late")
     }
 
     fn strong_ink(baseline: &Shot, field: &Shot, rect: &Rect, screen: &Screen) -> Vec<(usize, usize)> {
@@ -4505,7 +4517,8 @@ mod probe {
                 count = now;
                 since = Instant::now();
             }
-            let idle = since.elapsed() >= Duration::from_millis(1500) && scooch_pid(p).is_some_and(|pid| writer_threads(pid).is_empty()) && helpers_now().len() == helpers;
+            let alive = scooch_pid(p).filter(|pid| glide_inside(*pid)).map_or_else(|| helpers_now().len(), |_| 1);
+            let idle = since.elapsed() >= Duration::from_millis(1500) && scooch_pid(p).is_some_and(|pid| writer_threads(pid).is_empty()) && alive == helpers;
             if idle || started.elapsed() >= limit {
                 return (started.elapsed().as_millis(), idle);
             }
@@ -5249,6 +5262,377 @@ mod probe {
         result
     }
 
+    const SEQUOIA: &str = "/System/Library/Desktop Pictures/.wallpapers/Sequoia Sunrise/Sequoia Sunrise.heic";
+    const SLIM_MOVES: usize = 20;
+    const STATUS_LAYER: i64 = 25;
+    const MENU: &str = "SCOOCH_MENU";
+
+    struct Running {
+        pid: i32,
+        command: String,
+        resident: f64,
+        footprint: f64,
+    }
+
+    fn scooch_now() -> Vec<Running> {
+        let listed = Command::new("/bin/ps").args(["-axo", "pid=,command="]).output().map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default();
+        listed
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                let (pid, command) = line.split_once(' ')?;
+                let program = command.split(" --").next().unwrap_or(command).split(" watch").next().unwrap_or(command);
+                let named = Path::new(program.trim()).file_name().is_some_and(|name| name == "scooch" || name == "scooch-app");
+                let pid: i32 = pid.trim().parse().ok()?;
+                let usage = rusage(pid)?;
+                named.then(|| Running { pid, command: command.chars().take(120).collect(), resident: usage.resident as f64 / 1_048_576.0, footprint: usage.footprint as f64 / 1_048_576.0 })
+            })
+            .collect()
+    }
+
+    fn told(running: &[Running]) -> String {
+        let each: Vec<String> = running.iter().map(|one| format!("{} `{}` resident {:.1} MB footprint {:.1} MB", one.pid, one.command, one.resident, one.footprint)).collect();
+        format!("{} processes, resident {:.1} MB and footprint {:.1} MB in all, {each:?}", running.len(), running.iter().map(|one| one.resident).sum::<f64>(), running.iter().map(|one| one.footprint).sum::<f64>())
+    }
+
+    fn folder_files(folder: &Path) -> Vec<(String, u64)> {
+        let mut found = Vec::new();
+        let mut waiting = vec![folder.to_path_buf()];
+        while let Some(at) = waiting.pop() {
+            for entry in fs::read_dir(&at).into_iter().flatten().flatten() {
+                let path = entry.path();
+                match entry.metadata() {
+                    Ok(meta) if meta.is_dir() => waiting.push(path),
+                    Ok(meta) => found.push((path.strip_prefix(folder).unwrap_or(&path).to_string_lossy().into_owned(), meta.len())),
+                    Err(_) => {}
+                }
+            }
+        }
+        found.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+        found
+    }
+
+    fn restart_with_menu(p: &mut Probe) -> Result<bool> {
+        std::env::set_var(MENU, "1");
+        std::env::remove_var(scooch::live::shelf::DISK);
+        let restarted = restart_daemon(p, false);
+        std::env::remove_var(MENU);
+        std::env::set_var(scooch::live::shelf::DISK, "1");
+        restarted
+    }
+
+    fn slim_check(p: &mut Probe) -> Result<()> {
+        let since = daemon_log(p).lines().count();
+        if !restart_with_menu(p)? {
+            p.line("- the daemon here is the login item, so the light process checks were skipped".to_string());
+            return Ok(());
+        }
+        let result = slim(p, since);
+        put_motion_back(p);
+        restart_daemon(p, false)?;
+        result
+    }
+
+    fn slim(p: &mut Probe, since: usize) -> Result<()> {
+        let screen = main_screen(p)?;
+        let name = PROBES[0].0;
+        if dismiss_prompt(p).is_none() {
+            p.line("- the moves need Apple Events to Finder, which the open consent window blocks, so they were skipped".to_string());
+            return Ok(());
+        }
+        if scooch_pid(p).is_none() {
+            p.fail("no daemon runs for the light process checks");
+            return Ok(());
+        }
+        set_motion(p, false);
+        poke(p);
+        if state(p)["glide"] != serde_json::json!(true) {
+            let _ = p.scooch(&["glide"], LIMIT);
+        }
+        if wait_parked(p, since, Duration::from_secs(60)).is_none() {
+            p.fail("the glide never parked within 60 s of the daemon's start, so the light process checks were not judged");
+            return Ok(());
+        }
+        let sequoia = Path::new(SEQUOIA);
+        let picture = if sequoia.is_file() { sequoia.to_path_buf() } else { p.subject.clone().context("the probe made no subject picture")? };
+        let ran = p.scooch(&["use", &picture.to_string_lossy()], Duration::from_secs(60));
+        let switched = wait_render(p, Duration::from_secs(45), Some(&picture), false);
+        p.line(format!("- the picture for these moves {}, Sequoia Sunrise on this runner {}, scooch use exit {:?}, rendered after {:?} ms, screen {}x{} pixels", picture.display(), sequoia.is_file(), ran.code, switched.map(|time| time.as_millis()), pixels(&screen).0, pixels(&screen).1));
+        quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
+        let since = daemon_log(p).lines().count();
+        restart_with_menu(p)?;
+        let parked = wait_parked(p, since, Duration::from_secs(60));
+        p.line(format!("- the daemon restarted, the glide parked {} ms after its launch", parked.map_or("never".to_string(), |ms| ms.to_string())));
+        let subject = (screen.frame.x + screen.frame.w * 0.5, screen.frame.y + screen.frame.h * 0.5);
+        let aside = (screen.frame.x + screen.frame.w * 0.38, screen.frame.y + screen.frame.h * 0.5);
+        let mut last = Instant::now();
+        let first = cold_one(p, &screen, name, (subject, aside), ("first after the start", 0), &mut last);
+        let line_set = first.said.as_deref().and_then(|line| number_after(line, ", set "));
+        p.line(format!("- the first move after a start, set {:?} ms after the drop by the probe and {} ms by the daemon's line, glided {}", first.set, rounded(line_set), first.glided));
+        let daemon = scooch_pid(p);
+        let menu = daemon.map(|pid| layer::every_window().into_iter().filter(|window| window.pid == pid as i64 && window.layer == STATUS_LAYER).count());
+        p.line(format!("- after the start, Scooch {}, menu bar windows of the daemon {menu:?}", told(&scooch_now())));
+        let (mut firsts, mut sets, mut probed, mut glided, mut during) = (Vec::new(), Vec::new(), Vec::new(), 0, Vec::new());
+        for index in 0..SLIM_MOVES {
+            quiet_log(p, Duration::from_millis(800), Duration::from_secs(10));
+            let desktop = platform::current().ok();
+            let before = desktop.as_ref().and_then(|desktop| desktop.wallpaper(&screen).ok().flatten());
+            let from = position(p, name).unwrap_or(subject);
+            let to = if (from.0 - subject.0).abs() < 5.0 { aside } else { subject };
+            let lines = daemon_log(p).lines().count();
+            drag(from, to);
+            let acted = Instant::now();
+            if index == SLIM_MOVES / 2 {
+                std::thread::sleep(Duration::from_millis(150));
+                during = scooch_now();
+            }
+            let set = wait_until(Duration::from_secs(12), || desktop.as_ref().and_then(|desktop| desktop.wallpaper(&screen).ok().flatten()) != before).map(|_| acted.elapsed().as_millis() as f64);
+            let home = p.home.clone();
+            let _ = wait_until(Duration::from_secs(6), || move_line(&new_lines(&fs::read_to_string(home.join("watch.log")).unwrap_or_default(), lines)).is_some());
+            let said = move_line(&new_lines(&daemon_log(p), lines));
+            glided += usize::from(said.as_deref().is_some_and(|line| line.contains(" glide slid")));
+            firsts.extend(said.as_deref().and_then(|line| number_after(line, ", first moving frame ")));
+            sets.extend(said.as_deref().and_then(|line| number_after(line, ", set ")));
+            probed.extend(set);
+        }
+        p.line(format!("- {SLIM_MOVES} moves, {glided} glided, from the drop the first moving frame {}, the set by the daemon's line {}, the set by the probe {}", stats(&firsts), stats(&sets), stats(&probed)));
+        p.line(format!("- during a slide, 150 ms after the drop, Scooch {}", told(&during)));
+        quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
+        std::thread::sleep(Duration::from_secs(35));
+        p.line(format!("- at rest, 35 s after the last move, Scooch {}", told(&scooch_now())));
+        if let Some(pid) = scooch_pid(p) {
+            quiet_minute(p, pid, "the daemon with its menu bar icon asked for")?;
+        }
+        let (width, height) = pixels(&screen);
+        let other = picture_file(p, "probe-slim.jpg", &subject_picture(width, height, (0.35, 0.55)))?;
+        let ran = p.scooch(&["use", &other.to_string_lossy()], Duration::from_secs(60));
+        let switched = wait_render(p, Duration::from_secs(45), Some(&other), false);
+        quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
+        std::thread::sleep(Duration::from_secs(3));
+        let files = folder_files(&p.home);
+        let total: u64 = files.iter().map(|(_, size)| size).sum();
+        let log: u64 = files.iter().filter(|(name, _)| name == "watch.log").map(|(_, size)| size).sum();
+        let big: Vec<String> = files.iter().filter(|(_, size)| *size >= 50_000).map(|(name, size)| format!("{name} {:.2} MB", *size as f64 / 1_048_576.0)).collect();
+        p.line(format!("- a picture change, scooch use exit {:?}, rendered after {:?} ms", ran.code, switched.map(|time| time.as_millis())));
+        p.line(format!("- the data folder after {SLIM_MOVES} moves and one picture change holds {:.2} MB in {} files, {:.2} MB without the traced watch.log, files of 50 KB or more {big:?}", total as f64 / 1_048_576.0, files.len(), total.saturating_sub(log) as f64 / 1_048_576.0));
+        Ok(())
+    }
+
+    const OWNER_SCREEN: (f32, f32) = (2880.0, 1800.0);
+    const OWNER_COLUMN: f32 = 2750.0;
+    const OWNER_SLOTS: [f32; 7] = [16.0, 240.0, 464.0, 688.0, 912.0, 1136.0, 1360.0];
+    const OWNER_LAYOUT: [[f32; 4]; 7] = [
+        [2651.552, 16.0, 196.896, 190.0],
+        [2664.5, 240.0, 171.0, 190.0],
+        [2661.5, 464.0, 177.0, 190.0],
+        [505.5, 533.0, 253.0, 224.0],
+        [1049.5, 443.0, 256.0, 224.0],
+        [1474.5, 632.0, 148.0, 190.0],
+        [1969.5, 573.0, 128.0, 190.0],
+    ];
+    const OWNER_MOVERS: usize = 3;
+    const OWNER_EXTRA: [&str; 3] = ["scooch-owner-5.txt", "scooch-owner-6.txt", "scooch-owner-7.txt"];
+    const ICON_DROP: f32 = 24.0;
+    const GRID: usize = 33;
+
+    fn owner_spot(screen: &Screen, centre: (f32, f32)) -> (f32, f32) {
+        let x = screen.frame.x + centre.0 / OWNER_SCREEN.0 * screen.frame.w;
+        let y = screen.frame.y + centre.1 / OWNER_SCREEN.1 * screen.frame.h - ICON_DROP;
+        (x.clamp(screen.frame.x + 60.0, screen.frame.x + screen.frame.w - 60.0), y.clamp(screen.frame.y + 60.0, screen.frame.y + screen.frame.h - 80.0))
+    }
+
+    fn owner_target(screen: &Screen, index: usize) -> (f32, f32) {
+        let [x, y, w, h] = OWNER_LAYOUT[index];
+        owner_spot(screen, (x + w / 2.0, y + h / 2.0))
+    }
+
+    fn owner_start(screen: &Screen, index: usize) -> (f32, f32) {
+        owner_spot(screen, (OWNER_COLUMN, OWNER_SLOTS[index] + 95.0))
+    }
+
+    fn table_at(table: &[f32], t: f64) -> f64 {
+        let f = t.clamp(0.0, 1.0) * (table.len() - 1) as f64;
+        let k = (f as usize).min(table.len() - 2);
+        table[k] as f64 + (table[k + 1] as f64 - table[k] as f64) * (f - k as f64)
+    }
+
+    fn table_back(table: &[f32], x: f64) -> f64 {
+        let last = table.len() - 1;
+        let rising = table[last] > table[0];
+        let value = |k: usize| if rising { table[k] as f64 } else { table[last - k] as f64 };
+        let k = (0..last).find(|k| x <= value(k + 1)).unwrap_or(last - 1);
+        let (a, b) = (value(k), value(k + 1));
+        let t = (k as f64 + (x - a) / (b - a).max(1e-12)) / last as f64;
+        if rising {
+            t
+        } else {
+            1.0 - t
+        }
+    }
+
+    fn moved_pixels(old: &scooch_core::Placement, new: &scooch_core::Placement, (width, height): (u32, u32)) -> Option<f64> {
+        if [&old.fx, &old.fy, &new.fx, &new.fy].iter().any(|table| table.len() < 2) {
+            return None;
+        }
+        let (w, h) = (width as f64, height as f64);
+        let mut sum = 0.0;
+        for i in 0..GRID {
+            for j in 0..GRID {
+                let (u, v) = (i as f64 / (GRID - 1) as f64, j as f64 / (GRID - 1) as f64);
+                let (u0, v0) = (table_back(&old.fx, table_at(&new.fx, u)), table_back(&old.fy, table_at(&new.fy, v)));
+                sum += (((u - u0) * w).powi(2) + ((v - v0) * h).powi(2)).sqrt();
+            }
+        }
+        Some(sum / (GRID * GRID) as f64)
+    }
+
+    fn picture_size(p: &mut Probe, picture: &str) -> Option<(u32, u32)> {
+        let read = p.tool("/usr/bin/sips", &["-g", "pixelWidth", "-g", "pixelHeight", picture]);
+        let value = |key: &str| read.out.lines().find_map(|line| line.trim().strip_prefix(key).and_then(|rest| rest.trim().parse::<u32>().ok()));
+        value("pixelWidth:").zip(value("pixelHeight:"))
+    }
+
+    fn plain_placement((width, height): (u32, u32), (screen_width, screen_height): (u32, u32)) -> scooch_core::Placement {
+        let (picture, shown) = (width as f32 / height.max(1) as f32, screen_width as f32 / screen_height.max(1) as f32);
+        let (cw, ch) = if picture > shown { (shown / picture, 1.0) } else { (1.0, picture / shown) };
+        let (x0, y0) = ((1.0 - cw) / 2.0, (1.0 - ch) / 2.0);
+        scooch_core::Placement { fx: vec![x0, x0 + cw], fy: vec![y0, y0 + ch], zoom: 1.0, mirrored: false, crop: [x0, y0, cw, ch], shift: [0.0, 0.0] }
+    }
+
+    fn from_plain(plain: Option<&scooch_core::Placement>, placement: Option<&scooch_core::Placement>, size: (u32, u32)) -> String {
+        plain.zip(placement).and_then(|(plain, placement)| moved_pixels(plain, placement, size)).map_or("an unread number of".to_string(), |moved| format!("{moved:.0}"))
+    }
+
+    fn screen_entry(p: &Probe, screen: &Screen) -> serde_json::Value {
+        let state = state(p);
+        let screens = state["screens"].as_object().cloned().unwrap_or_default();
+        screens.get(&screen.id).or_else(|| screens.values().next()).cloned().unwrap_or_default()
+    }
+
+    fn placement_now(p: &Probe, screen: &Screen) -> Option<scooch_core::Placement> {
+        serde_json::from_value(screen_entry(p, screen)["placement"].clone()).ok()
+    }
+
+    fn told_placement(placement: Option<&scooch_core::Placement>) -> String {
+        placement.map_or("none".to_string(), |placement| format!("zoom {:.2} crop [{:.3} {:.3} {:.3} {:.3}]", placement.zoom, placement.crop[0], placement.crop[1], placement.crop[2], placement.crop[3]))
+    }
+
+    fn owner_check(p: &mut Probe) -> Result<()> {
+        let sequoia = Path::new(SEQUOIA);
+        if !sequoia.is_file() {
+            p.limit("Sequoia Sunrise is not on this runner, so the owner's layout was not tried on it");
+            return Ok(());
+        }
+        if dismiss_prompt(p).is_none() {
+            p.line("- the moves need Apple Events to Finder, which the open consent window blocks, so they were skipped".to_string());
+            return Ok(());
+        }
+        if scooch_pid(p).is_none() {
+            p.fail("no daemon runs for the owner's layout");
+            return Ok(());
+        }
+        let screen = main_screen(p)?;
+        let mut names: Vec<String> = PROBES.iter().map(|(name, _)| name.to_string()).collect();
+        for extra in OWNER_EXTRA {
+            let path = p.desktop.join(extra);
+            fs::write(&path, b"scooch probe")?;
+            p.made.push(path);
+            names.push(extra.to_string());
+        }
+        let kept: Vec<Option<(f32, f32)>> = PROBES.iter().map(|(name, _)| position(p, name)).collect();
+        set_motion(p, false);
+        if state(p)["glide"] != serde_json::json!(true) {
+            let _ = p.scooch(&["glide"], LIMIT);
+        }
+        let result = owner_moves(p, &screen, &names);
+        for ((name, _), at) in PROBES.iter().zip(kept) {
+            if let Some(at) = at {
+                let _ = place(p, name, at);
+            }
+        }
+        for extra in OWNER_EXTRA {
+            let path = p.desktop.join(extra);
+            let _ = fs::remove_file(&path);
+            p.made.retain(|made| made != &path);
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        poke(p);
+        quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
+        put_motion_back(p);
+        result
+    }
+
+    fn owner_moves(p: &mut Probe, screen: &Screen, names: &[String]) -> Result<()> {
+        let size = pixels(screen);
+        std::thread::sleep(Duration::from_millis(1500));
+        for (index, name) in names.iter().enumerate() {
+            let _ = place(p, name, owner_start(screen, index));
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        let ran = p.scooch(&["use", SEQUOIA], Duration::from_secs(60));
+        let rendered = wait_render(p, Duration::from_secs(45), Some(Path::new(SEQUOIA)), false);
+        poke(p);
+        quiet_log(p, Duration::from_millis(1500), Duration::from_secs(20));
+        let start = placement_now(p, screen);
+        let plain = picture_size(p, SEQUOIA).map(|picture| plain_placement(picture, size));
+        let spots: Vec<String> = names.iter().map(|name| position(p, name).map_or("unread".to_string(), |at| format!("{:.0},{:.0}", at.0, at.1))).collect();
+        p.line(format!("- Sequoia Sunrise on a {}x{} pixel screen at scale {}, scooch use exit {:?}, rendered after {:?} ms, {} icons in the owner's right column at {spots:?}, placement {}", size.0, size.1, screen.scale, ran.code, rendered.map(|time| time.as_millis()), names.len(), told_placement(start.as_ref())));
+        p.line(format!("- that placement sits {} px from the plain centred picture of {:?}", from_plain(plain.as_ref(), start.as_ref(), size), plain.as_ref().map(|plain| plain.crop)));
+        let mut previous = start.clone();
+        let (mut sizes, mut zooms, mut answered) = (Vec::new(), Vec::new(), 0);
+        for index in OWNER_MOVERS..names.len() {
+            quiet_log(p, Duration::from_millis(800), Duration::from_secs(10));
+            let name = &names[index];
+            let from = position(p, name).unwrap_or(owner_start(screen, index));
+            let to = owner_target(screen, index);
+            let lines = daemon_log(p).lines().count();
+            let counter = screen_entry(p, screen)["counter"].clone();
+            drag(from, to);
+            let home = p.home.clone();
+            let heard = wait_until(Duration::from_secs(12), || move_line(&new_lines(&fs::read_to_string(home.join("watch.log")).unwrap_or_default(), lines)).is_some());
+            let _ = wait_until(Duration::from_secs(3), || screen_entry(p, screen)["counter"] != counter);
+            std::thread::sleep(Duration::from_millis(800));
+            let said = move_line(&new_lines(&daemon_log(p), lines));
+            answered += usize::from(heard.is_some());
+            let now = placement_now(p, screen);
+            let moved = previous.as_ref().zip(now.as_ref()).and_then(|(before, after)| moved_pixels(before, after, size));
+            let landed = position(p, name);
+            p.line(format!(
+                "- move {} of {}, an icon dragged from {:.0},{:.0} to {:.0},{:.0} and Finder has it at {landed:?}, the picture moved {} px at {}, {} px from the plain centred picture, the daemon said {:?}",
+                index - OWNER_MOVERS + 1,
+                names.len() - OWNER_MOVERS,
+                from.0,
+                from.1,
+                to.0,
+                to.1,
+                moved.map_or("an unread".to_string(), |moved| format!("{moved:.0}")),
+                told_placement(now.as_ref()),
+                from_plain(plain.as_ref(), now.as_ref(), size),
+                said.as_deref().map(|line| line.split(" glide ").nth(1).unwrap_or(line).split(", times from the").next().unwrap_or(line).chars().take(240).collect::<String>())
+            ));
+            sizes.extend(moved);
+            zooms.extend(now.as_ref().map(|placement| (placement.zoom as f64 * 100.0).round() / 100.0));
+            previous = now;
+        }
+        let whole = start.as_ref().zip(previous.as_ref()).and_then(|(before, after)| moved_pixels(before, after, size));
+        let icons = screen_entry(p, screen)["places"]["icons"].as_array().map(|icons| icons.iter().map(|icon| format!("{:.0},{:.0} {:.0}x{:.0}", icon["x"].as_f64().unwrap_or(0.0), icon["y"].as_f64().unwrap_or(0.0), icon["w"].as_f64().unwrap_or(0.0), icon["h"].as_f64().unwrap_or(0.0))).collect::<Vec<_>>()).unwrap_or_default();
+        p.line(format!(
+            "- the owner's layout on Sequoia Sunrise at {}x{}: moves {:?} px, zooms {:?}, from the column to the owner's layout {} px, the owner's layout sits {} px from the plain centred picture, the largest move {:.1} % of the screen width, a move of 3 % is {:.0} px, the daemon saw the icons at {icons:?}",
+            size.0,
+            size.1,
+            sizes.iter().map(|size| size.round()).collect::<Vec<_>>(),
+            zooms,
+            whole.map_or("an unread".to_string(), |whole| format!("{whole:.0}")),
+            from_plain(plain.as_ref(), previous.as_ref(), size),
+            sizes.iter().cloned().fold(0.0, f64::max) / size.0 as f64 * 100.0,
+            size.0 as f64 * 0.03
+        ));
+        if answered == 0 {
+            p.fail("no drag of the owner's layout brought a line from the daemon");
+        }
+        Ok(())
+    }
+
     fn plain_slides(p: &mut Probe, count: usize) -> Result<()> {
         let screen = main_screen(p)?;
         let name = PROBES[0].0;
@@ -5717,9 +6101,13 @@ mod probe {
         drag(from, to);
         let home = p.home.clone();
         let opened = wait_until(Duration::from_secs(5), || new_lines(&fs::read_to_string(home.join("watch.log")).unwrap_or_default(), lines).iter().any(|line| line.contains(" glide open")));
-        let killed = helper_pids(p);
+        let inside = scooch_pid(p).is_some_and(glide_inside);
+        let killed = if inside { Vec::new() } else { helper_pids(p) };
         for pid in &killed {
             let _ = p.tool("/bin/kill", &["-9", &pid.to_string()]);
+        }
+        if inside {
+            p.line("- the daemon draws the glide itself, so there is no helper to kill mid glide and the drag is a plain glide".to_string());
         }
         let _ = wait_until(Duration::from_secs(6), || new_lines(&fs::read_to_string(home.join("watch.log")).unwrap_or_default(), lines).iter().any(|line| line.contains(" tick ")));
         std::thread::sleep(Duration::from_millis(1200));
@@ -5737,7 +6125,7 @@ mod probe {
         let again = watch_drag(p, display, &screen, from, to, &masks).context("the drag after the kill could not be watched")?;
         let glided_again = logged(&again, " glide settled").or_else(|| logged(&again, " glide gave up the settle")).is_some();
         p.line(format!("- the next drag glides again {glided_again}, log {:?}", again.log.iter().map(|line| line.chars().take(160).collect::<String>()).collect::<Vec<_>>()));
-        if !alive || now_shown != recorded || !matches.is_some_and(|share| share >= 0.9) || (!struck && (killed.is_empty() || !glided_again)) {
+        if !alive || now_shown != recorded || !matches.is_some_and(|share| share >= 0.9) || (!struck && ((killed.is_empty() && !inside) || !glided_again)) {
             p.fail("killing the helper mid glide was not handled cleanly");
         }
         let last = Instant::now();

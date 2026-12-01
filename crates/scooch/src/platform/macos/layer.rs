@@ -178,7 +178,7 @@ thread_local! {
     static WATCHED: RefCell<Vec<(Weak<NSWindow>, Arc<AtomicUsize>)>> = const { RefCell::new(Vec::new()) };
 }
 
-fn refresh() {
+pub(crate) fn refresh() {
     WATCHED.with(|watched| {
         watched.borrow_mut().retain(|(window, state)| match window.load() {
             Some(window) => {

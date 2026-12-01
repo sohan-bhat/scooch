@@ -52,7 +52,7 @@ While Scooch is on, the Scooch icon sits in the menu bar, the notification area 
 
 1. Find the subject with a saliency map from color and contrast. No model files.
 2. Read the icon rectangles from the desktop.
-3. Search crop, pan and a per-axis warp that only stretches or squeezes columns and rows with no subject in them. Zoom is used only when moving the picture cannot clear the icons.
+3. Search crop, pan and a per-axis warp that only stretches or squeezes columns and rows with no subject in them. Zoom is used only when moving the picture cannot clear the icons. A move too small to see that leaves the icons on the subject is skipped.
 4. With scenery on, add clouds on a blue sky or sand islands on blue water around the icons, kept off the subject.
 5. Render one image and set it as the normal wallpaper. On macOS and Windows the old picture slides into the new one over 450 ms.
 

@@ -106,6 +106,33 @@ impl Spawn for Program {
     }
 }
 
+pub struct Inside;
+
+impl Spawn for Inside {
+    #[cfg(target_os = "macos")]
+    fn spawn(&self, nudge: Option<Nudge>) -> Result<Box<dyn Link>> {
+        let watch = Box::new(move |reply: Option<&Reply>| {
+            if let (true, Some(nudge)) = (wakes(reply), nudge.as_ref()) {
+                nudge();
+            }
+        });
+        Ok(Box::new(Real::new(Helper::inner(Some(watch))?)))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn spawn(&self, _nudge: Option<Nudge>) -> Result<Box<dyn Link>> {
+        Err(anyhow!("this system draws the glide in a helper process"))
+    }
+}
+
+pub fn spawner() -> Box<dyn Spawn> {
+    if cfg!(target_os = "macos") {
+        Box::new(Inside)
+    } else {
+        Box::new(Program(program()))
+    }
+}
+
 fn wakes(reply: Option<&Reply>) -> bool {
     reply.is_none_or(|reply| matches!(reply, Reply::Ready { warm_id: Some(PARK_WARM), .. } | Reply::Failed { id: None, .. }))
 }
@@ -1749,7 +1776,8 @@ pub mod tests {
 
         fn glide(&mut self, id: u32, a: &Path, b: &Path, _ms: u32) -> Result<()> {
             self.living()?;
-            self.say(format!("glide {id} {} {}", a.exists(), b.exists()));
+            let held = |path: &Path| crate::live::shelf::has(path) || path.exists();
+            self.say(format!("glide {id} {} {}", held(a), held(b)));
             let due = Instant::now() + self.script().glided_after;
             self.glides.push((id, due));
             if self.script().dies_after_glide {

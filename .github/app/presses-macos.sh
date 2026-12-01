@@ -144,11 +144,14 @@ APPLESCRIPT
   fi
 }
 press_switch() { press "$1" >/dev/null; sleep 1; }
-close_window() { limited 30 osascript -e 'tell application "System Events" to tell (first process whose bundle identifier is "me.sohanbhat.scooch.window") to click (first button of window 1 whose subrole is "AXCloseButton")' >/dev/null 2>&1; wait_for 15 window_gone >/dev/null; if state_off; then wait_for 15 no_window_app >/dev/null; fi; }
+close_window() { limited 30 osascript -e 'tell application "System Events" to tell (first process whose bundle identifier is "me.sohanbhat.scooch.window") to click (first button of window 1 whose subrole is "AXCloseButton")' >/dev/null 2>&1; wait_for 15 window_gone >/dev/null; wait_for 15 no_window_app >/dev/null; }
 window_gone() { [ -z "$(window_id)" ]; }
 open_window() { limited 20 open "$app" >/dev/null 2>&1; wait_for 40 has_window >/dev/null; sleep 4; }
 
 close_window
+line "- closed the window with Scooch on, window process $(no_window_app && echo ended || echo still runs), daemons $(pgrep -f 'MacOS/scooch watch' | wc -l | tr -d ' ')"
+expect "closing the window with Scooch on ends the window app" no_window_app
+expect "closing the window with Scooch on leaves the daemon" pgrep -f 'MacOS/scooch watch'
 open_window
 line "- the row and switches read $(states 'probe canoe,probe sky,seagull sky,Slide,Clouds,Flip,Quick drop')"
 
@@ -259,6 +262,19 @@ done
 
 line
 line "#### Flip with the icon column full"
+wide=$(limited 15 osascript -l JavaScript -e 'ObjC.import("AppKit"); String(Math.round($.NSScreen.mainScreen.frame.size.width))' 2>/dev/null)
+left_of=$(( ${wide:-0} * 2 / 5 ))
+trimmed=0
+seen=0
+for file in "$desk"/probe-icon-*.txt; do
+  name=$(basename "$file")
+  x=$(limited 15 osascript -e "tell application \"Finder\" to get desktop position of item \"$name\" of desktop" 2>/dev/null | cut -d, -f1 | tr -d ' ')
+  case "$x" in '' | *[!0-9-]*) continue ;; esac
+  seen=$((seen + 1))
+  if [ "$x" -lt "$left_of" ]; then rm -f "$file" && trimmed=$((trimmed + 1)); fi
+done
+sleep 4
+line "- the screen is $wide points wide, Finder gave the place of $seen probe files, and the $trimmed of them left of $left_of points went and the icons cover the right three fifths where the subject sits, as in the daemon's flip case test"
 "$daemon" use "$pics/probe-flip.png" >"$out/flip-use.txt" 2>&1
 helps() { names "$pics/probe-flip.png" && ours && screens_say flip_helps true && status_text | grep -q "Run scooch flip"; }
 wait_for 60 helps >/dev/null

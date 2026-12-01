@@ -13,6 +13,12 @@ const PANS: usize = 33;
 const GROW: f64 = 0.08;
 const HIDDEN: f64 = 4.0;
 const BUSY: f64 = 0.35;
+const ON_SUBJECT: f64 = 4.0;
+const CLEAR: f64 = 0.05;
+const CLEARED: f64 = 0.5;
+const MOVE_FLOOR: f64 = 0.03;
+const MOVE_SAMPLES: usize = 17;
+const CROP_MOST: f64 = 0.5;
 const CROPPED: f64 = 1.5;
 const ZOOMED: f64 = 0.6;
 const OFF_CENTER: f64 = 0.15;
@@ -147,7 +153,7 @@ struct Field {
     rows: usize,
     saliency: Vec<f32>,
     busy: Vec<f32>,
-    sb: Sat<3>,
+    sb: Sat<4>,
     total_s: f64,
     size: f64,
     image_aspect: f64,
@@ -159,6 +165,7 @@ struct Field {
     kept: f64,
     edge: f64,
     exempt: [bool; 4],
+    floors: std::sync::Mutex<Vec<(u64, [f64; 2])>>,
 }
 
 impl Field {
@@ -172,7 +179,8 @@ impl Field {
         let saliency: Vec<f32> = if analysis.flat { vec![0.0; n] } else { analysis.saliency.iter().map(clean).collect() };
         let busy: Vec<f32> = analysis.busy.iter().map(clean).collect();
         let scenic: Vec<f32> = saliency.iter().zip(&busy).map(|(s, b)| s * look::belonging(*s, *b)).collect();
-        let sb = Sat::new([&saliency, &busy, &scenic], columns, rows);
+        let calm: Vec<f32> = saliency.iter().zip(&busy).map(|(s, b)| s * (1.0 - b)).collect();
+        let sb = Sat::new([&saliency, &busy, &scenic, &calm], columns, rows);
         let image_aspect = if analysis.source_width > 0 && analysis.source_height > 0 { table::aspect(analysis.source_width, analysis.source_height) } else { table::aspect(analysis.width, analysis.height) };
         let screen_aspect = table::aspect(scene.width, scene.height);
         let (cw, ch) = table::cover(image_aspect, screen_aspect, 1.0);
@@ -197,6 +205,7 @@ impl Field {
             kept: 0.0,
             edge: 0.0,
             exempt: [true; 4],
+            floors: std::sync::Mutex::new(Vec::new()),
         };
         if let Some(home) = field.rest_frame() {
             field.center = [home.x0 + home.cw / 2.0, home.y0 + home.ch / 2.0];
@@ -318,11 +327,41 @@ impl Field {
         (self.border(frame) - self.edge).max(0.0) / self.size
     }
 
-    fn frame_cost(&self, frame: &Frame, hid: f64, busy: f64) -> f64 {
-        let mut cost = BUSY * busy + frame.settled(self.center);
+    fn least(&self, z: f64) -> [f64; 2] {
+        if z <= 1.0 + 1e-9 {
+            return [0.0; 2];
+        }
+        let (cw, ch) = table::cover(self.image_aspect, self.screen_aspect, z);
+        let mut out = [f64::INFINITY; 2];
+        for x0 in pans(1.0 - cw) {
+            for y0 in pans(1.0 - ch) {
+                let frame = Frame { z, x0, y0, cw, ch, mirrored: false };
+                out[0] = out[0].min(self.crop_loss(&frame));
+                out[1] = out[1].min(self.cut(&frame));
+            }
+        }
+        out
+    }
+
+    fn floor(&self, z: f64) -> [f64; 2] {
+        let key = z.to_bits();
+        if let Some((_, known)) = self.floors.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(k, _)| *k == key) {
+            return *known;
+        }
+        let made = self.least(z);
+        self.floors.lock().unwrap_or_else(|p| p.into_inner()).push((key, made));
+        made
+    }
+
+    fn keeps(&self, frame: &Frame, floor: [f64; 2]) -> bool {
+        self.flat || self.crop_loss(frame) - floor[0] <= CROP_MOST * self.total_s
+    }
+
+    fn frame_cost(&self, frame: &Frame, under: Under, floor: [f64; 2]) -> f64 {
+        let mut cost = BUSY * under.busy + frame.settled(self.center);
         if !self.flat {
             let total = self.total_s.max(EPS);
-            cost += HIDDEN * hid / total + CROPPED * self.crop_loss(frame) / total + BORDER * self.cut(frame);
+            cost += HIDDEN * under.hid / total + ON_SUBJECT * under.cover + CROPPED * (self.crop_loss(frame) - floor[0]).max(0.0) / total + BORDER * (self.cut(frame) - floor[1]).max(0.0);
         }
         cost
     }
@@ -407,8 +446,25 @@ fn pans(slack: f64) -> Vec<f64> {
     }
 }
 
-fn under_icons(field: &Field, boxes: &Boxes, x: &AxisMap, y: &AxisMap) -> (f64, f64) {
-    let (mut hid, mut busy, mut area) = (0.0f64, 0.0f64, 0.0f64);
+#[derive(Clone, Copy, Debug, Default)]
+struct Under {
+    hid: f64,
+    busy: f64,
+    cover: f64,
+}
+
+impl Under {
+    fn of(hid: f64, shown: f64, busy: f64, area: f64) -> Self {
+        if area > 0.0 {
+            Self { hid, busy: busy / area, cover: shown / area }
+        } else {
+            Self { hid, ..Self::default() }
+        }
+    }
+}
+
+fn under_icons(field: &Field, boxes: &Boxes, x: &AxisMap, y: &AxisMap) -> Under {
+    let (mut hid, mut shown, mut busy, mut area) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
     for b in boxes.cover {
         let (xa, xb) = x.interval(b.u0, b.u1);
         let (ya, yb) = y.interval(b.v0, b.v1);
@@ -417,12 +473,13 @@ fn under_icons(field: &Field, boxes: &Boxes, x: &AxisMap, y: &AxisMap) -> (f64, 
     for b in boxes.icons {
         let (xa, xb) = x.interval(b.u0, b.u1);
         let (ya, yb) = y.interval(b.v0, b.v1);
-        let [s, z, _] = field.sb.sum(xa * field.gw, ya * field.gh, xb * field.gw, yb * field.gh);
+        let [s, z, _, c] = field.sb.sum(xa * field.gw, ya * field.gh, xb * field.gw, yb * field.gh);
         hid += s;
+        shown += c;
         busy += z;
         area += (xb - xa) * field.gw * (yb - ya) * field.gh;
     }
-    (hid, if area > 0.0 { busy / area } else { 0.0 })
+    Under::of(hid, shown, busy, area)
 }
 
 fn zoom_levels(settings: &Settings) -> usize {
@@ -431,7 +488,7 @@ fn zoom_levels(settings: &Settings) -> usize {
 
 fn stage_one(field: &Field, boxes: &Boxes, settings: &Settings) -> Option<Vec<Frame>> {
     let middle = field.home;
-    let (hid_c, busy_c) = under_icons(field, boxes, &AxisMap::x(&middle, None), &AxisMap::y(&middle, None));
+    let Under { hid: hid_c, busy: busy_c, .. } = under_icons(field, boxes, &AxisMap::x(&middle, None), &AxisMap::y(&middle, None));
     if hid_c <= 0.0 && busy_c <= 0.0 {
         return None;
     }
@@ -457,6 +514,7 @@ fn stage_one(field: &Field, boxes: &Boxes, settings: &Settings) -> Option<Vec<Fr
         })
         .collect();
     let limit = hid_c * (1.0 + 1e-9) + 1e-12;
+    let floors: Vec<[f64; 2]> = (0..zooms).into_par_iter().map(|zi| field.floor(1.0 + ZOOM_STEP * zi as f64)).collect();
     let scored: Vec<Vec<Candidate>> = rows
         .par_iter()
         .map(|&(zi, z, cw, ch, mirrored, xi, x0)| {
@@ -474,22 +532,25 @@ fn stage_one(field: &Field, boxes: &Boxes, settings: &Settings) -> Option<Vec<Fr
                 .enumerate()
                 .filter_map(|(yi, y0)| {
                     let frame = Frame { z, x0, y0, cw, ch, mirrored };
-                    let (mut hid, mut busy, mut area) = (0.0f64, 0.0f64, 0.0f64);
+                    if !field.keeps(&frame, floors[zi]) {
+                        return None;
+                    }
+                    let (mut hid, mut shown, mut busy, mut area) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
                     for (k, (&(xa, xb), &(ya, yb))) in spans.iter().zip(&lifts[zi][yi]).enumerate() {
-                        let [s, b, h] = field.sb.sum_placed(xa, xb, ya, yb);
+                        let [s, b, h, c] = field.sb.sum_placed(xa, xb, ya, yb);
                         if k >= boxes.icons.len() {
                             hid += h;
                             continue;
                         }
                         hid += s;
+                        shown += c;
                         if !field.flat && hid > limit {
                             return None;
                         }
                         busy += b;
                         area += (xb.at - xa.at).max(0.0) * (yb.at - ya.at).max(0.0);
                     }
-                    let busy = if area > 0.0 { busy / area } else { 0.0 };
-                    Some(Candidate { zi, xi, yi, frame, off: frame.off(field.center), cost: field.frame_cost(&frame, hid, busy) })
+                    Some(Candidate { zi, xi, yi, frame, off: frame.off(field.center), cost: field.frame_cost(&frame, Under::of(hid, shown, busy, area), floors[zi]) })
                 })
                 .collect()
         })
@@ -564,8 +625,8 @@ fn bend(field: &Field, boxes: &Boxes, frame: &Frame, along_x: bool, other: &Axis
         let scales = plan.scales(shift);
         let curve = Pchip::from_scales(&scales);
         let own = if along_x { AxisMap::x(frame, Some(&curve)) } else { AxisMap::y(frame, Some(&curve)) };
-        let (hid, busy) = if along_x { under_icons(field, boxes, &own, other) } else { under_icons(field, boxes, other, &own) };
-        let cost = HIDDEN * hid / total + BUSY * busy + DISTORTION * warp::penalty(&scales, &profile.peak, &profile.busy);
+        let under = if along_x { under_icons(field, boxes, &own, other) } else { under_icons(field, boxes, other, &own) };
+        let cost = HIDDEN * under.hid / total + ON_SUBJECT * under.cover + BUSY * under.busy + DISTORTION * warp::penalty(&scales, &profile.peak, &profile.busy);
         let wins = match &best {
             None => true,
             Some((c, s, _)) => cost < c - TIE || ((cost - c).abs() <= TIE && shift.abs() < s.abs()),
@@ -591,9 +652,9 @@ fn assemble(frame: &Frame, x: Option<&Bend>, y: Option<&Bend>) -> Placement {
     }
 }
 
-fn through_tables(field: &Field, boxes: &Boxes, placement: &Placement) -> (f64, f64) {
+fn through_tables(field: &Field, boxes: &Boxes, placement: &Placement) -> Under {
     let (xc, yc) = (Curve::new(&placement.fx), Curve::new(&placement.fy));
-    let (mut hid, mut busy, mut area) = (0.0f64, 0.0f64, 0.0f64);
+    let (mut hid, mut shown, mut busy, mut area) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
     for b in boxes.cover {
         let (p, q) = (xc.at(b.u0), xc.at(b.u1));
         let (r, s) = (yc.at(b.v0), yc.at(b.v1));
@@ -603,19 +664,20 @@ fn through_tables(field: &Field, boxes: &Boxes, placement: &Placement) -> (f64, 
         let (p, q) = (xc.at(b.u0), xc.at(b.u1));
         let (r, s) = (yc.at(b.v0), yc.at(b.v1));
         let (xa, xb, ya, yb) = (p.min(q) * field.gw, p.max(q) * field.gw, r.min(s) * field.gh, r.max(s) * field.gh);
-        let [h, z, _] = field.sb.sum(xa, ya, xb, yb);
+        let [h, z, _, c] = field.sb.sum(xa, ya, xb, yb);
         hid += h;
+        shown += c;
         busy += z;
         area += (xb - xa) * (yb - ya);
     }
-    (hid, if area > 0.0 { busy / area } else { 0.0 })
+    Under::of(hid, shown, busy, area)
 }
 
 fn hidden_saliency(field: &Field, boxes: &Boxes, placement: &Placement) -> f64 {
     if field.flat || !(table::usable(&placement.fx) && table::usable(&placement.fy)) {
         return 0.0;
     }
-    through_tables(field, boxes, placement).0 / field.total_s.max(EPS)
+    through_tables(field, boxes, placement).hid / field.total_s.max(EPS)
 }
 
 fn bin_scales(values: &[f32], start: f64, span: f64, mirrored: bool) -> Vec<f64> {
@@ -653,8 +715,7 @@ fn distortion(placement: &Placement, frame: &Frame, x: &Profile, y: &Profile) ->
 
 fn score(field: &Field, boxes: &Boxes, placement: &Placement, profiles: Option<(&Profile, &Profile)>) -> f64 {
     let Some(frame) = Frame::of(placement) else { return f64::INFINITY };
-    let (hid, busy) = through_tables(field, boxes, placement);
-    let base = field.frame_cost(&frame, hid, busy);
+    let base = field.frame_cost(&frame, through_tables(field, boxes, placement), field.floor(frame.z));
     let bent = placement.shift != [0.0, 0.0];
     let warp = match (bent, profiles) {
         (false, _) => 0.0,
@@ -676,6 +737,7 @@ fn fits(field: &Field, previous: &Placement, settings: &Settings) -> bool {
         && ((shape - field.screen_aspect) / field.screen_aspect).abs() < 1e-3
 }
 
+#[derive(Clone)]
 struct Choice {
     placement: Placement,
     cost: f64,
@@ -725,32 +787,44 @@ fn usable<'a>(field: &'a Field, boxes: &'a Boxes<'a>, fallback: &Placement, most
             && hidden_saliency(field, boxes, &c.placement) <= limits[0]
             && hidden_saliency(field, &Boxes::bare(boxes.icons), &c.placement) <= limits[1]
             && most_lost.is_none_or(|most| Frame::of(&c.placement).is_some_and(|f| field.crop_loss(&f) <= most + 1e-9))
+            && Frame::of(&c.placement).is_some_and(|f| field.keeps(&f, field.floor(f.z)))
     }
 }
 
-fn sides(field: &Field, boxes: &Boxes, settings: &Settings, fallback: &Placement, most_lost: Option<f64>) -> [Option<Choice>; 2] {
-    let Some(frames) = stage_one(field, boxes, settings) else { return [None, None] };
+fn ranked(field: &Field, boxes: &Boxes, settings: &Settings, fallback: &Placement, most_lost: Option<f64>) -> [Vec<Choice>; 2] {
+    let Some(frames) = stage_one(field, boxes, settings) else { return [Vec::new(), Vec::new()] };
     let mut all: Vec<Choice> = frames.par_iter().flat_map(|frame| choices(field, boxes, frame, settings)).collect();
     all.sort_by(ranks_before);
     let ok = usable(field, boxes, fallback, most_lost);
-    let mut best: [Option<Choice>; 2] = [None, None];
+    let mut out: [Vec<Choice>; 2] = [Vec::new(), Vec::new()];
     for choice in all {
-        let side = choice.placement.mirrored as usize;
-        if best[side].is_none() && ok(&choice) {
-            best[side] = Some(choice);
+        if ok(&choice) {
+            out[choice.placement.mirrored as usize].push(choice);
         }
     }
-    best
+    out
+}
+
+fn sides(field: &Field, boxes: &Boxes, settings: &Settings, fallback: &Placement, most_lost: Option<f64>) -> [Option<Choice>; 2] {
+    ranked(field, boxes, settings, fallback, most_lost).map(|list| list.into_iter().next())
 }
 
 fn clears(other: &Choice, stay: &Choice) -> bool {
     other.cost < stay.cost - (FLIP_FLOOR + FLIP_SHARE * stay.cost)
 }
 
+fn earns(field: &Field, boxes: &Boxes, other: &Choice, stay: &Choice) -> bool {
+    if !clears(other, stay) {
+        return false;
+    }
+    let (there, here) = (through_tables(field, boxes, &other.placement), through_tables(field, boxes, &stay.placement));
+    there.hid <= here.hid + EPS && (there.hid < here.hid - EPS || there.cover < here.cover - EPS)
+}
+
 fn pick(field: &Field, boxes: &Boxes, fallback: &Placement, [plain, flipped]: [Option<Choice>; 2], current: bool) -> Placement {
     let Some(flipped) = flipped else { return plain.map_or_else(|| fallback.clone(), |c| c.placement) };
     let plain = plain.unwrap_or_else(|| Choice { cost: score(field, boxes, fallback, None), placement: fallback.clone() });
-    let flip = if current { !clears(&plain, &flipped) } else { clears(&flipped, &plain) };
+    let flip = if current { !earns(field, boxes, &plain, &flipped) } else { earns(field, boxes, &flipped, &plain) };
     if flip {
         flipped.placement
     } else {
@@ -787,14 +861,18 @@ impl Ground {
         previous.filter(|p| fits(&self.field, p, &self.settings))
     }
 
-    fn sides(&self, current: bool) -> [Option<Choice>; 2] {
+    fn ranked(&self, current: bool) -> [Vec<Choice>; 2] {
         if self.cover.is_empty() {
-            return sides(&self.field, &self.boxes(), &self.settings, &self.fallback, None);
+            return ranked(&self.field, &self.boxes(), &self.settings, &self.fallback, None);
         }
         let bare = Boxes::bare(&self.bare);
         let plain = pick(&self.field, &bare, &self.fallback, sides(&self.field, &bare, &self.settings, &self.fallback, None), current);
         let lost = Frame::of(&plain).map(|f| self.field.crop_loss(&f));
-        sides(&self.field, &self.boxes(), &self.settings, &self.fallback, lost)
+        ranked(&self.field, &self.boxes(), &self.settings, &self.fallback, lost)
+    }
+
+    fn sides(&self, current: bool) -> [Option<Choice>; 2] {
+        self.ranked(current).map(|list| list.into_iter().next())
     }
 }
 
@@ -858,6 +936,23 @@ pub fn home(analysis: &Analysis, scene: &Scene) -> Placement {
     }
 }
 
+fn moved(a: &Placement, b: &Placement) -> f64 {
+    let along = |p: &[f32], q: &[f32]| {
+        let (p, q, span) = (Curve::new(p), Curve::new(q), ((q[STEPS] - q[0]).abs() as f64).max(EPS));
+        (0..MOVE_SAMPLES).map(|k| k as f64 / (MOVE_SAMPLES - 1) as f64).map(|u| (p.at(u) - q.at(u)).abs()).sum::<f64>() / (MOVE_SAMPLES as f64 * span)
+    };
+    along(&a.fx, &b.fx).max(along(&a.fy, &b.fy))
+}
+
+fn uncovers(field: &Field, boxes: &Boxes, new: &Placement, shown: &Placement) -> bool {
+    let (now, then) = (through_tables(field, boxes, new).cover, through_tables(field, boxes, shown).cover);
+    now <= CLEAR.max(CLEARED * then)
+}
+
+fn worth(field: &Field, boxes: &Boxes, new: &Placement, shown: &Placement) -> bool {
+    *new == *shown || moved(new, shown) >= MOVE_FLOOR || uncovers(field, boxes, new, shown)
+}
+
 pub fn solve(analysis: &Analysis, scene: &Scene, options: &Options, previous: Option<&Placement>) -> Placement {
     let ground = match Ground::new(analysis, scene, options) {
         Ok(ground) => ground,
@@ -866,7 +961,18 @@ pub fn solve(analysis: &Analysis, scene: &Scene, options: &Options, previous: Op
     let boxes = ground.boxes();
     let old = ground.previous(previous);
     let current = old.is_some_and(|p| p.mirrored);
-    let new = pick(&ground.field, &boxes, &ground.fallback, ground.sides(current), current);
+    let lists = ground.ranked(current);
+    let new = pick(&ground.field, &boxes, &ground.fallback, lists.clone().map(|list| list.into_iter().next()), current);
+    let shown = old.unwrap_or(&ground.fallback);
+    let new = if worth(&ground.field, &boxes, &new, shown) {
+        new
+    } else {
+        let then = score(&ground.field, &boxes, shown, None);
+        match lists[new.mirrored as usize].iter().find(|c| c.cost <= then && uncovers(&ground.field, &boxes, &c.placement, shown)) {
+            Some(better) => better.placement.clone(),
+            None => return shown.clone(),
+        }
+    };
     let Some(old) = old else { return new };
     if *old == new {
         return new;
@@ -890,6 +996,16 @@ pub fn placement_cost(analysis: &Analysis, scene: &Scene, options: &Options, pla
         Ok(ground) => score(&ground.field, &ground.boxes(), placement, None),
         Err(_) => f64::NAN,
     }
+}
+
+pub fn placement_parts(analysis: &Analysis, scene: &Scene, options: &Options, placement: &Placement) -> [f64; 7] {
+    let Ok(ground) = Ground::new(analysis, scene, options) else { return [f64::NAN; 7] };
+    let field = &ground.field;
+    let Some(frame) = Frame::of(placement) else { return [f64::NAN; 7] };
+    let under = through_tables(field, &ground.boxes(), placement);
+    let total = field.total_s.max(EPS);
+    let shaped = !field.flat as u8 as f64;
+    [BUSY * under.busy, ZOOMED * (frame.z - 1.0).max(0.0), OFF_CENTER * frame.off(field.center), shaped * HIDDEN * under.hid / total, shaped * ON_SUBJECT * under.cover, shaped * CROPPED * (field.crop_loss(&frame) - field.floor(frame.z)[0]).max(0.0) / total, shaped * BORDER * (field.cut(&frame) - field.floor(frame.z)[1]).max(0.0)]
 }
 
 fn nearest_pan(slack: f64, at: f64) -> usize {
@@ -925,8 +1041,7 @@ pub fn solve_near(analysis: &Analysis, scene: &Scene, options: &Options, previou
     let mut ranked: Vec<(f64, Frame)> = frames
         .par_iter()
         .map(|f| {
-            let (hid, busy) = under_icons(&field, &boxes, &AxisMap::x(f, None), &AxisMap::y(f, None));
-            (field.frame_cost(f, hid, busy), *f)
+            (field.frame_cost(f, under_icons(&field, &boxes, &AxisMap::x(f, None), &AxisMap::y(f, None)), field.floor(f.z)), *f)
         })
         .collect();
     ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -943,6 +1058,11 @@ pub fn solve_near(analysis: &Analysis, scene: &Scene, options: &Options, previou
         }
     }
     best.placement
+}
+
+pub fn on_subject(analysis: &Analysis, scene: &Scene, placement: &Placement) -> bool {
+    let Some(field) = Field::new(analysis, scene) else { return false };
+    !field.flat && table::usable(&placement.fx) && table::usable(&placement.fy) && through_tables(&field, &Boxes::bare(&footprints(scene)), placement).cover > CLEAR
 }
 
 pub fn hidden_share(analysis: &Analysis, scene: &Scene, placement: &Placement) -> f32 {

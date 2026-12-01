@@ -11,12 +11,11 @@
     "test": "node --experimental-strip-types --test \"tests/*.test.ts\"",
     "pictures": "node scripts/make-pictures.mjs",
     "shots": "node scripts/shots.mjs",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "fonts": "node scripts/make-fonts.mjs",
+    "measure": "node scripts/measure.mjs"
   },
   "dependencies": {
-    "@fontsource-variable/anybody": "5.3.0",
-    "@fontsource-variable/instrument-sans": "5.3.0",
-    "@fontsource-variable/martian-mono": "5.3.0",
     "@phosphor-icons/react": "2.1.10",
     "@tauri-apps/api": "2.12.5",
     "class-variance-authority": "0.7.1",
@@ -27,6 +26,8 @@
     "tailwind-merge": "3.7.0"
   },
   "devDependencies": {
+    "@fontsource-variable/anybody": "5.3.0",
+    "@fontsource-variable/instrument-sans": "5.3.0",
     "@tailwindcss/vite": "4.3.5",
     "@tauri-apps/cli": "2.12.6",
     "@types/node": "26.6.6",
