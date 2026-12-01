@@ -585,9 +585,13 @@ impl Drop for Helper {
         }
         self.input = None;
         if self.wait_exit(QUIT_WAIT).is_none() {
-            if let Peer::Child(child) = &mut self.peer {
-                let _ = child.kill();
-                let _ = child.wait();
+            match &mut self.peer {
+                Peer::Child(child) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                #[cfg(target_os = "macos")]
+                Peer::Inner(_) => {}
             }
         }
         #[cfg(windows)]

@@ -4871,6 +4871,7 @@ pub mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn folder_bytes(folder: &Path) -> Vec<(String, u64)> {
         let mut found = Vec::new();
         let mut waiting = vec![folder.to_path_buf()];
@@ -4888,6 +4889,7 @@ pub mod tests {
         found
     }
 
+    #[cfg(target_os = "macos")]
     fn lap_table(laps: &str) -> Vec<(String, u64)> {
         laps.split(", ").filter_map(|part| part.rsplit_once(' ')).filter_map(|(name, ms)| Some((name.to_string(), ms.parse().ok()?))).collect()
     }
