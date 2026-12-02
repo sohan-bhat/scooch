@@ -120,12 +120,25 @@ impl Session {
         self.seen = None;
     }
 
-    /// Whether scenery belongs anywhere on this picture for this screen, these icons and this setting. False when scenery is off, when there are no icons to size it by, or when the belonging map is zero everywhere, which is when a still draws no scenery at all. The map is worked out here or taken from an earlier call, and a later `still`, `still_shared` or `tables_shared` with the same picture reuses it.
+    /// Whether scenery belongs anywhere on this picture for this screen, these icons and this setting. False when scenery is off or when there are no icons to size it by. With scenery on and icons the answer is yes on every picture, since mist belongs wherever clouds and islands do not. The map is worked out here or taken from an earlier call, and a later `still`, `still_shared` or `tables_shared` with the same picture reuses it.
     pub fn belongs(&mut self, image: &RgbImage, analysis: &Analysis, scene: &Scene, options: &Options) -> bool {
+        self.worked(image, analysis, scene, options).is_some_and(|map| !map.empty)
+    }
+
+    /// The options to solve with on this picture and scene, for `solve`, `solve_near` and `solve_near_timed`. They are the given options, with the scenery setting off where no cloud and no island belongs anywhere on the picture. Mist follows the icons wherever the picture goes, so a picture with only mist is placed exactly as with scenery off, and the draw still takes the given options.
+    pub fn solving(&mut self, image: &RgbImage, analysis: &Analysis, scene: &Scene, options: &Options) -> Options {
+        if self.worked(image, analysis, scene, options).is_some_and(|map| !map.plain) {
+            *options
+        } else {
+            Options { scenery: crate::Scenery::Off, ..*options }
+        }
+    }
+
+    fn worked(&mut self, image: &RgbImage, analysis: &Analysis, scene: &Scene, options: &Options) -> Option<Arc<look::Belonging>> {
         let source = image.dimensions();
-        let Some(g) = scenery::active(scene, options).then(|| shape::ground(scene)).flatten() else { return false };
+        let g = scenery::active(scene, options).then(|| shape::ground(scene)).flatten()?;
         if source.0 == 0 || source.1 == 0 {
-            return false;
+            return None;
         }
         let stamp = self.stamp(analysis, scene, options);
         let picture = glance(source.0, source.1, image.as_raw());
@@ -135,9 +148,8 @@ impl Session {
             Some(map) => map,
             None => Arc::new(bundle::map_of(&bundle::canvas(image, scene.width, scene.height), analysis, source, scene, options, &paint::materials(analysis), (g.u, stamp))),
         };
-        let empty = map.empty;
-        self.kept = Some((picture, source, map));
-        !empty
+        self.kept = Some((picture, source, Arc::clone(&map)));
+        Some(map)
     }
 
     /// `belonging_stamp` for this analysis, scene and setting. The session prints an analysis once and keeps a copy of it, and while a later call passes an analysis equal to that copy bit for bit it reuses the print, so a move never hashes the analysis again.
@@ -156,7 +168,7 @@ impl Session {
         }
     }
 
-    /// The options to use for every later call on this picture and scene: every solve, `solve`, `solve_near` and `solve_near_timed`, and every draw. They are the given options, with the scenery setting off where nothing belongs anywhere on the picture, so a bare picture is placed and drawn exactly as with scenery off. It asks `belongs`, so the map is worked out once.
+    /// The options to draw with on this picture and scene. They are the given options, with the scenery setting off where nothing belongs anywhere on the picture. It asks `belongs`, so the map is worked out once.
     pub fn options(&mut self, image: &RgbImage, analysis: &Analysis, scene: &Scene, options: &Options) -> Options {
         if options.scenery == crate::Scenery::Off || self.belongs(image, analysis, scene, options) {
             *options
@@ -165,9 +177,9 @@ impl Session {
         }
     }
 
-    /// `scooch_core::solve` with the options `options` gives for this picture and scene.
+    /// `scooch_core::solve` with the options `solving` gives for this picture and scene.
     pub fn solve(&mut self, image: &RgbImage, analysis: &Analysis, scene: &Scene, options: &Options, previous: Option<&Placement>) -> Placement {
-        let options = self.options(image, analysis, scene, options);
+        let options = self.solving(image, analysis, scene, options);
         crate::solve(analysis, scene, &options, previous)
     }
 
@@ -386,7 +398,16 @@ fn lean<const DRAW: bool>(h: &mut Held, analysis: &Analysis, scene: &Scene, move
             return false;
         }
         let icons: Vec<[f32; 4]> = moved.iter().map(|r| r.map(|v| v as f32)).collect();
-        let Some((field, look)) = look::relive(fixed, live, &g, &icons) else { return false };
+        let Some((field, look, guard)) = look::relive(fixed, live, &g, &icons) else { return false };
+        let (pw, step) = (fixed.paint_grid.w, look::P / shape::Q);
+        for a in guard {
+            live.guard_in(pw, a, &mut Arc::make_mut(&mut h.bundle).paints);
+            let wide = [a[0].saturating_sub(1) * step, a[1].saturating_sub(1) * step, ((a[2] + 1) * step).min(w), ((a[3] + 1) * step).min(hh)];
+            for y in wide[1]..wide[3] {
+                near[y * w + wide[0]..y * w + wide[2]].fill(true);
+            }
+            boxes.push(wide);
+        }
         for a in area::merge(field) {
             let before = area::take(&h.bundle.field, w, a);
             let fresh: Vec<f32> = live.field_in(w, a).into_iter().map(bundle::half).collect();

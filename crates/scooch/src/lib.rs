@@ -54,7 +54,7 @@ enum Command {
     },
     #[command(about = "Let Scooch flip the picture when that clears your icons")]
     Flip,
-    #[command(about = "Turn the clouds and islands around your icons on or off")]
+    #[command(about = "Turn the clouds, islands and mist around your icons on or off")]
     Scenery,
     #[command(about = "Turn the sliding of your picture on or off")]
     Glide,

@@ -249,8 +249,8 @@ fn scenery_active_never_misses_a_painted_pixel() {
     let scene = Scene { width: w, height: h, icons: layouts::layout("scattered", &photo.analysis, w, h) };
     let busy = Analysis { saliency: vec![1.0; photo.analysis.saliency.len()], flat: false, ..photo.analysis.clone() };
     let placement = scooch_core::solve(&busy, &scene, &on(), None);
-    assert!(!scooch_core::scenery_active(&busy, &placement, &scene, &on()));
-    assert!(scooch_core::render_layers(&photo.image, &busy, &placement, &scene, &on()).scenery.pixels().all(|p| p[3] == 0));
+    assert!(scooch_core::scenery_active(&busy, &placement, &scene, &on()));
+    assert!(scooch_core::render_layers(&photo.image, &busy, &placement, &scene, &on()).scenery.pixels().any(|p| p[3] > 0), "a picture that is subject all over left its icons with no core");
 }
 
 fn mirror(b: &Bundle) -> Bundle {
@@ -266,14 +266,14 @@ fn mirror(b: &Bundle) -> Bundle {
 }
 
 #[test]
-fn a_bare_picture_keeps_the_real_unit() {
+fn a_picture_with_no_sky_or_water_gets_mist() {
     let (w, h) = (960, 600);
     let photo = photos().iter().find(|p| p.name == "fox").expect("fox");
     let scene = Scene { width: w, height: h, icons: layouts::layout("scattered", &photo.analysis, w, h) };
     let bundle = state(photo, &scene, &on());
-    assert!(bundle.field.iter().all(|f| *f > bundle.constants.reach), "fox drew scenery");
+    assert!(!bundle.bare() && bundle.field.iter().any(|f| *f < 0.0), "fox drew no mist");
     let u = scene.icons.iter().map(|r| r.h).fold(0.0f32, f32::max);
-    assert_eq!(bundle.constants.unit, u, "a bare state glides with unit {}", bundle.constants.unit);
+    assert_eq!(bundle.constants.unit, u, "a state with mist glides with unit {}", bundle.constants.unit);
 }
 
 #[test]

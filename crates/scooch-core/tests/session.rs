@@ -243,7 +243,7 @@ fn a_session_after_forget_or_an_empty_call_starts_clean() {
 }
 
 #[test]
-fn a_picture_that_gets_nothing_builds_no_scenery() {
+fn a_picture_with_no_sky_or_water_builds_mist() {
     let (w, h) = (960, 600);
     let options = Options { scenery: Scenery::Auto, ..Options::default() };
     let path = layouts::photos().into_iter().find(|p| p.to_string_lossy().contains("fox")).expect("fox");
@@ -254,13 +254,12 @@ fn a_picture_that_gets_nothing_builds_no_scenery() {
     let placement = scooch_core::solve(&analysis, &scene, &options, None);
     let mut session = Session::new();
     let (bundle, _) = session.still(&image, &analysis, &placement, &scene, &options);
-    assert_eq!(session.sites(), 0);
-    assert!(bundle.field.iter().all(|f| *f > bundle.constants.reach), "fox drew scenery");
+    assert!(session.sites() > 0);
+    assert!(bundle.field.iter().any(|f| *f < 0.0), "fox drew no mist");
     let mut moved = icons;
     moved[2].x = (moved[2].x + moved[2].w).min(w as f32 - moved[2].w);
     let next = Scene { icons: moved, ..scene };
     let (_, shown) = session.still(&image, &analysis, &placement, &next, &options);
-    assert_eq!(session.sites(), 0);
     assert!(shown.as_raw() == scooch_core::still(&image, &analysis, &placement, &next, &options).1.as_raw());
     let kept = (0..h).step_by(8).flat_map(|y| (0..w).step_by(8).map(move |x| (x, y))).filter(|(x, y)| !session.redrawn(*x, *y)).count();
     assert!(kept * 2 > ((w / 8) * (h / 8)) as usize, "the move redrew the whole still, so it was rebuilt: {kept} cells kept");
@@ -323,7 +322,7 @@ fn one_session_works_each_map_out_once() {
 }
 
 #[test]
-fn a_bare_picture_is_placed_as_with_scenery_off() {
+fn a_picture_with_only_mist_is_placed_as_with_scenery_off() {
     let (w, h) = (1024u32, 768u32);
     let (auto, off) = (Options { scenery: Scenery::Auto, ..Options::default() }, Options { scenery: Scenery::Off, ..Options::default() });
     let mut bit = 0;
@@ -335,8 +334,9 @@ fn a_bare_picture_is_placed_as_with_scenery_off() {
     for scene in &scenes {
         let (raw, plain) = (scooch_core::solve(&analysis, scene, &auto, None), scooch_core::solve(&analysis, scene, &off, None));
         let mut session = Session::new();
-        assert!(!session.belongs(&image, &analysis, scene, &auto));
-        assert!(session.solve(&image, &analysis, scene, &auto, None) == plain, "the session placed a bare picture unlike scenery off");
+        assert!(session.belongs(&image, &analysis, scene, &auto));
+        assert!(session.solve(&image, &analysis, scene, &auto, None) == plain, "the session placed a picture with only mist unlike scenery off");
+        assert!(session.options(&image, &analysis, scene, &auto) == auto, "the session draws a picture with only mist with scenery off");
         if raw != plain {
             bit += 1;
             println!("navy with its subject at {sx} at {w}x{h} with {} icons: raw auto zoom {:.3} shift {:?} against off zoom {:.3} shift {:?}", scene.icons.len(), raw.zoom, raw.shift, plain.zoom, plain.shift);
@@ -350,7 +350,7 @@ fn a_bare_picture_is_placed_as_with_scenery_off() {
 fn belongs_says_what_the_bundle_carries() {
     let (w, h) = (960u32, 600u32);
     let options = Options { scenery: Scenery::Auto, ..Options::default() };
-    for (name, want) in [("navy", false), ("two-swans", false), ("flat-water", true), ("deep-sky", true)] {
+    for (name, want) in [("navy", true), ("two-swans", true), ("flat-water", true), ("deep-sky", true)] {
         let image = picture(name);
         let analysis = scooch_core::analyze(&image);
         for layout in ["mac", "scattered"] {

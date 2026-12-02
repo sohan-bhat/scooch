@@ -36,7 +36,7 @@ irm https://sohanbhat.me/scooch/install.ps1 | iex
 | `scooch` | Turns Scooch on. Run it again for status. |
 | `scooch use [picture]` | Switches the picture on every screen. With no picture a picker opens. |
 | `scooch flip` | Lets Scooch flip the picture when that clears the icons, or turns that off. Off by default. |
-| `scooch scenery` | Turns the clouds and islands around the icons on or off. On by default. |
+| `scooch scenery` | Turns the clouds, islands and mist around the icons on or off. On by default. |
 | `scooch glide` | Turns the slide into the new place on or off, on macOS and Windows. On by default. |
 | `scooch predict` | Turns the quick drop on or off. On Xfce and Plasma 5 under X11 the picture then moves at the drop of a single icon. On by default. |
 | `scooch status` | Shows whether Scooch is on, the picture and the icon count. |
@@ -53,7 +53,7 @@ While Scooch is on, the Scooch icon sits in the menu bar, the notification area 
 1. Find the subject with a saliency map from color and contrast. No model files.
 2. Read the icon rectangles from the desktop.
 3. Search crop, pan and a per-axis warp that only stretches or squeezes columns and rows with no subject in them. Zoom is used only when moving the picture cannot clear the icons. A move too small to see that leaves the icons on the subject is skipped.
-4. With scenery on, add clouds on a blue sky or sand islands on blue water around the icons, kept off the subject.
+4. With scenery on, add clouds on a blue sky, sand islands on blue water and mist everywhere else around the icons, kept off the subject apart from a tight core under each icon.
 5. Render one image and set it as the normal wallpaper. On macOS and Windows the old picture slides into the new one over 450 ms.
 
 One background process does this work, driven by events and with no CPU use at rest. On macOS the slide runs inside that process, and on Windows in a helper process. The slide part stays parked while the slide is on and lets its pictures go 30 s after its last command. The engine, the daemon and each desktop adapter are described in [docs/DESIGN.md](docs/DESIGN.md).
@@ -92,7 +92,7 @@ Every control of the app window is pressed by a probe on macOS, Windows and Linu
 - Linux has no slide. The new picture replaces the old one at once.
 - On GNOME, Cinnamon, MATE, Xfce and Plasma 5.27 and 6.7 under X11 the new picture is set a median of 75 to 230 ms after a dragged icon is released, and about 400 ms on Xfce at a scale of 2. On Xfce and Plasma 5 that holds for a single dragged icon, whose landing Scooch guesses at the drop. After other moves there, such as several icons at once, the picture moves once the desktop saves its positions, about 1 to 2 s later. On Plasma under Wayland the picture moves when Plasma saves, which is not timed yet.
 - On Windows a change of icon size, or icons moved by another program, is not noticed until the next drag or click on the desktop.
-- Clouds go only on a blue sky that reaches the top of the picture, and islands only on teal or blue water. Other pictures get no scenery.
+- Clouds go only on a blue sky that reaches the top of the picture, and islands only on teal or blue water. Every other place gets mist, and an icon on the subject keeps only a tight core of mist.
 - The app does not update itself. A new version is a new download.
 
 ## Remove

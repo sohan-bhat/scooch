@@ -4610,10 +4610,10 @@ mod probe {
         let back = toggle(&p.home);
         quiet_log(trace, Duration::from_millis(1500), Duration::from_secs(10));
         let _ = new_lines(trace, read);
-        let same = kept.as_ref().zip(now.as_ref()).is_some_and(|(a, b)| a.0 == b.0 && a.1 == b.1);
-        p.line(format!("- navy picture with the icon on the subject, scenery auto then off, scooch scenery said {said:?} then {back:?}, the daemon's answer belongs {:?}, same placement and file {same}, wallpaper unchanged {}, wallpapers set {sets}, daemon lines {window:?}", kept.as_ref().map(|held| held.2.clone()), shown == showing));
-        if !same || shown != showing || sets > 0 {
-            p.failed.push("switching scenery off moved the navy picture or changed the screen".into());
+        let same = kept.as_ref().zip(now.as_ref()).is_some_and(|(a, b)| a.0 == b.0);
+        p.line(format!("- navy picture with the icon on the subject, mist then scenery off, scooch scenery said {said:?} then {back:?}, the daemon's answer belongs {:?}, same placement {same}, wallpaper changed {}, wallpapers set {sets}, daemon lines {window:?}", kept.as_ref().map(|held| held.2.clone()), shown != showing));
+        if !same || shown == showing || sets == 0 {
+            p.failed.push("switching scenery off moved the navy picture or left its mist on screen".into());
         }
         Ok(())
     }

@@ -306,7 +306,7 @@ fn time(args: &[String]) {
         name if LAYOUTS.contains(&name) => Scene { width: SCREEN.0, height: SCREEN.1, icons: layouts::layout(name, &analysis, SCREEN.0, SCREEN.1) },
         path => read_json(Path::new(path)),
     };
-    let options = Session::new().options(&photo, &analysis, &scene, &options());
+    let options = Session::new().solving(&photo, &analysis, &scene, &options());
     let previous = match args.get(2) {
         Some(path) => read_json(Path::new(path)),
         None => scooch_core::solve(&analysis, &scene, &options, None),
@@ -371,7 +371,7 @@ fn sweep(args: &[String]) {
             let options = session.options(&photo, &analysis, &scene, &options());
             let home = scooch_core::home(&analysis, &scene);
             let started = Instant::now();
-            let placement = scooch_core::solve(&analysis, &scene, &options, None);
+            let placement = scooch_core::solve(&analysis, &scene, &session.solving(&photo, &analysis, &scene, &options), None);
             let spent = started.elapsed().as_secs_f64() * 1000.0;
             let (before, after) = (reference.on_top(&scene, &home), reference.on_top(&scene, &placement));
             let shift = moved(&home, &placement);

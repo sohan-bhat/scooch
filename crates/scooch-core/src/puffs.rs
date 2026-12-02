@@ -117,7 +117,8 @@ impl<'a> Shape<'a> {
         if c <= 0.01 {
             return none;
         }
-        let airy = smoothstep(0.3, 0.7, f.at(&f.sky, x, y)) * smoothstep(0.05, 0.4, f.at(&f.belong, x, y));
+        let misty = f.at(&f.mist, x, y);
+        let airy = (smoothstep(0.3, 0.7, f.at(&f.sky, x, y)) * smoothstep(0.05, 0.4, f.at(&f.belong, x, y)) + misty * (1.0 - f.haze(x, y))).min(1.0);
         if airy <= 0.0 {
             return none;
         }
@@ -131,8 +132,9 @@ impl<'a> Shape<'a> {
         if r <= 0.0 {
             return none;
         }
-        let clear = f.subject(x, y) - CLEAR * cell;
+        let clear = (f.subject(x, y) - CLEAR * cell) * (1.0 - misty) + (f.solid(x, y) - (MIST_CLEAR.0 * cell).max(MIST_CLEAR.1 * P as f32)) * misty;
         r = (r * smoothstep(ROOM.0, ROOM.1, clear / r)).min(clear.max(0.0));
+        r *= 1.0 - misty * (1.0 - smoothstep(MIST_SMALL.0 * cell, MIST_SMALL.1 * cell, r));
         if r <= 0.0 {
             return none;
         }
@@ -182,7 +184,7 @@ impl<'a> Shape<'a> {
         let f = self.fixed;
         let cell = self.cell;
         let mut out = Vec::with_capacity(self.icons.len() * 4);
-        let mut air = Vec::with_capacity(self.icons.len() * 4);
+        let mut air = Vec::with_capacity(self.icons.len() * MIST_PUFFS);
         let mut bare = Vec::new();
         for icon in &self.icons {
             let r = &icon.r;
@@ -193,15 +195,36 @@ impl<'a> Shape<'a> {
             let room = spots.iter().map(|(x, y)| f.solid(*x, *y) - CORE * cell).fold(f32::MAX, f32::min);
             let fit = smoothstep(FIT.0 * cell, FIT.1 * cell, room);
             let sky = smoothstep(0.3, 0.7, f.at(&f.sky, cx, cy)) * smoothstep(0.05, 0.4, f.at(&f.belong, cx, cy));
-            for (x, y) in spots {
-                out.push([x, y, CORE * cell * water * fit]);
+            let mut kept = 1.0f32;
+            let clouds = spots.map(|(x, y)| {
                 let r = CORE * cell * sky;
+                if r <= 0.0 {
+                    return 0.0;
+                }
                 let clear = f.subject(x, y) - CLEAR * cell;
-                let r = if r > 0.0 { (r * smoothstep(ROOM.0, ROOM.1, clear / r)).min(clear.max(0.0)) } else { 0.0 };
-                air.push([x, y, r * smoothstep(FADE.0 * cell, FADE.1 * cell, r)]);
+                let trimmed = (r * smoothstep(ROOM.0, ROOM.1, clear / r)).min(clear.max(0.0));
+                kept = kept.min(trimmed / r);
+                trimmed * smoothstep(FADE.0 * cell, FADE.1 * cell, trimmed)
+            });
+            let ring = smoothstep(MIST_RING.0, MIST_RING.1, 1.0 - sky * kept - water * fit);
+            for ((x, y), cloud) in spots.into_iter().zip(clouds) {
+                out.push([x, y, CORE * cell * water * fit * (1.0 - ring)]);
+                air.push([x, y, cloud.max(MIST_FILL * cell * ring)]);
             }
-            if water * (1.0 - fit) > 0.0 {
-                bare.push((*icon, water * (1.0 - fit)));
+            let span = (4.0 * (qx * qy).max(0.0).sqrt() / (MIST_SPAN.0 * cell)).clamp(MIST_SPAN.1, MIST_SPAN.2);
+            let turn = MIST_TWIST.0 * shape::noise(cx / cell, cy / cell, MIST_TWIST.2);
+            for k in 0..MIST_LOBES {
+                let spot = |seed: u32| shape::noise(cx / (MIST_LOBE.2 * cell) + k as f32, cy / (MIST_LOBE.2 * cell), seed);
+                let angle = std::f32::consts::TAU * k as f32 / MIST_LOBES as f32 + turn + MIST_TWIST.1 * spot(MIST_TWIST.2 + 1);
+                let square = |v: f32| v.signum() * math::powf(v.abs(), MIST_ORBIT.1);
+                let (lx, ly) = (cx + 2.0 * MIST_ORBIT.0 * qx * square(angle.cos()), cy + 2.0 * MIST_ORBIT.0 * qy * square(angle.sin()));
+                let base = MIST_LOBE.0 * span * (1.0 + MIST_LOBE.1 * spot(MIST_LOBE.3)) * cell * ring;
+                let free = f.solid(lx, ly) - (MIST_CLEAR.0 * cell).max(MIST_CLEAR.1 * P as f32);
+                air.push([lx, ly, base.max((MIST_GROW * base).min(free))]);
+            }
+            let away = (water * (1.0 - fit)).max(water * ring);
+            if away > 0.0 {
+                bare.push((*icon, away));
             }
         }
         Cores { land: out, air, bare }

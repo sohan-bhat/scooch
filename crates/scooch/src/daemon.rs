@@ -883,12 +883,13 @@ impl Daemon {
                 slot.1.forget();
                 slot.0 = key;
             }
-            slot.1.options(&decoded, analysis, scene, options).scenery == options.scenery
+            (slot.1.options(&decoded, analysis, scene, options).scenery == options.scenery, slot.1.solving(&decoded, analysis, scene, options).scenery != options.scenery)
         };
         *self.used.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
         lap("belongs");
         *image = Some(decoded);
-        entry.belongs = Some(crate::state::Belongs { key, stamp, answer });
+        let (answer, mist) = answer;
+        entry.belongs = Some(crate::state::Belongs { key, stamp, answer, mist });
         Ok(!answer)
     }
 
@@ -1293,15 +1294,17 @@ impl Daemon {
             options
         };
         let wanted = crate::state::scenery_on(options) && !scene.icons.is_empty();
+        let misty = wanted && entry.belongs.is_some_and(|known| known.key == key && known.mist);
+        let solving = if misty { Options { scenery: scooch_core::Scenery::Off, ..*options } } else { *options };
         let previous = entry.placement.as_ref().filter(|_| wanted || !entry.painted).filter(|_| entry.placed.as_deref().is_none_or(|before| before == placed));
-        let placement = scooch_core::solve(&analysis, scene, options, previous);
+        let placement = scooch_core::solve(&analysis, scene, &solving, previous);
         lap("solve");
-        entry.flip_helps = flip_check(&analysis, scene, options, &placement);
+        entry.flip_helps = flip_check(&analysis, scene, &solving, &placement);
         lap("flip");
         let pads = scooch_core::pads_active(&analysis, &placement, scene, options);
         let output = entry.output.clone().filter(|path| path.is_file());
         let showing_output = matches!((current, &output), (Some(current), Some(output)) if same(current, output));
-        if scene::is_identity(&placement) && !pads {
+        if scene::is_identity(&placement) && !pads && !wanted {
             if let Some(glider) = glider.as_deref_mut() {
                 glider.clear(&screen.id);
             }
@@ -4056,7 +4059,7 @@ pub mod tests {
     }
 
     #[test]
-    fn a_bare_picture_with_scenery_on_sits_where_scenery_off_puts_it() {
+    fn a_picture_with_only_mist_sits_where_scenery_off_puts_it() {
         let (on, on_fake, navy) = navy_rig("bare-on", true);
         let (off, off_fake, _) = navy_rig("bare-off", false);
         let layout = [bare_layout(), vec![Rect { x: 0.0, y: 72.0, w: 20.0, h: 20.0 }]].concat();
@@ -4074,30 +4077,29 @@ pub mod tests {
         assert_eq!(a.source, navy);
         assert_eq!(a.placement, b.placement);
         assert_eq!(a.flip_helps, b.flip_helps);
-        assert_eq!(std::fs::read(on_fake.showing("main")).unwrap(), std::fs::read(off_fake.showing("main")).unwrap());
-        assert!(!a.painted);
-        assert_eq!(a.belongs.map(|known| known.answer), Some(false));
+        assert_ne!(std::fs::read(on_fake.showing("main")).unwrap(), std::fs::read(off_fake.showing("main")).unwrap());
+        assert!(a.painted && !b.painted);
+        assert_eq!(a.belongs.map(|known| (known.answer, known.mist)), Some((true, true)));
     }
 
     #[test]
-    fn switching_scenery_off_on_a_bare_picture_keeps_placement_and_file() {
-        let (daemon, fake, navy) = navy_rig("bare-switch", true);
+    fn switching_scenery_off_on_a_mist_picture_keeps_the_placement_and_clears_the_mist() {
+        let (daemon, fake, _) = navy_rig("bare-switch", true);
         fake.place(bare_layout());
         assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
-        forget_pixels(&daemon, &navy);
         let before = daemon.store.load().screens["main"].clone();
-        let (shown, sets, decodes) = (fake.showing("main"), fake.sets.load(Ordering::SeqCst), fake.decodes.load(Ordering::SeqCst));
+        let misty = std::fs::read(fake.showing("main")).unwrap();
         set_scenery(&daemon, false);
-        assert_eq!(outcome(&daemon.tick()), Outcome::Kept);
+        let switched = outcome(&daemon.tick());
+        assert!(matches!(switched, Outcome::Rendered | Outcome::Plain), "{switched:?}");
         let after = daemon.store.load().screens["main"].clone();
-        assert_eq!((after.placement, after.output), (before.placement, before.output));
-        assert_eq!(fake.showing("main"), shown);
-        assert_eq!(fake.sets.load(Ordering::SeqCst), sets);
-        assert_eq!(fake.decodes.load(Ordering::SeqCst), decodes);
+        assert_eq!(after.placement, before.placement);
+        assert_ne!(std::fs::read(fake.showing("main")).unwrap(), misty);
+        assert!(before.painted && !after.painted);
     }
 
     #[test]
-    fn with_pads_switching_scenery_off_after_a_move_on_a_bare_picture_keeps_the_file() {
+    fn with_pads_switching_scenery_off_after_a_move_on_a_mist_picture_clears_the_mist() {
         let (daemon, fake, _) = navy_rig("bare-pads", true);
         let mut state = daemon.store.load();
         state.options.pads = 0.7;
@@ -4106,28 +4108,23 @@ pub mod tests {
         daemon.tick();
         fake.place(bare_layout());
         assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
-        let before = daemon.store.load().screens["main"].clone();
-        let (shown, sets) = (fake.showing("main"), fake.sets.load(Ordering::SeqCst));
+        let misty = std::fs::read(fake.showing("main")).unwrap();
         set_scenery(&daemon, false);
-        assert_eq!(outcome(&daemon.tick()), Outcome::Kept);
-        let after = daemon.store.load().screens["main"].clone();
-        assert_eq!((after.placement, after.output), (before.placement, before.output));
-        assert_eq!(fake.showing("main"), shown);
-        assert_eq!(fake.sets.load(Ordering::SeqCst), sets);
+        let switched = outcome(&daemon.tick());
+        assert!(matches!(switched, Outcome::Rendered | Outcome::Plain), "{switched:?}");
+        assert_ne!(std::fs::read(fake.showing("main")).unwrap(), misty);
+        assert!(!daemon.store.load().screens["main"].painted);
     }
 
     #[test]
-    fn switching_scenery_off_on_a_bare_picture_right_after_a_set_keeps_the_file() {
-        let (mut daemon, fake, _) = navy_rig("bare-settling", true);
+    fn a_small_move_on_a_plain_picture_right_after_a_set_keeps_the_file() {
+        let (mut daemon, fake, _) = navy_rig("bare-settling", false);
         daemon.grace = Duration::from_secs(30);
-        let mut state = daemon.store.load();
-        state.options.pads = 0.7;
-        daemon.store.save(&state).unwrap();
-        fake.place(bare_layout());
+        fake.place(vec![subject(), calm()]);
         assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
         let before = daemon.store.load().screens["main"].clone();
         let (shown, sets) = (fake.showing("main"), fake.sets.load(Ordering::SeqCst));
-        set_scenery(&daemon, false);
+        fake.place(vec![subject(), calm_moved()]);
         assert_eq!(outcome(&daemon.tick()), Outcome::Kept);
         let after = daemon.store.load().screens["main"].clone();
         assert_eq!((after.placement, after.output), (before.placement, before.output));
@@ -4137,15 +4134,15 @@ pub mod tests {
 
     #[test]
     fn a_foreign_wallpaper_inside_the_settle_window_is_taken_once_the_window_ends() {
-        let (mut daemon, fake, navy) = navy_rig("bare-foreign", true);
+        let (mut daemon, fake, navy) = navy_rig("bare-foreign", false);
         daemon.grace = Duration::from_secs(3600);
-        fake.place(bare_layout());
+        fake.place(vec![subject(), calm()]);
         assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
         let ours = daemon.store.load().screens["main"].output.clone();
         let sets = fake.sets.load(Ordering::SeqCst);
         let foreign = picture(navy.parent().unwrap(), "foreign.png");
         fake.show("main", &foreign);
-        set_scenery(&daemon, false);
+        fake.place(vec![subject(), calm_moved()]);
         assert_eq!(outcome(&daemon.tick()), Outcome::Kept);
         assert_eq!(fake.sets.load(Ordering::SeqCst), sets);
         assert_eq!(fake.showing("main"), foreign);
@@ -4164,13 +4161,10 @@ pub mod tests {
         fake.place(vec![subject(), calm()]);
         daemon.tick();
         let first = entry(&daemon).belongs.unwrap();
-        assert!(!first.answer);
-        forget_pixels(&daemon, &navy);
-        let decodes = fake.decodes.load(Ordering::SeqCst);
+        assert!(first.answer && first.mist);
         fake.place(vec![subject(), calm_moved()]);
-        assert_eq!(outcome(&daemon.tick()), Outcome::Kept);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
         assert_eq!(entry(&daemon).belongs, Some(first));
-        assert_eq!(fake.decodes.load(Ordering::SeqCst), decodes);
         fake.place(vec![Rect { w: 50.0, h: 50.0, ..subject() }, Rect { w: 30.0, h: 30.0, ..calm_moved() }]);
         daemon.tick();
         let sized = entry(&daemon).belongs.unwrap();
@@ -4194,19 +4188,17 @@ pub mod tests {
     }
 
     #[test]
-    fn scenery_off_then_on_again_on_a_bare_picture_decodes_nothing() {
-        let (daemon, fake, navy) = navy_rig("bare-off-on", true);
+    fn scenery_off_then_on_again_on_a_mist_picture_keeps_the_answer() {
+        let (daemon, fake, _) = navy_rig("bare-off-on", true);
         fake.place(bare_layout());
         daemon.tick();
         let first = daemon.store.load().screens["main"].belongs.unwrap();
-        forget_pixels(&daemon, &navy);
-        let decodes = fake.decodes.load(Ordering::SeqCst);
         set_scenery(&daemon, false);
         daemon.tick();
         set_scenery(&daemon, true);
         daemon.tick();
         assert_eq!(daemon.store.load().screens["main"].belongs, Some(first));
-        assert_eq!(fake.decodes.load(Ordering::SeqCst), decodes);
+        assert!(daemon.store.load().screens["main"].painted);
     }
 
     #[test]
@@ -4239,7 +4231,7 @@ pub mod tests {
     }
 
     #[test]
-    fn every_step_of_a_live_drag_on_a_bare_picture_places_like_scenery_off() {
+    fn every_step_of_a_live_drag_on_a_mist_picture_places_like_scenery_off() {
         let rigs: Vec<(Daemon, Arc<Fake>)> = [true, false]
             .into_iter()
             .map(|on| {
@@ -4278,15 +4270,17 @@ pub mod tests {
             let image = scooch_core::open(&path).unwrap();
             let analysis = scooch_core::analyze(&image);
             let scene = scene::scene(&screen("main", 0.0, 2.0), &bare_layout());
-            let chosen = scooch_core::Session::new().options(&image, &analysis, &scene, &state.options);
+            let mut session = scooch_core::Session::new();
+            let chosen = session.options(&image, &analysis, &scene, &state.options);
             let stored = if entry.belongs.unwrap().answer { state.options } else { with_scenery(state.options, false) };
             assert_eq!(stored, chosen, "{name}");
-            assert_eq!(entry.placement, Some(scooch_core::solve(&analysis, &scene, &chosen, None)), "{name}");
+            assert_eq!(entry.belongs.unwrap().mist, session.solving(&image, &analysis, &scene, &state.options) != state.options, "{name}");
+            assert_eq!(entry.placement, Some(session.solve(&image, &analysis, &scene, &state.options, None)), "{name}");
         }
     }
 
     #[test]
-    fn the_render_command_places_a_bare_picture_like_the_daemon() {
+    fn the_render_command_places_a_mist_picture_like_the_daemon() {
         let (daemon, fake, navy) = navy_rig("bare-cli", true);
         fake.place(bare_layout());
         daemon.tick();
@@ -4424,7 +4418,7 @@ pub mod tests {
     #[test]
     fn a_move_that_changes_nothing_starts_no_glide() {
         let mut seen = Vec::new();
-        for (name, picture, scenery) in [("unmoved-sample", None, false), ("unmoved-sample-on", None, true), ("unmoved-navy-on", Some(navy_image(480, 100)), true)] {
+        for (name, picture, scenery) in [("unmoved-sample", None, false), ("unmoved-sample-on", None, true), ("unmoved-navy-on", Some(navy_image(480, 100)), true), ("unmoved-navy-off", Some(navy_image(480, 100)), false)] {
             let (daemon, fake, _, _) = glide_rig(name, true);
             let mut state = daemon.store.load();
             state.options.pads = 0.7;

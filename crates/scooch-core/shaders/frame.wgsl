@@ -191,6 +191,8 @@ fn draw(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     if (min(d_a, d_b) > frame.reach) {
         return vec4<f32>(picture, 1.0);
     }
+    let here_a = layer(paints_a, p, 7);
+    let here_b = layer(paints_b, p, 7);
     let grain = sand_grain(vec2<u32>(p));
     var land = vec4<f32>(0.0);
     if (frame.spare > 0.5) {
@@ -198,8 +200,8 @@ fn draw(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         let b = parts(look_b, paints_b, ramps_b, p, d_b, d_b, picture, grain);
         land = mix(under(a.shallow, a.rest), under(b.shallow, b.rest), frame.s);
     } else {
-        let sky_a = textureSampleLevel(look_a, smooth_filter, quarter(p), 0.0).r * (1.0 - smoothstep(0.5 * frame.reach, frame.reach, d_a));
-        let sky_b = textureSampleLevel(look_b, smooth_filter, quarter(p), 0.0).r * (1.0 - smoothstep(0.5 * frame.reach, frame.reach, d_b));
+        let sky_a = textureSampleLevel(look_a, smooth_filter, quarter(p), 0.0).r * (1.0 - smoothstep(0.5 * frame.reach, frame.reach, d_a)) * (1.0 - here_a.r);
+        let sky_b = textureSampleLevel(look_b, smooth_filter, quarter(p), 0.0).r * (1.0 - smoothstep(0.5 * frame.reach, frame.reach, d_b)) * (1.0 - here_b.r);
         let tide = 1.0 - max(sky_a, sky_b);
         var faded = vec4<f32>(0.0);
         if (tide < 1.0) {
@@ -209,8 +211,9 @@ fn draw(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         }
         var moved = vec4<f32>(0.0);
         if (tide > 0.0) {
-            let ta = d_a + frame.s * frame.grain_scale;
-            let tb = d_b + (1.0 - frame.s) * frame.grain_scale;
+            let rise = 1.0 + 1.0 * max(here_a.r, here_b.r);
+            let ta = d_a + frame.grain_scale * pow(frame.s, rise);
+            let tb = d_b + frame.grain_scale * pow(1.0 - frame.s, rise);
             let bump = 4.0 * frame.s * (1.0 - frame.s);
             let both = max(d_a, d_b);
             let near = min(ta, tb);
@@ -230,8 +233,8 @@ fn draw(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         }
         land = mix(faded, moved, clamp(tide, 0.0, 1.0));
     }
-    let guard_a = layer(paints_a, follow(map_a, pixel, from_a, uv, p), 7).a;
-    let guard_b = layer(paints_b, follow(map_b, pixel, from_b, uv, p), 7).a;
+    let guard_a = layer(paints_a, follow(map_a, pixel, from_a, uv, p), 7).a * (1.0 - here_a.g);
+    let guard_b = layer(paints_b, follow(map_b, pixel, from_b, uv, p), 7).a * (1.0 - here_b.g);
     let block = max(guard_a * min(4.0 * (1.0 - frame.s), 1.0), guard_b * min(4.0 * frame.s, 1.0));
     land = land * (1.0 - block);
     return vec4<f32>(over_picture(picture, land), 1.0);

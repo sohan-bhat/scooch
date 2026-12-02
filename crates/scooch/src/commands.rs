@@ -23,7 +23,7 @@ const PICTURE_KINDS: [&str; 10] = ["jpg", "jpeg", "png", "heic", "heif", "webp",
 pub const FLIP_HINT: &str = "Icons still cover part of the picture. Run scooch flip to let Scooch flip it.";
 pub const FLIP_ON: &str = "Scooch may now flip your picture when that clears your icons.";
 pub const FLIP_OFF: &str = "Scooch now keeps your picture the way round it is.";
-pub const SCENERY_ON: &str = "Scooch now paints scenery like clouds and islands around your icons.";
+pub const SCENERY_ON: &str = "Scooch now paints scenery like clouds, islands and mist around your icons.";
 pub const SCENERY_OFF: &str = "Scooch now keeps your picture free of scenery.";
 pub const SCENERY_LINE: &str = "Scenery  on";
 pub const GLIDE_ON: &str = "Scooch now slides your picture into place when icons move.";
@@ -1101,7 +1101,7 @@ mod tests {
 
     #[test]
     fn scenery_switches_and_says_so_in_one_line() {
-        assert_eq!(scenery_line(true), "Scooch now paints scenery like clouds and islands around your icons.");
+        assert_eq!(scenery_line(true), "Scooch now paints scenery like clouds, islands and mist around your icons.");
         assert_eq!(scenery_line(false), "Scooch now keeps your picture free of scenery.");
         for line in [SCENERY_ON, SCENERY_OFF, SCENERY_LINE] {
             assert!(!line.contains(['—', '–', ';', '(', ')']) && !line.contains(": "), "{line}");
