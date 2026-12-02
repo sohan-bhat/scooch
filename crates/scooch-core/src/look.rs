@@ -2,7 +2,7 @@ use crate::area::{self, Area};
 use crate::paint::{self, Materials, LAYERS};
 use crate::shape::{self, smoothstep, Grid};
 use crate::pack::fingerprint;
-use crate::{blur, color, math, scenery, table, Analysis, Options, Placement, Scene, Scenery};
+use crate::{blur, color, math, scenery, Analysis, Options, Scene, Scenery};
 use rayon::prelude::*;
 use std::collections::VecDeque;
 
@@ -21,6 +21,24 @@ pub(crate) const BELONG_SALIENCY: (f32, f32) = (0.10, 0.35);
 pub(crate) const BELONG_BUSY: (f32, f32) = (0.20, 0.45);
 pub(crate) const BELONG_SPREAD: f32 = 0.35;
 pub(crate) const SEAM: (f32, f32) = (0.6, 0.95);
+pub(crate) const MIST_GATE: (f32, f32) = (0.0, 0.05);
+pub(crate) const MIST_CLEAR: (f32, f32) = (0.12, 2.5);
+pub(crate) const MIST_SMALL: (f32, f32) = (0.35, 0.5);
+pub(crate) const MIST_SOFT: f32 = 0.035;
+pub(crate) const MIST_FILL: f32 = 0.3;
+pub(crate) const MIST_RING: (f32, f32) = (0.5, 0.9);
+pub(crate) const MIST_LOBE: (f32, f32, u32, u32) = (0.25, 0.45, 67, 71);
+pub(crate) const MIST_SHIFT: f32 = 0.08;
+pub(crate) const MIST_LOBES: [(f32, f32, f32); 8] = [(-0.55, -0.95, 0.3), (0.1, -1.15, 0.42), (0.7, -0.9, 0.32), (1.05, 0.0, 0.28), (0.75, 1.0, 0.25), (0.0, 1.05, 0.28), (-0.7, 0.95, 0.26), (-1.05, -0.2, 0.3)];
+pub(crate) const MIST_PUFFS: usize = 4 + MIST_LOBES.len();
+pub(crate) const MIST_OPEN: f32 = 1.5;
+pub(crate) const MIST_GUARD: (f32, f32) = (1.5, 0.5);
+pub(crate) const MIST_WAVE: (f32, f32, u32) = (0.08, 1.3, 61);
+pub(crate) const MIST_WIDE: f32 = 1.0;
+pub(crate) const MIST_RIM: (f32, f32) = (0.015, 0.08);
+pub(crate) const MIST_SWIRL: (f32, f32, u32) = (0.25, 0.9, 73);
+pub(crate) const MIST_HOLD: f32 = 0.25;
+pub(crate) const MIST_SKY: (f32, f32) = (0.1, 0.3);
 pub(crate) const SKY_HUE: (f32, f32) = (200.0, 290.0);
 pub(crate) const SKY_SEED: (f32, f32) = (215.0, 0.02);
 pub(crate) const SKY_HORIZON: f32 = 0.08;
@@ -49,7 +67,6 @@ pub(crate) const WATER_LIGHT: (f32, f32) = (0.22, 0.28);
 pub(crate) const ALLOW_COLOUR: f32 = 0.2;
 pub(crate) const ALLOW_OPEN: f32 = 1.35;
 pub(crate) const ALLOW_SOFT: f32 = 0.45;
-pub(crate) const SLACK: f32 = 1e-3;
 pub(crate) const LOCAL_SPREAD: f32 = 0.3;
 pub(crate) const SALIENT: f32 = 0.35;
 pub(crate) const APART: f32 = 0.1;
@@ -150,7 +167,9 @@ pub struct Belonging {
     pub size: [f64; 2],
     pub sky: Vec<f32>,
     pub belong: Vec<f32>,
+    pub mist: Vec<f32>,
     pub empty: bool,
+    pub plain: bool,
     source: (u32, u32),
     stamp: u64,
 }
@@ -165,14 +184,14 @@ fn fnv(parts: &[&[u8]]) -> u64 {
 
 impl Belonging {
     pub(crate) fn file(&self, picture: u64, source: (u32, u32)) -> Vec<u8> {
-        let mut payload = Vec::with_capacity(MAP_LEAD + 8 * self.sky.len());
+        let mut payload = Vec::with_capacity(MAP_LEAD + 12 * self.sky.len());
         for v in [self.grid.w, self.grid.h, self.grid.cell] {
             payload.extend_from_slice(&(v as u32).to_le_bytes());
         }
         for v in self.size {
             payload.extend_from_slice(&v.to_le_bytes());
         }
-        for v in self.sky.iter().chain(&self.belong) {
+        for v in self.sky.iter().chain(&self.belong).chain(&self.mist) {
             payload.extend_from_slice(&v.to_le_bytes());
         }
         let mut out = Vec::with_capacity(MAP_HEADER + payload.len());
@@ -206,20 +225,22 @@ impl Belonging {
         let (w, h, cell) = (half(payload, 0)? as usize, half(payload, 4)? as usize, half(payload, 8)? as usize);
         let size = [f64::from_bits(word(payload, 12)?), f64::from_bits(word(payload, 20)?)];
         let cells = w.checked_mul(h)?;
-        if w == 0 || h == 0 || cell == 0 || size.iter().any(|s| !s.is_finite() || *s <= 0.0) || cells.checked_mul(8)?.checked_add(MAP_LEAD)? != payload.len() {
+        if w == 0 || h == 0 || cell == 0 || size.iter().any(|s| !s.is_finite() || *s <= 0.0) || cells.checked_mul(12)?.checked_add(MAP_LEAD)? != payload.len() {
             return None;
         }
         let values: Vec<f32> = payload.get(MAP_LEAD..)?.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
         if values.iter().any(|v| !v.is_finite()) {
             return None;
         }
-        let (sky, belong) = values.split_at(cells);
-        let empty = belong.iter().all(|b| *b <= 0.0);
-        Some((picture, source, Belonging { grid: Grid { w, h, cell }, size, sky: sky.to_vec(), belong: belong.to_vec(), empty, source, stamp }))
+        let (sky, rest) = values.split_at(cells);
+        let (belong, mist) = rest.split_at(cells);
+        let empty = rest.iter().all(|b| *b <= 0.0);
+        let plain = belong.iter().all(|b| *b <= 0.0);
+        Some((picture, source, Belonging { grid: Grid { w, h, cell }, size, sky: sky.to_vec(), belong: belong.to_vec(), mist: mist.to_vec(), empty, plain, source, stamp }))
     }
 
     pub fn bytes(&self) -> usize {
-        (self.sky.len() + self.belong.len()) * 4
+        (self.sky.len() + self.belong.len() + self.mist.len()) * 4
     }
 
     pub(crate) fn stamp(&self) -> u64 {
@@ -255,32 +276,6 @@ pub struct Scenic {
 
 pub fn belonging(saliency: f32, busy: f32) -> f32 {
     (1.0 - smoothstep(BELONG_SALIENCY.0, BELONG_SALIENCY.1, saliency)) * (1.0 - smoothstep(BELONG_BUSY.0, BELONG_BUSY.1, busy))
-}
-
-pub fn active(found: &Analysis, placement: &Placement, scene: &Scene, options: &Options) -> bool {
-    if !scenery::active(scene, options) {
-        return false;
-    }
-    let (w, h) = (found.width as usize, found.height as usize);
-    if w == 0 || h == 0 || found.saliency.len() != w * h || found.busy.len() != w * h {
-        return true;
-    }
-    let span = |table: &[f32], size: usize| {
-        if !table::usable(table) {
-            return (0, size - 1);
-        }
-        let (lo, hi) = (table[0].min(table[table.len() - 1]), table[0].max(table[table.len() - 1]));
-        let lo = ((lo * size as f32 - 0.5).floor() as i64 - 1).clamp(0, size as i64 - 1) as usize;
-        let hi = ((hi * size as f32 - 0.5).ceil() as i64 + 1).clamp(0, size as i64 - 1) as usize;
-        (lo, hi)
-    };
-    let ((x0, x1), (y0, y1)) = (span(&placement.fx, w), span(&placement.fy, h));
-    let clean = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
-    let low = |plane: &[f32], x: usize, y: usize| {
-        let (x2, y2) = ((x + 1).min(x1), (y + 1).min(y1));
-        clean(plane[y * w + x]).min(clean(plane[y * w + x2])).min(clean(plane[y2 * w + x])).min(clean(plane[y2 * w + x2])) - SLACK
-    };
-    (y0..=y1).any(|y| (x0..=x1).any(|x| belonging(if found.flat { 0.0 } else { low(&found.saliency, x, y) }, low(&found.busy, x, y)) > 0.0))
 }
 
 fn skyish(lab: [f32; 3]) -> bool {
@@ -586,19 +581,22 @@ pub(crate) fn gradient(values: &[f32], grid: &Grid, i: usize) -> (f32, f32) {
 pub struct Fixed {
     pub sky: Vec<f32>,
     pub belong: Vec<f32>,
+    pub mist: Vec<f32>,
     pub paints: Vec<u8>,
     pub paint_grid: Grid,
     pub(crate) grid: Grid,
     pub(crate) u: f32,
     subject: Vec<f32>,
     solid: Vec<f32>,
+    whole: Vec<f32>,
+    haze: Vec<f32>,
     light: Vec<[i16; 2]>,
     blend: Vec<u8>,
 }
 
 impl Fixed {
     pub fn bytes(&self) -> usize {
-        (self.sky.len() + self.belong.len() + self.subject.len() + self.solid.len()) * 4 + self.light.len() * 4 + self.blend.len() + self.paints.len()
+        (self.sky.len() + self.belong.len() + self.mist.len() + self.subject.len() + self.solid.len() + self.whole.len() + self.haze.len()) * 4 + self.light.len() * 4 + self.blend.len() + self.paints.len()
     }
 
     pub fn u(&self) -> f32 {
@@ -619,6 +617,14 @@ impl Fixed {
 
     pub(crate) fn solid_cells(&self) -> Vec<bool> {
         self.solid.iter().map(|d| *d <= 0.0).collect()
+    }
+
+    pub(crate) fn whole(&self, x: f32, y: f32) -> f32 {
+        self.coarse(&self.whole, x, y)
+    }
+
+    pub(crate) fn hazy(&self, x: f32, y: f32) -> f32 {
+        self.coarse(&self.haze, x, y) * smoothstep(paint::MIST_PURE.0, paint::MIST_PURE.1, self.at(&self.mist, x, y))
     }
 
     pub(crate) fn solid(&self, x: f32, y: f32) -> f32 {
@@ -702,8 +708,10 @@ pub fn belonging_map(input: &Sampled, source: (u32, u32), screen: (u32, u32), op
             (sky, belong)
         }
     };
-    let empty = belong.iter().all(|b| *b <= 0.0);
-    Belonging { grid, size, sky, belong, empty, source, stamp }
+    let mist: Vec<f32> = belong.iter().map(|b| 1.0 - smoothstep(MIST_GATE.0, MIST_GATE.1, *b)).collect();
+    let empty = belong.iter().chain(&mist).all(|b| *b <= 0.0);
+    let plain = belong.iter().all(|b| *b <= 0.0);
+    Belonging { grid, size, sky, belong, mist, empty, plain, source, stamp }
 }
 
 pub fn fixed(input: &Sampled, belonging: &Belonging, materials: &Materials, u: f32, (width, height): (usize, usize)) -> Fixed {
@@ -714,7 +722,7 @@ pub fn fixed(input: &Sampled, belonging: &Belonging, materials: &Materials, u: f
     let lab: Vec<[f32; 3]> = input.small.par_iter().map(|c| color::oklab(c[0], c[1], c[2])).collect();
     let spread = |k: f32| k * u / grid.cell as f32;
     let mapped = |values: &[f32]| -> Vec<f32> { (0..cells).into_par_iter().map(|c| belonging.at(values, input.columns[c % grid.w], input.rows[c / grid.w])).collect() };
-    let (sky, belong) = (mapped(&belonging.sky), mapped(&belonging.belong));
+    let (sky, belong, mist) = (mapped(&belonging.sky), mapped(&belonging.belong), mapped(&belonging.mist));
     let paint_grid = Grid::of(width, height, P);
     let step = P / grid.cell;
     let pool = |values: &dyn Fn(usize) -> f32| -> Vec<f32> {
@@ -742,6 +750,9 @@ pub fn fixed(input: &Sampled, belonging: &Belonging, materials: &Materials, u: f
     let subject = chamfer(&paint_grid, coarse, far, &|p| inside(p).any(|i| input.saliency[i] >= SALIENT));
     let backdrop: Vec<Vec<f32>> = pooled.iter().map(|c| blurred(c, &paint_grid, BACKDROP * cell / P as f32)).collect();
     let solid = chamfer(&paint_grid, coarse, far, &|p| inside(p).any(|i| input.saliency[i] >= SALIENT && (0..3).map(|k| (lab[i][k] - backdrop[k][p]).powi(2)).sum::<f32>().sqrt() > APART));
+    let seeds = (0..solid.len()).map(|p| if solid[p] <= 0.0 { p } else { NONE }).collect();
+    let joined = flood(&paint_grid, seeds, true, &|_, n, _| subject[n] <= 0.0);
+    let whole = chamfer(&paint_grid, coarse, far, &|p| joined[p] != NONE);
     let luminance = pool(&|i| 0.2126 * input.small[i][0] + 0.7152 * input.small[i][1] + 0.0722 * input.small[i][2]);
     let half = |x0: usize, x1: usize, y0: usize, y1: usize| (y0..y1).map(|y| (x0..x1).map(|x| luminance[y * paint_grid.w + x]).sum::<f32>()).sum::<f32>();
     let (mw, mh) = (paint_grid.w / 2, paint_grid.h / 2);
@@ -779,14 +790,19 @@ pub fn fixed(input: &Sampled, belonging: &Belonging, materials: &Materials, u: f
     let wide = spread(LOCAL_SPREAD * CELL) / step as f32;
     let channels: Vec<Vec<f32>> = pooled.par_iter().map(|c| blur::gaussian_parallel(c, paint_grid.w, paint_grid.h, wide)).collect();
     let sand = paint::sand(materials);
+    let misty = pool(&|i| mist[i]);
+    let hazes: Vec<Vec<f32>> = pooled.iter().map(|c| blurred(c, &paint_grid, MIST_WIDE * cell / P as f32)).collect();
+    let airy = blurred(&skies, &paint_grid, MIST_WIDE * cell / P as f32);
     let tones: Vec<paint::Tones> = (0..paint_grid.w * paint_grid.h)
         .into_par_iter()
         .map(|i| {
             let (px, py) = paint_grid.center(i);
             let mottle = MOTTLE.0 * shape::noise(px / (MOTTLE.1 * cell), py / (MOTTLE.1 * cell), MOTTLE.2);
-            paint::tones([channels[0][i], channels[1][i], channels[2][i]], sand, mottle)
+            let mist = paint::Mist { share: misty[i], tone: 1.0 - smoothstep(MIST_SKY.0, MIST_SKY.1, airy[i]), wide: [hazes[0][i], hazes[1][i], hazes[2][i]] };
+            paint::tones([channels[0][i], channels[1][i], channels[2][i]], sand, mottle, mist)
         })
         .collect();
+    let haze: Vec<f32> = tones.iter().map(|t| t.haze).collect();
     let mut paints = vec![0u8; paint_grid.w * paint_grid.h * 4 * LAYERS];
     let plane = paint_grid.w * paint_grid.h * 4;
     for (i, t) in tones.iter().enumerate() {
@@ -797,10 +813,12 @@ pub fn fixed(input: &Sampled, belonging: &Belonging, materials: &Materials, u: f
             }
             paints[at + 3] = byte(*alpha);
         }
-        let clear = (GUARD_CLEAR.0 * P as f32).max(GUARD_CLEAR.1 * u);
-        paints[paint::GUARD * plane + i * 4 + 3] = byte(1.0 - smoothstep(clear, clear + GUARD_FADE * u, solid[i]));
+        let (clear, fade) = ((GUARD_CLEAR.0 * P as f32).max(GUARD_CLEAR.1 * u), GUARD_FADE * u);
+        let clear = clear + (MIST_GUARD.0 * P as f32 - clear) * misty[i];
+        let fade = fade + (MIST_GUARD.1 * P as f32 - fade) * misty[i];
+        paints[paint::GUARD * plane + i * 4 + 3] = byte(1.0 - smoothstep(clear, clear + fade, solid[i]));
     }
-    Fixed { sky, belong, paints, paint_grid, grid, u, subject, solid, light, blend }
+    Fixed { sky, belong, mist, paints, paint_grid, grid, u, subject, solid, whole, haze, light, blend }
 }
 
 

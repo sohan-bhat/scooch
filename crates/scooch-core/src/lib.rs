@@ -10,9 +10,9 @@
 //! | `canvas` | `canvas_width` x `canvas_height`, long side at most twice the output's and at most 8192 | RGBA8 sRGB with mipmaps, alpha 1 | linear, mipmap linear | clamp to edge |
 //! | `map_a`, `map_b` | `max(width, height)` x 2, row 0 `xmap`, row 1 `ymap`, padded with the last value | R32F, canvas coordinate from 0 to 1 | none, read with texel fetch | clamp to edge |
 //! | `field_a`, `field_b` | `grid_width` x `grid_height`, a quarter of the output | R16F, distance to the scenery's edge in icon units, negative inside; past an island it is stretched so the shallows end at 1.1 | linear | clamp to edge |
-//! | `look_a`, `look_b` | `grid_width` x `grid_height` | RGBA8 unorm: kind (1 cloud, 0 island), mark (on clouds the piled puff arcs, on islands the foam strength), broad light, facing with 0.5 for none | linear | clamp to edge |
+//! | `look_a`, `look_b` | `grid_width` x `grid_height` | RGBA8 unorm: kind (1 cloud, 0 island, and on mist the strength of the soft edge), mark (on clouds the piled puff arcs, on islands the foam strength), broad light, facing with 0.5 for none | linear | clamp to edge |
 //! | `pad_a`, `pad_b` | `grid_width` x `grid_height` | RGBA8 sRGB: calm color, alpha is the pad weight | linear | clamp to edge |
-//! | `paints_a`, `paints_b` | `paint_width` x `paint_height` x 8 layers, a sixteenth of the output | RGBA8 sRGB array: shallows gain over 4 (alpha land opacity), foam, dry sand (alpha land opacity), wet sand, cloud shade (alpha cloud opacity), cloud light, cloud underside, unused | linear | clamp to edge |
+//! | `paints_a`, `paints_b` | `paint_width` x `paint_height` x 8 layers, a sixteenth of the output | RGBA8 sRGB array: shallows gain over 4 (alpha land opacity), foam, dry sand (alpha land opacity), wet sand, cloud shade (alpha cloud opacity), cloud light, cloud underside, each holding the mist tone where mist belongs, and the subject guard in alpha with an opening under each icon | linear | clamp to edge |
 //! | `ramps_a`, `ramps_b` | 512 x 2 | RGBA8 unorm: row 0 shallows, foam line, sand, wet sand; row 1 cloud body, lit band, underside, unused | linear | clamp to edge |
 //!
 //! | Uniform | Meaning |
@@ -155,14 +155,14 @@ pub fn solve(analysis: &Analysis, scene: &Scene, options: &Options, previous: Op
 }
 
 /// The version of the rules that decide where scenery belongs. It is part of `belonging_stamp`, so an answer kept from a build with other rules never matches. A rule change that moves any answer raises it.
-pub const BELONGING_VERSION: u32 = 2;
+pub const BELONGING_VERSION: u32 = 3;
 
 /// The layout of the file `Map::to_bytes` writes. A change to that layout raises it.
-pub const BELONGING_MAP_FORMAT: u32 = 1;
+pub const BELONGING_MAP_FORMAT: u32 = 2;
 
 /// Each belonging version with the digest of the answers it gives over the test set. A test checks the last entry against the rules as they are.
 #[doc(hidden)]
-pub const BELONGING_ANSWERS: &[(u32, u64)] = &[(1, 0x44fb_d8cd_2af2_5f5f), (2, 0xfc36_2b43_6890_42ea)];
+pub const BELONGING_ANSWERS: &[(u32, u64)] = &[(1, 0x44fb_d8cd_2af2_5f5f), (2, 0xfc36_2b43_6890_42ea), (3, 0x1232_939d_c65a_0442)];
 
 /// A hash of everything the belonging map depends on apart from the picture's pixels: the belonging version, the analysis, the screen size, the icon unit and the scenery setting. It is the key a `Session` compares before it reuses a map, so a caller that keeps the answer of `Session::belongs` beside its own picture key and this stamp knows when the answer still holds.
 pub fn belonging_stamp(analysis: &Analysis, scene: &Scene, options: &Options) -> u64 {
@@ -207,8 +207,9 @@ pub fn still(image: &RgbImage, analysis: &Analysis, placement: &Placement, scene
     render::still(image, analysis, placement, scene, options)
 }
 
-pub fn scenery_active(analysis: &Analysis, placement: &Placement, scene: &Scene, options: &Options) -> bool {
-    look::active(analysis, placement, scene, options)
+/// Whether a still of this scene carries scenery. Mist belongs wherever clouds and islands do not, and every icon keeps a core of scenery, so the answer is yes whenever scenery is on and the scene has icons.
+pub fn scenery_active(_analysis: &Analysis, _placement: &Placement, scene: &Scene, options: &Options) -> bool {
+    scenery::active(scene, options)
 }
 
 pub fn canvas(image: &RgbImage, width: u32, height: u32) -> Canvas {
@@ -226,7 +227,7 @@ pub fn solid_cells(image: &RgbImage, analysis: &Analysis, placement: &Placement,
 }
 
 #[doc(hidden)]
-pub fn belonging_map(image: &RgbImage, analysis: &Analysis, placement: &Placement, scene: &Scene, options: &Options) -> (Vec<[f32; 2]>, u32, u32) {
+pub fn belonging_map(image: &RgbImage, analysis: &Analysis, placement: &Placement, scene: &Scene, options: &Options) -> (Vec<[f32; 3]>, u32, u32) {
     bundle::belonging_map(image, analysis, placement, scene, options, &paint::materials(analysis))
 }
 

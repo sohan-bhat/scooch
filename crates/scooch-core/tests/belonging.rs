@@ -182,29 +182,53 @@ fn verdict(name: &str) -> (Expect, Expect) {
     }
 }
 
-fn coverage(name: &str, image: &RgbImage, layout: &str, icons: &[Rect], (w, h): (u32, u32)) -> [f64; 4] {
+struct Kinds {
+    look: Vec<u8>,
+    regions: Vec<[u8; 4]>,
+    gw: usize,
+}
+
+impl Kinds {
+    fn of(image: &RgbImage, analysis: &Analysis, placement: &Placement, scene: &Scene, options: &Options) -> Self {
+        let bundle = scooch_core::bundle(image, analysis, placement, scene, options);
+        let (regions, gw, _) = scooch_core::regions(image, analysis, placement, scene, options);
+        Self { look: bundle.look, regions, gw: gw as usize }
+    }
+
+    fn at(&self, x: u32, y: u32) -> usize {
+        let cell = (y as usize / 4) * self.gw + x as usize / 4;
+        let [sky, _, mist, _] = self.regions.get(cell).copied().unwrap_or([0; 4]);
+        let land = self.look.get(cell * 4).copied().unwrap_or(0) < 128;
+        if mist >= PURE || (!land && (sky < 128 || mist >= 128)) {
+            2
+        } else {
+            land as usize
+        }
+    }
+}
+
+fn coverage(name: &str, image: &RgbImage, layout: &str, icons: &[Rect], (w, h): (u32, u32)) -> [f64; 6] {
     let analysis = scooch_core::analyze(image);
     let scene = Scene { width: w, height: h, icons: icons.to_vec() };
     let options = Options { scenery: Scenery::Auto, ..Options::default() };
     let placement = scooch_core::solve(&analysis, &scene, &options, None);
     let layers = scooch_core::render_layers(image, &analysis, &placement, &scene, &options);
-    let bundle = scooch_core::bundle(image, &analysis, &placement, &scene, &options);
-    let gw = bundle.grid_width as usize;
+    let kinds = Kinds::of(image, &analysis, &placement, &scene, &options);
     let under = |x: u32, y: u32| icons.iter().any(|r| x as f32 >= r.x && (x as f32) < r.x + r.w && y as f32 >= r.y && (y as f32) < r.y + r.h);
-    let (mut screen, mut beneath, mut icon_pixels) = ([0usize; 2], [0usize; 2], 0usize);
+    let (mut screen, mut beneath, mut icon_pixels) = ([0usize; 3], [0usize; 3], 0usize);
     for (x, y, p) in layers.scenery.enumerate_pixels() {
         let inside = under(x, y);
         icon_pixels += inside as usize;
         if p[3] == 0 {
             continue;
         }
-        let k = (bundle.look.get(((y as usize / 4) * gw + x as usize / 4) * 4).copied().unwrap_or(0) < 128) as usize;
+        let k = kinds.at(x, y);
         screen[k] += 1;
         beneath[k] += inside as usize;
     }
-    let total = (w * h) as f64;
-    let out = [screen[0] as f64 / total, screen[1] as f64 / total, beneath[0] as f64 / icon_pixels.max(1) as f64, beneath[1] as f64 / icon_pixels.max(1) as f64];
-    println!("{name} {layout}: clouds {:.3}% land {:.3}% of the screen, under icons clouds {:.3}% land {:.3}%", 100.0 * out[0], 100.0 * out[1], 100.0 * out[2], 100.0 * out[3]);
+    let (total, icon_pixels) = ((w * h) as f64, icon_pixels.max(1) as f64);
+    let out = [screen[0] as f64 / total, screen[1] as f64 / total, beneath[0] as f64 / icon_pixels, beneath[1] as f64 / icon_pixels, screen[2] as f64 / total, beneath[2] as f64 / icon_pixels];
+    println!("{name} {layout}: clouds {:.3}% land {:.3}% mist {:.3}% of the screen, under icons clouds {:.3}% land {:.3}% mist {:.3}%", 100.0 * out[0], 100.0 * out[1], 100.0 * out[4], 100.0 * out[2], 100.0 * out[3], 100.0 * out[5]);
     out
 }
 
@@ -224,11 +248,13 @@ const TODAY: [(&str, &str, f64, f64); 14] = [
     ("deep-sky", "column", 1.0, 0.0),
     ("deep-sky", "scattered", 1.0, 0.0),
 ];
-const PINNED: [(&str, f64); 2] = [("moon-sky", 0.6264), ("sky-gradient", 0.6)];
+const PINNED: [(&str, f64); 2] = [("moon-sky", 0.6766), ("sky-gradient", 0.6)];
 const PIN_GRID: (usize, usize) = (8, 5);
 const KEEP_SHARE: f64 = 0.95;
 const PIN_BAND: f64 = 0.5;
 const NOTHING_MOST: f64 = 0.0005;
+const PURE: u8 = 179;
+const UNDER_LEAST: f64 = 0.9;
 
 #[test]
 fn scenery_appears_only_where_it_belongs() {
@@ -244,6 +270,9 @@ fn scenery_appears_only_where_it_belongs() {
         let (clouds, land) = verdict(name);
         for (layout, icons) in [("column", &column), ("scattered", &scattered)] {
             let got = coverage(name, image, layout, icons, (w, h));
+            if got[2] + got[3] + got[5] < UNDER_LEAST {
+                failures.push(format!("{name} {layout} scenery under icons {:.3}%, so some icon sits on the bare picture", 100.0 * (got[2] + got[3] + got[5])));
+            }
             for (k, expect) in [(0usize, clouds), (1, land)] {
                 match expect {
                     Pin if got[k] <= NOTHING_MOST => failures.push(format!("{name} {layout} {} lost all of it", ["clouds", "land"][k])),
@@ -300,10 +329,12 @@ fn drawn(image: &RgbImage, icons: &[Rect], (w, h): (u32, u32)) -> (usize, usize)
     let options = Options { scenery: Scenery::Auto, ..Options::default() };
     let placement = scooch_core::solve(&analysis, &scene, &options, None);
     let layers = scooch_core::render_layers(image, &analysis, &placement, &scene, &options);
-    let bundle = scooch_core::bundle(image, &analysis, &placement, &scene, &options);
-    let gw = bundle.grid_width as usize;
-    let cloud = |x: u32, y: u32| bundle.look.get(((y as usize / 4) * gw + x as usize / 4) * 4).copied().unwrap_or(0) >= 128;
-    layers.scenery.enumerate_pixels().filter(|(_, _, p)| p[3] > 0).fold((0, 0), |(c, l), (x, y, _)| if cloud(x, y) { (c + 1, l) } else { (c, l + 1) })
+    let kinds = Kinds::of(image, &analysis, &placement, &scene, &options);
+    layers.scenery.enumerate_pixels().filter(|(_, _, p)| p[3] > 0).fold((0, 0), |(c, l), (x, y, _)| match kinds.at(x, y) {
+        0 => (c + 1, l),
+        1 => (c, l + 1),
+        _ => (c, l),
+    })
 }
 
 #[test]
@@ -350,7 +381,8 @@ fn the_belonging_answers_match_their_version() {
             let (map, _, _) = scooch_core::belonging_map(image, &analysis, &placement, &scene, &options);
             let clouds = map.iter().any(|v| v[0] >= 0.5 && v[1] >= 0.5);
             let islands = map.iter().any(|v| v[0] < 0.5 && v[1] >= 0.5);
-            table.push_str(&format!("{name} {layout} belongs {belongs} clouds {clouds} islands {islands}\n"));
+            let mist = map.iter().any(|v| v[2] >= 0.5);
+            table.push_str(&format!("{name} {layout} belongs {belongs} clouds {clouds} islands {islands} mist {mist}\n"));
         }
     }
     print!("{table}");
@@ -381,7 +413,7 @@ fn scenery_pictures() -> Vec<(String, RgbImage)> {
     out
 }
 
-fn screen_matches_the_picture_map(image: &RgbImage, analysis: &Analysis, placement: &Placement, scene: &Scene, options: &Options, map: &[[f32; 2]], (mw, mh): (u32, u32)) -> u32 {
+fn screen_matches_the_picture_map(image: &RgbImage, analysis: &Analysis, placement: &Placement, scene: &Scene, options: &Options, map: &[[f32; 3]], (mw, mh): (u32, u32)) -> u32 {
     let (cells, gw, gh) = scooch_core::regions(image, analysis, placement, scene, options);
     let bundle = scooch_core::bundle(image, analysis, placement, scene, options);
     let scale = (scene.width as f64 / image.width() as f64).max(scene.height as f64 / image.height() as f64);
@@ -403,7 +435,7 @@ fn screen_matches_the_picture_map(image: &RgbImage, analysis: &Analysis, placeme
     for j in 0..gh as usize {
         for i in 0..gw as usize {
             let (fx, fy) = (center(&bundle.xmap, i), center(&bundle.ymap, j));
-            for (k, got) in cells[j * gw as usize + i].iter().take(2).enumerate() {
+            for (k, got) in cells[j * gw as usize + i].iter().take(3).enumerate() {
                 let want = (at(k, fx, fy).clamp(0.0, 1.0) * 255.0).round() as i32;
                 worst = worst.max((*got as i32 - want).unsigned_abs());
             }
@@ -419,7 +451,7 @@ fn belonging_stays_on_the_picture_through_pans_and_zooms() {
     let options = Options { scenery: Scenery::Auto, ..Options::default() };
     for (name, image) in scenery_pictures() {
         let analysis = scooch_core::analyze(&image);
-        let mut first: Option<(Vec<[f32; 2]>, u32, u32)> = None;
+        let mut first: Option<(Vec<[f32; 3]>, u32, u32)> = None;
         for (zoom, at) in FRAMINGS {
             let placement = framing(&image, (w, h), zoom, at);
             let map = scooch_core::belonging_map(&image, &analysis, &placement, &scene, &options);
@@ -506,8 +538,9 @@ fn green_water_draws_only_when_islands_are_forced() {
         let options = Options { scenery, ..Options::default() };
         let placement = scooch_core::solve(&analysis, &scene, &options, None);
         let layers = scooch_core::render_layers(&image, &analysis, &placement, &scene, &options);
-        let drawn = layers.scenery.pixels().filter(|p| p.0[3] > 0).count();
-        println!("two-swans {scenery:?}: {drawn} scenery pixels");
+        let kinds = Kinds::of(&image, &analysis, &placement, &scene, &options);
+        let drawn = layers.scenery.enumerate_pixels().filter(|(x, y, p)| p.0[3] > 0 && kinds.at(*x, *y) == 1).count();
+        println!("two-swans {scenery:?}: {drawn} sand pixels");
         assert_eq!(drawn > 10_000, draws, "two-swans {scenery:?} drew {drawn}");
         if !draws {
             assert_eq!(drawn, 0, "two-swans {scenery:?}");
@@ -521,11 +554,10 @@ fn clouds_where(image: &RgbImage, icons: &[Rect], (w, h): (u32, u32), inside: im
     let options = Options { scenery: Scenery::Auto, ..Options::default() };
     let placement = framing(image, (w, h), 1.0, (0.5, 0.5));
     let layers = scooch_core::render_layers(image, &analysis, &placement, &scene, &options);
-    let bundle = scooch_core::bundle(image, &analysis, &placement, &scene, &options);
-    let gw = bundle.grid_width as usize;
+    let kinds = Kinds::of(image, &analysis, &placement, &scene, &options);
     let (mut there, mut elsewhere) = (0usize, 0usize);
     for (x, y, p) in layers.scenery.enumerate_pixels() {
-        if p[3] == 0 || bundle.look[((y as usize / 4) * gw + x as usize / 4) * 4] < 128 {
+        if p[3] == 0 || kinds.at(x, y) != 0 {
             continue;
         }
         if inside(x as f32 / w as f32, y as f32 / h as f32) {

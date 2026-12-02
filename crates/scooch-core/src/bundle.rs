@@ -357,6 +357,7 @@ pub fn fill(out: &mut Bundle, framed: &Framed, fixed: Option<&look::Fixed>, live
             out.paint_width = fixed.paint_grid.w as u32;
             out.paint_height = fixed.paint_grid.h as u32;
             out.paints = fixed.paints.clone();
+            live.guard_into(&mut out.paints);
         }
         _ => {
             let none = look::none(grid, width, height);
@@ -469,7 +470,10 @@ pub fn regions(image: &RgbImage, found: &Analysis, placement: &Placement, scene:
     let parts = parts(image.dimensions(), (canvas(image, scene.width, scene.height).into_owned(), None, None), found, placement, scene, options, materials);
     let grid = &parts.framed.grid;
     let cells = match &parts.fixed {
-        Some(f) => f.sky.iter().zip(&f.belong).map(|(s, b)| [look::byte(*s), look::byte(*b), 0, 0]).collect(),
+        Some(f) => (0..f.sky.len()).map(|i| {
+            let (x, y) = grid.center(i);
+            [look::byte(f.sky[i]), look::byte(f.belong[i]), look::byte(f.mist[i]), look::byte(f.hazy(x, y))]
+        }).collect(),
         None => vec![[0; 4]; grid.w * grid.h],
     };
     (cells, grid.w as u32, grid.h as u32)
@@ -483,10 +487,10 @@ pub fn solid_cells(image: &RgbImage, found: &Analysis, placement: &Placement, sc
     }
 }
 
-pub fn belonging_map(image: &RgbImage, found: &Analysis, placement: &Placement, scene: &Scene, options: &Options, materials: &Materials) -> (Vec<[f32; 2]>, u32, u32) {
+pub fn belonging_map(image: &RgbImage, found: &Analysis, placement: &Placement, scene: &Scene, options: &Options, materials: &Materials) -> (Vec<[f32; 3]>, u32, u32) {
     let parts = parts(image.dimensions(), (canvas(image, scene.width, scene.height).into_owned(), None, None), found, placement, scene, options, materials);
     match &parts.belonging {
-        Some(b) => (b.sky.iter().zip(&b.belong).map(|(s, k)| [*s, *k]).collect(), b.grid.w as u32, b.grid.h as u32),
+        Some(b) => ((0..b.sky.len()).map(|i| [b.sky[i], b.belong[i], b.mist[i]]).collect(), b.grid.w as u32, b.grid.h as u32),
         None => (Vec::new(), 0, 0),
     }
 }
@@ -557,6 +561,12 @@ fn bilinear4(values: &[[f32; 4]], w: usize, column: &Probe, row: &Probe) -> [f32
         let lower = r[k] + (s[k] - r[k]) * column.t;
         upper + (lower - upper) * row.t
     })
+}
+
+#[inline(always)]
+fn guarded(values: &[[f32; 4]], w: usize, column: &Probe, row: &Probe) -> f32 {
+    let down = |c: usize| values[row.a * w + c][3] + (values[row.b * w + c][3] - values[row.a * w + c][3]) * row.t;
+    down(column.a) + (down(column.b) - down(column.a)) * column.t
 }
 
 #[inline(always)]
@@ -672,6 +682,10 @@ impl Paint {
 
     fn plus(self, other: Self) -> Self {
         Self { rgb: std::array::from_fn(|i| self.rgb[i] + other.rgb[i]), a: self.a + other.a }
+    }
+
+    fn toward(self, other: Self, t: f32) -> Self {
+        Self { rgb: std::array::from_fn(|i| self.rgb[i] + (other.rgb[i] - self.rgb[i]) * t), a: self.a + (other.a - self.a) * t }
     }
 }
 
@@ -1025,10 +1039,10 @@ fn finish_with(a: &Bundle, b: &Bundle, s: f32, mut picture: RgbImage, scope: Opt
             } else if tide >= 1.0 {
                 moved()
             } else {
-                faded().scaled(1.0 - tide).plus(moved().scaled(tide))
+                faded().toward(moved(), tide)
             };
             let guard = |k: usize| match &held {
-                Some(held) => bilinear4(&planes[k].paints[GUARD], paint_grid.w, &held[k].0[x], &held[k].1[y])[3],
+                Some(held) => guarded(&planes[k].paints[GUARD], paint_grid.w, &held[k].0[x], &held[k].1[y]),
                 None => lerp4(&tint_lines[k][GUARD], tint_column)[3],
             };
             let block = if planes.len() == 1 { guard(0) } else { (guard(0) * (GLIDE_EDGE * (1.0 - s)).min(1.0)).max(guard(1) * (GLIDE_EDGE * s).min(1.0)) };
