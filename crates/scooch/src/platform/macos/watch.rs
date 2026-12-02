@@ -15,14 +15,27 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, NonNull};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 type Shared = Arc<dyn Fn() + Send + Sync>;
 
 pub static DROPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static DROPS: AtomicU64 = AtomicU64::new(0);
+pub static FILES: AtomicU64 = AtomicU64::new(0);
+static DROPPED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 pub static DRAG: OnceLock<DragHooks> = OnceLock::new();
 static PRESSED: AtomicU64 = AtomicU64::new(0);
+
+pub fn last_drop() -> Option<Instant> {
+    *DROPPED_AT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn drop_now() {
+    *DROPPED_AT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
+    DROPS.fetch_add(1, Ordering::SeqCst);
+    DROPPED.store(true, Ordering::SeqCst);
+}
 
 const STREAM_LATENCY: f64 = 0.05;
 const FINDER: &str = "com.apple.finder";
@@ -92,14 +105,11 @@ fn workspace_notes() -> [(&'static NSNotificationName, &'static str); 5] {
 }
 
 pub fn desktop_change(path: &Path, flags: u32, desktop: &Path) -> bool {
-    if path.parent() != Some(desktop) {
-        return false;
-    }
-    let Some(name) = path.file_name() else { return false };
-    if name == LAYOUT {
-        return true;
-    }
-    name.as_bytes().first() != Some(&b'.') && flags & (sys::ITEM_CREATED | sys::ITEM_REMOVED | sys::ITEM_RENAMED) != 0
+    (path.parent() == Some(desktop) && path.file_name().is_some_and(|name| name == LAYOUT)) || file_change(path, flags, desktop)
+}
+
+pub fn file_change(path: &Path, flags: u32, desktop: &Path) -> bool {
+    path.parent() == Some(desktop) && path.file_name().is_some_and(|name| name.as_bytes().first() != Some(&b'.')) && flags & (sys::ITEM_CREATED | sys::ITEM_REMOVED | sys::ITEM_RENAMED) != 0
 }
 
 pub fn finder_launched(bundle: Option<&str>) -> bool {
@@ -128,11 +138,17 @@ fn desktop_files(wake: Shared, desktop: &Path) -> Result<()> {
 
 extern "C" fn changed(_stream: Ref, info: *mut c_void, count: usize, paths: *const *const c_char, flags: *const u32, _ids: *const u64) {
     let folder = unsafe { &*(info as *const Folder) };
-    let hit = (0..count).any(|index| {
-        let (path, flags) = unsafe { (CStr::from_ptr(*paths.add(index)), *flags.add(index)) };
-        desktop_change(Path::new(std::ffi::OsStr::from_bytes(path.to_bytes())), flags, &folder.desktop)
-    });
-    if hit {
+    let seen: Vec<(bool, bool)> = (0..count)
+        .map(|index| {
+            let (path, flags) = unsafe { (CStr::from_ptr(*paths.add(index)), *flags.add(index)) };
+            let path = Path::new(std::ffi::OsStr::from_bytes(path.to_bytes()));
+            (desktop_change(path, flags, &folder.desktop), file_change(path, flags, &folder.desktop))
+        })
+        .collect();
+    if seen.iter().any(|(_, file)| *file) {
+        FILES.fetch_add(1, Ordering::SeqCst);
+    }
+    if seen.iter().any(|(hit, _)| *hit) {
         (folder.wake)();
     }
 }
@@ -150,7 +166,7 @@ fn mouse(wake: Shared) {
                 eprintln!("{} mouse up, Finder in front {front}", crate::daemon::stamp());
             }
             if front {
-                DROPPED.store(true, Ordering::SeqCst);
+                drop_now();
                 wake();
             }
         }
@@ -280,6 +296,15 @@ mod tests {
     #[test]
     fn a_file_being_written_does_not_wake() {
         assert!(!desktop_change(&desktop().join("download.zip"), MODIFIED | INODE | IS_FILE, &desktop()));
+    }
+
+    #[test]
+    fn only_a_file_that_comes_or_goes_counts_as_a_file_change() {
+        assert!(file_change(&desktop().join("notes.txt"), sys::ITEM_CREATED | IS_FILE, &desktop()));
+        assert!(file_change(&desktop().join("notes.txt"), sys::ITEM_REMOVED | IS_FILE, &desktop()));
+        assert!(!file_change(&desktop().join(".DS_Store"), sys::ITEM_RENAMED | IS_FILE, &desktop()));
+        assert!(!file_change(&desktop().join("download.zip"), MODIFIED | INODE | IS_FILE, &desktop()));
+        assert!(!file_change(&desktop().join("project/notes.txt"), sys::ITEM_CREATED | IS_FILE, &desktop()));
     }
 
     #[test]

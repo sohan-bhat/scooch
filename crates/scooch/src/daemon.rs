@@ -15,6 +15,7 @@ pub const SAVE_QUIET: Duration = Duration::from_millis(20);
 const REAP_EVERY: Duration = Duration::from_secs(2);
 pub const REST: Duration = Duration::from_secs(30);
 pub const LIMIT: Duration = Duration::from_secs(2);
+pub const RECHECKS: [Duration; 2] = [Duration::from_millis(600), Duration::from_millis(1500)];
 pub const QUALITY: u8 = 95;
 
 #[derive(Default)]
@@ -419,6 +420,8 @@ pub struct Daemon {
     saves: Mutex<Option<Instant>>,
     planned: Mutex<HashMap<String, PathBuf>>,
     dragging: std::sync::atomic::AtomicBool,
+    drops: std::sync::atomic::AtomicU64,
+    files: Mutex<(u64, usize)>,
     #[cfg(test)]
     pub marks: Mutex<Option<crate::glide::tests::Events>>,
     #[cfg(test)]
@@ -633,7 +636,7 @@ impl Daemon {
     pub fn new(desktop: Arc<dyn Desktop>, store: Store) -> Self {
         let grace = std::env::var(crate::live::READ_LAG).ok().and_then(|ms| ms.parse::<u64>().ok()).map_or_else(|| desktop.read_lag(), |ms| Duration::from_millis(ms.min(60_000)));
         let glider = Arc::new(Mutex::new(Glider::new(crate::glide::spawner())));
-        Self { desktop, store, grace, recent: Mutex::new(HashMap::new()), last_wake: Mutex::new(None), canvases: Arc::new(Mutex::new(HashSet::new())), ledger: Mutex::new(Ledger::default()), glider, woke: Mutex::new(None), reaping: Arc::new(std::sync::atomic::AtomicBool::new(false)), motion: std::sync::atomic::AtomicU8::new(0), sessions: Arc::new(Mutex::new(HashMap::new())), used: Arc::new(Mutex::new(Instant::now())), seen: Mutex::new(None), prints: Mutex::new(HashMap::new()), moved: Mutex::new(Vec::new()), handed: Mutex::new(None), icons: Mutex::new(None), quick_hold: Mutex::new(None), mapped: Mutex::new(HashMap::new()), last_screens: Mutex::new(Vec::new()), stills: Mutex::new(HashMap::new()), saves: Mutex::new(None), planned: Mutex::new(HashMap::new()), dragging: std::sync::atomic::AtomicBool::new(false), #[cfg(test)] marks: Mutex::new(None), #[cfg(test)] clock: Mutex::new(None) }
+        Self { desktop, store, grace, recent: Mutex::new(HashMap::new()), last_wake: Mutex::new(None), canvases: Arc::new(Mutex::new(HashSet::new())), ledger: Mutex::new(Ledger::default()), glider, woke: Mutex::new(None), reaping: Arc::new(std::sync::atomic::AtomicBool::new(false)), motion: std::sync::atomic::AtomicU8::new(0), sessions: Arc::new(Mutex::new(HashMap::new())), used: Arc::new(Mutex::new(Instant::now())), seen: Mutex::new(None), prints: Mutex::new(HashMap::new()), moved: Mutex::new(Vec::new()), handed: Mutex::new(None), icons: Mutex::new(None), quick_hold: Mutex::new(None), mapped: Mutex::new(HashMap::new()), last_screens: Mutex::new(Vec::new()), stills: Mutex::new(HashMap::new()), saves: Mutex::new(None), planned: Mutex::new(HashMap::new()), dragging: std::sync::atomic::AtomicBool::new(false), drops: std::sync::atomic::AtomicU64::new(0), files: Mutex::new((0, 0)), #[cfg(test)] marks: Mutex::new(None), #[cfg(test)] clock: Mutex::new(None) }
     }
 
     #[cfg(test)]
@@ -647,8 +650,13 @@ impl Daemon {
     fn mark(&self, _what: &str, _screen: &str) {}
 
     pub fn quick_look(&self) -> bool {
+        let dropped = self.desktop.dropped();
+        self.look_after(dropped)
+    }
+
+    fn look_after(&self, dropped: bool) -> bool {
         let started = Instant::now();
-        if self.desktop.dropped() {
+        if dropped {
             let dragged = self.dragging.swap(false, std::sync::atomic::Ordering::SeqCst);
             if self.look(started, false) {
                 return true;
@@ -689,15 +697,17 @@ impl Daemon {
 
     pub fn gather(&self, worker: &Signal) {
         let now = Instant::now();
-        *self.woke.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(now);
-        self.glider.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).woke(now);
+        let dropped = self.desktop.dropped_at();
+        let woke = dropped.filter(|at| *at <= now && now.duration_since(*at) < LIMIT).unwrap_or(now);
+        *self.woke.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(woke);
+        self.glider.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).woke(woke);
         self.wake_early();
         lap("prime");
         if self.predicted(worker) || self.heard_save(worker) {
             lap("look");
             return;
         }
-        if self.quick_look() {
+        if self.look_after(dropped.is_some()) {
             worker.take();
         } else {
             worker.settle(QUIET, LIMIT);
@@ -994,6 +1004,21 @@ impl Daemon {
         self.recent.lock().map(|recent| recent.get(screen).is_some_and(|at| at.elapsed() < self.grace)).unwrap_or(false)
     }
 
+    pub fn recheck(&self) -> Option<Duration> {
+        let files = self.desktop.files();
+        let moved = !self.moved.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty();
+        let mut held = self.files.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if files != held.0 {
+            *held = (files, RECHECKS.len());
+        }
+        if moved {
+            held.1 = 0;
+        }
+        let wait = RECHECKS.get(RECHECKS.len().checked_sub(held.1)?).copied()?;
+        held.1 -= 1;
+        Some(wait)
+    }
+
     pub fn tick(&self) -> Report {
         let report = self.tick_once();
         let mut hold = self.quick_hold.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1004,6 +1029,7 @@ impl Daemon {
     }
 
     fn tick_once(&self) -> Report {
+        self.drops.store(self.desktop.drops(), std::sync::atomic::Ordering::SeqCst);
         let handed = self.handed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
         let before = self.store.read();
         *self.ledger.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Ledger { expected: before.clone(), external: false };
@@ -1182,7 +1208,9 @@ impl Daemon {
                     let screens = self.desktop.screens().unwrap_or_default();
                     watched.iter().any(|(id, _)| !screens.iter().any(|screen| screen.id == *id))
                 };
-                glider.land(self.desktop.hold(), &interrupted);
+                let drops = self.drops.load(std::sync::atomic::Ordering::SeqCst);
+                let news = || self.desktop.drops() != drops;
+                glider.land(self.desktop.hold(), &interrupted, &news);
             }
         }
         self.tidy_tables(state);
@@ -1573,7 +1601,7 @@ impl Daemon {
                 None => put_tables(&self.store, &wanted, &bundle.tables_to_bytes()),
             };
             if let (Some(glider), Some(id)) = (glider.as_deref_mut(), flight) {
-                glider.settle(id, &output, set, crossing.then_some(crate::glide::GLIDE_MS));
+                glider.settle(id, &output, set, crossing.then_some(crate::glide::FADE_MS));
             }
             self.keep_still(&output, picture);
             self.keep_canvas(&screen.id, tables_key, bundle);
@@ -2297,6 +2325,9 @@ pub fn watch(desktop: Arc<dyn Desktop>, store: Store) -> Result<()> {
                 worker.wake();
             }
             tries = rearm(&worker, &report, tries);
+            if let (false, Some(wait)) = (report.silent, daemon.recheck()) {
+                worker.retry_in(wait);
+            }
             crate::icon::after_first_tick(&daemon.store);
             #[cfg(target_os = "macos")]
             crate::icon::follow_menu(&daemon.store);
@@ -2365,6 +2396,8 @@ pub mod tests {
         pub writes: AtomicUsize,
         pub on_read: Mutex<std::collections::VecDeque<Turn>>,
         pub silent_set: Mutex<usize>,
+        pub drops: std::sync::atomic::AtomicU64,
+        pub files: std::sync::atomic::AtomicU64,
     }
 
     pub type Turn = Box<dyn FnOnce() -> Result<()> + Send>;
@@ -2372,7 +2405,7 @@ pub mod tests {
     impl Fake {
         pub fn new(screens: Vec<Screen>, picture: &Path) -> Arc<Self> {
             let shown = screens.iter().map(|screen| (screen.id.clone(), picture.to_path_buf())).collect();
-            Arc::new(Self { screens: Mutex::new(screens), known: Mutex::new(None), blind: Mutex::new(false), unloads: AtomicUsize::new(0), icons: Mutex::new(Vec::new()), shown: Mutex::new(shown), sets: AtomicUsize::new(0), decodes: AtomicUsize::new(0), snapshots: AtomicUsize::new(0), hook: Mutex::new(None), moving: Mutex::new(None), after_read: Mutex::new(None), lost: Mutex::new(Vec::new()), gallery: Mutex::new(Vec::new()), broken: Mutex::new(None), mid_render: Mutex::new(None), on_set: Mutex::new(None), refuse: Mutex::new(Vec::new()), unknowable: Mutex::new(false), crash_after_set: Mutex::new(false), lag: Mutex::new(0), stale: Mutex::new(HashMap::new()), watched: Mutex::new(None), live: Mutex::new(false), reduce: Mutex::new(false), drop_seen: Mutex::new(false), at_once: Mutex::new(false), pointer: Mutex::new(None), button: Mutex::new(false), covered: Mutex::new(false), bad_profile: Mutex::new(false), slow_profile: Mutex::new(Duration::ZERO), saves: Mutex::new(Vec::new()), predicted: Mutex::new(None), leaves: AtomicUsize::new(0), installs: AtomicUsize::new(0), detached: Mutex::new(Vec::new()), offered: Mutex::new(None), hold: Mutex::new(None), events: Arc::new(Mutex::new(Vec::new())), silent: Mutex::new(0), reloads: Mutex::new(false), writes: AtomicUsize::new(0), on_read: Mutex::new(std::collections::VecDeque::new()), silent_set: Mutex::new(0) })
+            Arc::new(Self { screens: Mutex::new(screens), known: Mutex::new(None), blind: Mutex::new(false), unloads: AtomicUsize::new(0), icons: Mutex::new(Vec::new()), shown: Mutex::new(shown), sets: AtomicUsize::new(0), decodes: AtomicUsize::new(0), snapshots: AtomicUsize::new(0), hook: Mutex::new(None), moving: Mutex::new(None), after_read: Mutex::new(None), lost: Mutex::new(Vec::new()), gallery: Mutex::new(Vec::new()), broken: Mutex::new(None), mid_render: Mutex::new(None), on_set: Mutex::new(None), refuse: Mutex::new(Vec::new()), unknowable: Mutex::new(false), crash_after_set: Mutex::new(false), lag: Mutex::new(0), stale: Mutex::new(HashMap::new()), watched: Mutex::new(None), live: Mutex::new(false), reduce: Mutex::new(false), drop_seen: Mutex::new(false), at_once: Mutex::new(false), pointer: Mutex::new(None), button: Mutex::new(false), covered: Mutex::new(false), bad_profile: Mutex::new(false), slow_profile: Mutex::new(Duration::ZERO), saves: Mutex::new(Vec::new()), predicted: Mutex::new(None), leaves: AtomicUsize::new(0), installs: AtomicUsize::new(0), detached: Mutex::new(Vec::new()), offered: Mutex::new(None), hold: Mutex::new(None), events: Arc::new(Mutex::new(Vec::new())), silent: Mutex::new(0), reloads: Mutex::new(false), writes: AtomicUsize::new(0), on_read: Mutex::new(std::collections::VecDeque::new()), silent_set: Mutex::new(0), drops: std::sync::atomic::AtomicU64::new(0), files: std::sync::atomic::AtomicU64::new(0) })
         }
 
         pub fn connect(&self, screens: Vec<Screen>) {
@@ -2553,6 +2586,14 @@ pub mod tests {
 
         fn dropped(&self) -> bool {
             std::mem::take(&mut *self.drop_seen.lock().unwrap())
+        }
+
+        fn drops(&self) -> u64 {
+            self.drops.load(Ordering::SeqCst)
+        }
+
+        fn files(&self) -> u64 {
+            self.files.load(Ordering::SeqCst)
         }
 
         fn reads_at_once(&self) -> bool {
@@ -4643,7 +4684,7 @@ pub mod tests {
         let (open, shown, set, settle, settled, close) = (at(&seen, "open "), at(&seen, "shown "), at(&seen, "set "), at(&seen, "settle "), at(&seen, "settled"), at(&seen, "close"));
         assert!(open < shown && shown < set && set < settle && settle < settled && settled < close, "{seen:?}");
         assert_eq!(seen[open], format!("open 1 {}", name_of(&old)));
-        assert_eq!(seen[settle], format!("settle 1 {} over {} ms", name_of(&new), crate::glide::GLIDE_MS));
+        assert_eq!(seen[settle], format!("settle 1 {} over {} ms", name_of(&new), crate::glide::FADE_MS));
         assert!(!seen.iter().any(|event| event.starts_with("glide ")), "{seen:?}");
         let said = daemon.glider.lock().unwrap().said.clone();
         assert!(said.iter().any(|line| line.starts_with("slid, crossfaded, the picture changed")), "{said:?}");
@@ -6225,6 +6266,54 @@ pub mod tests {
         let second_open = at(&events, "open 2");
         assert!(settled < at(&events, "close 1") && at(&events, "close 1") < second_open, "{events:?}");
         assert!(events[second_open].ends_with(&middle.file_name().unwrap().to_string_lossy().into_owned()), "{events:?}");
+    }
+
+    #[test]
+    fn a_drop_during_a_glide_glides_on_in_the_same_layer_from_the_frame_on_screen() {
+        let (daemon, fake, script, _) = glide_rig("glide-during", true);
+        fake.place(vec![subject()]);
+        daemon.tick();
+        let gate = held(&script);
+        fake.place(vec![moved_subject()]);
+        let daemon = Arc::new(daemon);
+        let ticking = daemon.clone();
+        let first = std::thread::spawn(move || outcome(&ticking.tick()));
+        while !events(&fake).iter().any(|event| event.starts_with("settle ")) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fake.drops.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(first.join().unwrap(), Outcome::Rendered);
+        assert!(daemon.glider.lock().unwrap().in_flight(), "the layer was closed before the next move {:?}", events(&fake));
+        fake.place(vec![Rect { x: 40.0, ..moved_subject() }]);
+        gate.store(false, Ordering::SeqCst);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        let events = events(&fake);
+        let count = |start: &str| events.iter().filter(|event| event.starts_with(start)).count();
+        assert_eq!((count("open"), count("glide 1 "), count("close 1")), (1, 2, 1), "{events:?}");
+        assert!(at(&events, "close 1") > events.iter().rposition(|event| event.starts_with("settle 1 ")).unwrap_or(0), "{events:?}");
+        let said = daemon.glider.lock().unwrap().said.clone();
+        assert!(said.iter().any(|line| line.starts_with(&format!("slid, {}, ", crate::glide::ON_SCREEN))), "{said:?}");
+        assert!(said.iter().any(|line| line.starts_with("slid, then the next move glided on from the frame on screen")), "{said:?}");
+        assert!(!daemon.glider.lock().unwrap().in_flight());
+    }
+
+    #[test]
+    fn a_file_that_came_or_went_with_no_icon_change_seen_is_looked_at_twice_more() {
+        let (daemon, fake, _) = rig("recheck", vec![screen("main", 0.0, 2.0)]);
+        fake.place(vec![subject()]);
+        daemon.tick();
+        assert_eq!(daemon.recheck(), None);
+        fake.files.fetch_add(1, Ordering::SeqCst);
+        daemon.tick();
+        assert_eq!(daemon.recheck(), Some(RECHECKS[0]));
+        daemon.tick();
+        assert_eq!(daemon.recheck(), Some(RECHECKS[1]));
+        daemon.tick();
+        assert_eq!(daemon.recheck(), None);
+        fake.files.fetch_add(1, Ordering::SeqCst);
+        fake.place(vec![moved_subject()]);
+        daemon.tick();
+        assert_eq!(daemon.recheck(), None);
     }
 
     #[test]

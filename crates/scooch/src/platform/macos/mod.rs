@@ -19,7 +19,7 @@ use scooch_core::RgbImage;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) static RUNNING: AtomicBool = AtomicBool::new(false);
 const COMBINED_SESSION: i32 = 0;
@@ -245,6 +245,18 @@ impl Desktop for Mac {
 
     fn dropped(&self) -> bool {
         watch::DROPPED.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn dropped_at(&self) -> Option<Instant> {
+        self.dropped().then(|| watch::last_drop().unwrap_or_else(Instant::now))
+    }
+
+    fn drops(&self) -> u64 {
+        watch::DROPS.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn files(&self) -> u64 {
+        watch::FILES.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn pointer(&self) -> Option<(f32, f32)> {
