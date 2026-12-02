@@ -56,7 +56,7 @@ While Scooch is on, the Scooch icon sits in the menu bar, the notification area 
 4. With scenery on, add clouds on a blue sky or sand islands on blue water around the icons, kept off the subject.
 5. Render one image and set it as the normal wallpaper. On macOS and Windows the old picture slides into the new one over 450 ms.
 
-One background process does this work. It is event driven and uses no CPU at rest. The slide runs in a helper process that stays parked while the slide is on and lets its pictures go 30 s after its last command. The engine, the daemon and each desktop adapter are described in [docs/DESIGN.md](docs/DESIGN.md).
+One background process does this work, driven by events and with no CPU use at rest. On macOS the slide runs inside that process, and on Windows in a helper process. The slide part stays parked while the slide is on and lets its pictures go 30 s after its last command. The engine, the daemon and each desktop adapter are described in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Status
 
