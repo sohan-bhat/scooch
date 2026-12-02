@@ -118,7 +118,7 @@ impl<'a> Shape<'a> {
             return none;
         }
         let misty = f.at(&f.mist, x, y);
-        let airy = (smoothstep(0.3, 0.7, f.at(&f.sky, x, y)) * smoothstep(0.05, 0.4, f.at(&f.belong, x, y)) + misty).min(1.0);
+        let airy = (smoothstep(0.3, 0.7, f.at(&f.sky, x, y)) * smoothstep(0.05, 0.4, f.at(&f.belong, x, y)) + misty * (1.0 - f.haze(x, y))).min(1.0);
         if airy <= 0.0 {
             return none;
         }
@@ -211,13 +211,14 @@ impl<'a> Shape<'a> {
                 out.push([x, y, CORE * cell * water * fit * (1.0 - ring)]);
                 air.push([x, y, cloud.max(MIST_FILL * cell * ring)]);
             }
-            let flip = if shape::noise(cx / cell, cy / cell, MIST_LOBE.3) < 0.0 { -1.0 } else { 1.0 };
             let span = (4.0 * (qx * qy).max(0.0).sqrt() / (MIST_SPAN.0 * cell)).clamp(MIST_SPAN.1, MIST_SPAN.2);
-            for (u, v, size) in MIST_LOBES {
-                let (ox, oy) = (cx + 2.0 * flip * u * qx, cy + 2.0 * v * qy);
-                let wobble = |seed: u32| shape::noise(ox / (MIST_LOBE.1 * cell), oy / (MIST_LOBE.1 * cell), seed);
-                let (lx, ly) = (ox + MIST_SHIFT * cell * wobble(MIST_LOBE.2 + 1), oy + MIST_SHIFT * cell * wobble(MIST_LOBE.2 + 2));
-                let base = size * span * (1.0 + MIST_LOBE.0 * wobble(MIST_LOBE.2)) * cell * ring;
+            let turn = MIST_TWIST.0 * shape::noise(cx / cell, cy / cell, MIST_TWIST.2);
+            for k in 0..MIST_LOBES {
+                let spot = |seed: u32| shape::noise(cx / (MIST_LOBE.2 * cell) + k as f32, cy / (MIST_LOBE.2 * cell), seed);
+                let angle = std::f32::consts::TAU * k as f32 / MIST_LOBES as f32 + turn + MIST_TWIST.1 * spot(MIST_TWIST.2 + 1);
+                let square = |v: f32| v.signum() * math::powf(v.abs(), MIST_ORBIT.1);
+                let (lx, ly) = (cx + 2.0 * MIST_ORBIT.0 * qx * square(angle.cos()), cy + 2.0 * MIST_ORBIT.0 * qy * square(angle.sin()));
+                let base = MIST_LOBE.0 * span * (1.0 + MIST_LOBE.1 * spot(MIST_LOBE.3)) * cell * ring;
                 let free = f.solid(lx, ly) - (MIST_CLEAR.0 * cell).max(MIST_CLEAR.1 * P as f32);
                 air.push([lx, ly, base.max((MIST_GROW * base).min(free))]);
             }

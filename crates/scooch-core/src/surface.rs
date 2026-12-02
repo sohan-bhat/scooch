@@ -70,7 +70,7 @@ impl Live {
 
 fn opening(u: f32) -> f32 {
     let cell = CELL * u;
-    ((1.0 + MIST_LOBE.0) * MIST_SPAN.2 * MIST_GROW * MIST_LOBES.iter().map(|l| l.2).fold(0.0, f32::max) + MIST_SHIFT + MIST_WAVE.0) * cell + (MIST_OPEN + 1.0) * P as f32
+    (MIST_LOBE.0 * (1.0 + MIST_LOBE.1) * MIST_SPAN.2 * MIST_GROW + MIST_WAVE.0) * cell + (MIST_OPEN + 1.0) * P as f32
 }
 
 fn holds_of(icons: &[Icon], grid: &Grid, u: f32) -> Spots {
@@ -232,6 +232,13 @@ fn label_hold(icons: &[Icon], labels: &Spots, x: f32, y: f32, fall: f32) -> f32 
         most = most.max(smoothstep(fall, 0.0, length(dx, dy)));
     }
     most
+}
+
+fn icon_away(icons: &[Icon], holds: &Spots, x: f32, y: f32) -> f32 {
+    holds.at(x, y).iter().map(|&k| {
+        let r = &icons[k as usize].r;
+        length((r[0] - x).max(x - r[2]).max(0.0), (r[1] - y).max(y - r[3]).max(0.0))
+    }).fold(f32::MAX, f32::min)
 }
 
 fn bounds(p: &[f32; 3], grow: f32) -> [f32; 4] {
@@ -422,6 +429,8 @@ fn rebuild(fixed: &Fixed, live: &mut Live, areas: &[Area]) -> (Vec<Area>, Vec<Ar
     look_areas.extend(areas.iter().copied());
     let look_areas = area::merge(look_areas);
     let pile_buckets = Buckets::new(&live.clouds.iter().zip(&live.piles).map(|(p, on)| if *on { *p } else { [p[0], p[1], 0.0] }).collect::<Vec<[f32; 3]>>(), (1.0 + TUCK) * MOST * cell + grid.cell as f32, width, height);
+    let most = live.puffs.iter().map(|p| p[2]).fold(0.0f32, f32::max);
+    let core_buckets = Buckets::new(&live.puffs, (1.0 + TUCK) * most.max(1.0) + grid.cell as f32, width, height);
     let mut look_changed = Vec::new();
     for a in look_areas {
         let before = area::take(live.look.as_chunks::<4>().0, w, a);
@@ -431,7 +440,7 @@ fn rebuild(fixed: &Fixed, live: &mut Live, areas: &[Area]) -> (Vec<Area>, Vec<Ar
             .into_par_iter()
             .map(|k| {
                 let i = (a[1] + k / aw) * w + a[0] + k % aw;
-                look_cell(&run, view, &pile_buckets, i)
+                look_cell(&run, view, (&pile_buckets, &core_buckets), i)
             })
             .collect();
         let cells = live.look.as_chunks_mut::<4>().0;
@@ -443,7 +452,32 @@ fn rebuild(fixed: &Fixed, live: &mut Live, areas: &[Area]) -> (Vec<Area>, Vec<Ar
     (area::merge(field_changed), area::merge(look_changed))
 }
 
-fn look_cell(run: &Run, live: &Live, piles: &Buckets, i: usize) -> [u8; 4] {
+fn heaped(puffs: &[[f32; 3]], prio: impl Fn(usize) -> f32, buckets: &Buckets, (px, py): (f32, f32), light: [f32; 2], rim: f32) -> (f32, f32) {
+    let (mut arc, mut shade, mut front) = (0.0f32, 0.0f32, f32::MIN);
+    for k in buckets.near(px, py) {
+        let p = &puffs[k as usize];
+        let (dx, dy) = (px - p[0], py - p[1]);
+        let d = length(dx, dy);
+        let prio = prio(k as usize);
+        if d < p[2] && prio > front {
+            front = prio;
+            let toward = if d > 1e-3 { (dx * light[0] + dy * light[1]) / d } else { 0.0 };
+            arc = smoothstep(ARC.0 * p[2], ARC.1 * p[2], d - p[2]) * math::powf(toward.max(0.0), ARC_POWER) * smoothstep(0.0, rim, p[2] - d);
+        }
+    }
+    for k in buckets.near(px, py) {
+        let p = &puffs[k as usize];
+        let (dx, dy) = (px - p[0], py - p[1]);
+        let d = length(dx, dy);
+        if d >= p[2] && prio(k as usize) > front && d > 1e-3 {
+            let away = -(dx * light[0] + dy * light[1]) / d;
+            shade = shade.max(smoothstep(TUCK * p[2], 0.0, d - p[2]) * smoothstep(AWAY.0, AWAY.1, away) * smoothstep(0.0, rim, d - p[2]));
+        }
+    }
+    (arc, shade)
+}
+
+fn look_cell(run: &Run, live: &Live, (piles, cores): (&Buckets, &Buckets), i: usize) -> [u8; 4] {
     let grid = run.grid;
     let cell = run.cell;
     let fixed = run.fixed;
@@ -466,36 +500,21 @@ fn look_cell(run: &Run, live: &Live, piles: &Buckets, i: usize) -> [u8; 4] {
     let broad = (broad + (1.0 - broad) * MIDDLE_LIFT * middle) * (1.0 - hold);
     let near = if mist > 0.0 { label_hold(&live.icons, &live.labels, px, py, MIST_HOLD * cell) } else { hold };
     let edge = 1.0 - smoothstep(MIST_RIM.0 * run.u, MIST_RIM.1 * run.u, -live.px[i]);
-    let swirl = MIST_SWIRL.0 * shape::noise(px / (MIST_SWIRL.1 * run.u), py / (MIST_SWIRL.1 * run.u), MIST_SWIRL.2) * (1.0 - near);
-    let broad = broad + (broad.max(edge * (1.0 - near)) - broad) * mist;
-    let (mut arc, mut shade) = (0.0f32, 0.0f32);
-    if live.cloud[i] <= grid.cell as f32 {
-        let rim = RIM * grid.cell as f32;
-        let mut front = f32::MIN;
-        for k in piles.near(px, py) {
-            let p = &live.clouds[k as usize];
-            let (dx, dy) = (px - p[0], py - p[1]);
-            let d = length(dx, dy);
-            let prio = live.prio[k as usize];
-            if d < p[2] && prio > front {
-                front = prio;
-                let toward = if d > 1e-3 { (dx * light[0] + dy * light[1]) / d } else { 0.0 };
-                arc = smoothstep(ARC.0 * p[2], ARC.1 * p[2], d - p[2]) * math::powf(toward.max(0.0), ARC_POWER) * smoothstep(0.0, rim, p[2] - d);
-            }
-        }
-        for k in piles.near(px, py) {
-            let p = &live.clouds[k as usize];
-            let (dx, dy) = (px - p[0], py - p[1]);
-            let d = length(dx, dy);
-            let prio = live.prio[k as usize];
-            if d >= p[2] && prio > front && d > 1e-3 {
-                let away = -(dx * light[0] + dy * light[1]) / d;
-                shade = shade.max(smoothstep(TUCK * p[2], 0.0, d - p[2]) * smoothstep(AWAY.0, AWAY.1, away) * smoothstep(0.0, rim, d - p[2]));
-            }
-        }
-    }
-    let pile = (LIFT * arc * (1.0 - hold) - DIM * shade) * (1.0 - CALM * middle) * (1.0 - mist);
-    let pile = (pile + DIM) / (LIFT + DIM) + swirl * mist;
+    let (inside, rim) = (live.cloud[i] <= grid.cell as f32, RIM * grid.cell as f32);
+    let (cloud_arc, cloud_shade) = if inside && mist < 1.0 { heaped(&live.clouds, |k| live.prio[k], piles, (px, py), light, rim) } else { (0.0, 0.0) };
+    let (mist_arc, mist_shade) = if inside && mist > 0.0 {
+        let calm = smoothstep(MIST_CALM.0 * run.u, MIST_CALM.1 * run.u, icon_away(&live.icons, &live.holds, px, py));
+        let (arc, shade) = heaped(&live.puffs, |k| live.puffs[k][1], cores, (px, py), light, rim);
+        (arc * calm, shade * calm)
+    } else {
+        (0.0, 0.0)
+    };
+    let (arc, shade) = (cloud_arc + (mist_arc - cloud_arc) * mist, cloud_shade + (mist_shade - cloud_shade) * mist);
+    let lobes = (MIST_BASE + (1.0 - MIST_BASE) * broad + MIST_ARC * arc * (1.0 - near) - MIST_TUCK * shade).clamp(0.0, 1.0);
+    let broad = broad + (lobes.max(edge * (1.0 - near)) - broad) * mist;
+    let held = hold + (near - hold) * mist;
+    let pile = (LIFT * arc * (1.0 - held) - DIM * shade) * (1.0 - CALM * middle);
+    let pile = (pile + DIM) / (LIFT + DIM);
     let foam = if kind < 1.0 {
         let along = 0.5 + 0.5 * shape::noise(px / (FOAM_ALONG.0 * cell), py / (FOAM_ALONG.0 * cell), FOAM_ALONG.3);
         let strength = 0.5 + 0.5 * shape::noise(px / (FOAM_STRENGTH.0 * cell), py / (FOAM_STRENGTH.0 * cell), FOAM_STRENGTH.3);
@@ -503,7 +522,6 @@ fn look_cell(run: &Run, live: &Live, piles: &Buckets, i: usize) -> [u8; 4] {
     } else {
         0.0
     };
-    let held = hold + (near - hold) * mist;
     let facing = if facing > 0.0 { facing * (1.0 - held) } else { facing * (1.0 - mist * edge) };
     [byte(kind * dense), byte(kind * pile + (1.0 - kind) * foam), byte(kind * broad + (1.0 - kind) * hold), byte(0.5 + 0.5 * facing)]
 }
