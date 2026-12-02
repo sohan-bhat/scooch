@@ -4214,8 +4214,12 @@ mod probe {
             seen.push(Seen { at, took, half: half_shot(&shot), inked, step, bare });
             previous = Some(shot);
             checks += 1;
-            if done.is_none() && checks % 3 == 0 && new_lines(&daemon_log(p), lines).iter().any(|line| line.contains(" tick ") && !line.contains("Unchanged")) {
-                done = Some(epoch());
+            if done.is_none() && checks % 3 == 0 {
+                let log = new_lines(&daemon_log(p), lines);
+                let gliding = log.iter().any(|line| line.contains(" shown and gliding"));
+                if move_line(&log).is_some() || (!gliding && log.iter().any(|line| line.contains(" tick ") && !line.contains("Unchanged"))) {
+                    done = Some(epoch());
+                }
             }
             if done.is_some_and(|done| epoch() > done + 1.0) {
                 break;
@@ -5753,6 +5757,10 @@ mod probe {
         log: Vec<String>,
     }
 
+    fn wakes_in(log: &[String]) -> Vec<String> {
+        log.iter().filter(|line| line.split_whitespace().nth(1) == Some("wake")).filter_map(|line| line.split_whitespace().nth(2).map(str::to_string)).collect()
+    }
+
     fn move_count(log: &[String]) -> usize {
         log.iter().filter(|line| line.contains(" glide slid") || (line.contains(" glide skipped, ") && line.contains(" times from the "))).count()
     }
@@ -5869,6 +5877,7 @@ mod probe {
                 continue;
             };
             let old = desktop.wallpaper(&screen).ok().flatten();
+            let a_still = still_of(old.as_deref());
             let second_drop = Arc::new(Mutex::new(None::<f64>));
             let dropped = second_drop.clone();
             let (first_drop, watched) = watch_moves(p, display, 2, |_| {
@@ -5885,25 +5894,23 @@ mod probe {
             });
             let second_at = second_drop.lock().ok().and_then(|slot| *slot);
             let new = desktop.wallpaper(&screen).ok().flatten();
-            let middle = watched.log.iter().find_map(|line| line.split(" glide settle ").nth(1)).and_then(|rest| rest.split(" on ").nth(1)).map(|path| PathBuf::from(path.trim()));
             let lines: Vec<&String> = watched.log.iter().filter(|line| line.contains(" glide slid") || line.contains(" glide skipped, ")).collect();
             let on = watched.log.iter().find(|line| line.contains(&format!(" glide slid, {}", scooch::live::ON_SCREEN)));
             handed += usize::from(on.is_some());
             let first_move = on.and_then(|line| number_after(line, ", first moving frame "));
             firsts.extend(first_move);
-            let stills = (still_of(old.as_deref()), still_of(middle.as_deref()), still_of(new.as_deref()));
-            let (Some(a_still), Some(b_still), Some(c_still)) = stills else {
-                faults.push(format!("round {} could not read its three stills, before {old:?}, between {middle:?}, after {new:?}", round + 1));
+            p.line(format!("- round {}: the second drop {:?} ms after the first, the second move {}, its first moving frame {first_move:?} ms after its drop, lines {:?}", round + 1, second_at.map(|at| ((at - first_drop) * 1000.0).round()), if on.is_some() { "glided on from the frame on screen" } else { "did not glide on from the frame on screen" }, lines.iter().map(|line| line.chars().take(160).collect::<String>()).collect::<Vec<_>>()));
+            let (Some(a_still), Some(c_still)) = (a_still, still_of(new.as_deref())) else {
+                faults.push(format!("round {} could not read its stills, before {old:?}, after {new:?}", round + 1));
                 continue;
             };
             let size = (a_still.width() as usize, a_still.height() as usize);
             let a_ring = ring_of(&[a_rect, shifted(&a_rect, a_from, a_to)], &screen, size, 70.0);
             let b_ring = ring_of(&[b_rect, shifted(&b_rect, b_from, b_to)], &screen, size, 70.0);
-            let first_rise = rise(&watched.seen, first_drop, &a_ring, (&a_still, &b_still));
-            let second_rise = rise(&watched.seen, second_at.unwrap_or(first_drop), &b_ring, (&b_still, &c_still));
-            p.line(format!("- round {}: the second drop {:?} ms after the first, the second move {}, its first moving frame {first_move:?} ms after its drop, lines {:?}", round + 1, second_at.map(|at| ((at - first_drop) * 1000.0).round()), if on.is_some() { "glided on from the frame on screen" } else { "did not glide on from the frame on screen" }, lines.iter().map(|line| line.chars().take(160).collect::<String>()).collect::<Vec<_>>()));
-            p.line(format!("  - around the first icon, from the first still to the second, {}", rose(&first_rise)));
-            p.line(format!("  - around the second icon, from the second still to the last, {}", rose(&second_rise)));
+            let first_rise = rise(&watched.seen, first_drop, &a_ring, (&a_still, &c_still));
+            let second_rise = rise(&watched.seen, second_at.unwrap_or(first_drop), &b_ring, (&a_still, &c_still));
+            p.line(format!("  - around the first icon, from the first still to the last, {}", rose(&first_rise)));
+            p.line(format!("  - around the second icon from its drop, from the first still to the last, {}", rose(&second_rise)));
             if first_rise.apart > 2.0 && (!first_rise.steady || first_rise.step > 0.45) {
                 faults.push(format!("round {} the first icon's banks jumped or went back when the second drop came, {}", round + 1, rose(&first_rise)));
             }
@@ -5941,6 +5948,7 @@ mod probe {
         let mut faults = Vec::new();
         for (label, adding) in [("a new file on the desktop", true), ("the same file deleted", false)] {
             let before = desktop.wallpaper(&screen).ok().flatten();
+            let old_still = still_of(before.as_deref());
             let rect_before = icon_rect(name);
             let (at, watched) = watch_moves(p, display, 1, |p| {
                 if adding {
@@ -5955,13 +5963,13 @@ mod probe {
             });
             let after = desktop.wallpaper(&screen).ok().flatten();
             let rect = if adding { icon_rect(name) } else { rect_before };
-            let wakes: Vec<String> = watched.log.iter().filter_map(|line| line.split(" wake ").nth(1).map(|source| source.trim().to_string())).collect();
+            let wakes = wakes_in(&watched.log);
             let said = move_line(&watched.log);
             let glided = said.as_deref().is_some_and(|line| line.contains(" glide slid"));
             let changed = before != after;
             let set = watched.log.iter().find(|line| line.contains(" glide settle ")).and_then(|line| stamp_of(line)).map(|stamp| ((stamp - at) * 1000.0).round());
             p.line(format!("- {label}: wakes {wakes:?}, a new wallpaper {changed}, set {set:?} ms after the file changed, the icon at {rect:?}, the daemon said {:?}", said.as_deref().map(|line| line.chars().take(220).collect::<String>())));
-            let (Some(rect), Some(old_still), Some(new_still)) = (rect, still_of(before.as_deref()), still_of(after.as_deref())) else {
+            let (Some(rect), Some(old_still), Some(new_still)) = (rect, old_still, still_of(after.as_deref())) else {
                 faults.push(format!("{label} brought no glide to judge, a new wallpaper {changed}, wakes {wakes:?}"));
                 continue;
             };
@@ -6013,7 +6021,7 @@ mod probe {
         let moved = icons_now() != icons;
         let late = (moved && changed.is_none()).then(|| wait_until(Duration::from_secs(12), || shown() != before).map(|_| started.elapsed().as_millis())).flatten();
         let log = new_lines(&daemon_log(p), lines);
-        let wakes: Vec<String> = log.iter().filter_map(|line| line.split(" wake ").nth(1).map(|source| source.trim().to_string())).collect();
+        let wakes = wakes_in(&log);
         let said = move_line(&log).map(|line| line.split(" glide ").nth(1).unwrap_or(&line).split(", times from the").next().unwrap_or(&line).chars().take(160).collect::<String>());
         p.line(format!("- {label}: done {acted}, Finder moved icons {moved}, wakes {wakes:?}, new wallpaper after {changed:?} ms, after a longer wait {late:?} ms, the daemon said {said:?}"));
         poke(p);
