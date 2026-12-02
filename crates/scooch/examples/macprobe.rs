@@ -2217,10 +2217,10 @@ mod probe {
         let moved = shot.as_ref().zip(later.as_ref()).zip(icon_rect(name)).map(|((a, b), icon)| ring(a, b, &icon, screen));
         let _ = p.scooch(&["scenery"], LIMIT);
         quiet_log(p, Duration::from_millis(1500), Duration::from_secs(10));
-        let same = kept.as_ref().zip(now.as_ref()).is_some_and(|(a, b)| a.0 == b.0 && a.1 == b.1);
-        p.line(format!("- {label} picture with the icon on the subject, scenery auto then off, the daemon's answer belongs {:?}, same placement and file {same}, wallpapers set {sets}, pixels changed around the icon {moved:?}", kept.as_ref().map(|held| held.2.clone())));
-        if !same || sets > 0 || moved.is_none_or(|count| count >= 200) {
-            p.fail(format!("switching scenery off moved the {label} picture or changed the screen"));
+        let same = kept.as_ref().zip(now.as_ref()).is_some_and(|(a, b)| a.0 == b.0);
+        p.line(format!("- {label} picture with the icon on the subject, mist then scenery off, the daemon's answer belongs {:?}, same placement {same}, wallpapers set {sets}, pixels changed around the icon {moved:?}", kept.as_ref().map(|held| held.2.clone())));
+        if !same || sets == 0 || moved.is_none_or(|count| count < 200) {
+            p.fail(format!("switching scenery off moved the {label} picture or left its mist on screen"));
         }
         let start = position(p, name).unwrap_or(onto);
         let shown = || desktop.wallpaper(screen).ok().flatten();
@@ -2263,8 +2263,8 @@ mod probe {
         if swapped.is_none() {
             p.fail(format!("a drag on the {label} picture with scenery on brought no new wallpaper"));
         }
-        if painted.is_none_or(|count| count >= 200) {
-            p.fail(format!("scenery showed on a {label} picture, where it does not belong"));
+        if painted.is_none_or(|count| count < 200) {
+            p.fail(format!("no mist showed around the dragged item on the {label} picture"));
         }
         Ok(())
     }

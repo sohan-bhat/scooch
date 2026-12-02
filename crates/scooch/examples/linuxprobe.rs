@@ -4088,7 +4088,7 @@ const SUBJECT: (f32, f32, f32) = (0.6, 0.65, 0.12);
         std::thread::sleep(Duration::from_secs(2));
         let sources: Vec<String> = state_entries(&home).into_iter().map(|(id, entry)| format!("{id} {}", entry["source"].as_str().unwrap_or("none"))).collect();
         p.line(format!("- the navy picture taken in after {:?} ms, entries {sources:?}, the icon moved onto its subject, {detail}, new wallpaper after {:?} ms", adopted.map(|time| time.as_millis()), swapped.map(|time| time.as_millis())));
-        let held = |home: &Path| state_entries(home).into_iter().map(|(id, entry)| (id, entry["placement"].clone(), entry["output"].clone())).collect::<Vec<_>>();
+        let held = |home: &Path| state_entries(home).into_iter().map(|(id, entry)| (id, entry["placement"].clone())).collect::<Vec<_>>();
         let answers = |home: &Path| state_entries(home).into_iter().map(|(_, entry)| entry["belongs"]["answer"].clone()).collect::<Vec<_>>();
         let toggle = || finished(Command::new(program).arg("scenery").env("SCOOCH_HOME", &home), "scooch scenery").map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string()).unwrap_or_default();
         let log = p.out.join("watch.log");
@@ -4102,7 +4102,7 @@ const SUBJECT: (f32, f32, f32) = (0.6, 0.65, 0.12);
         let back = toggle();
         std::thread::sleep(Duration::from_secs(3));
         let same = !kept.is_empty() && kept == now;
-        let line = format!("navy picture with the icon on the subject, scenery auto then off, scooch scenery said {said:?} then {back:?}, the daemon's answers belongs {belongs:?}, same placements and files {same}, wallpaper unchanged {}, wallpapers set {sets}, daemon lines {window:?}", shown == showing);
+        let line = format!("navy picture with the icon on the subject, mist then scenery off, scooch scenery said {said:?} then {back:?}, the daemon's answers belongs {belongs:?}, same placements {same}, wallpaper changed {}, wallpapers set {sets}, daemon lines {window:?}", shown != showing);
         if !taken(&home) {
             p.line(format!("- {line}"));
             p.fail("the daemon never took in a wallpaper another program set while it ran");
@@ -4115,7 +4115,7 @@ const SUBJECT: (f32, f32, f32) = (0.6, 0.65, 0.12);
         } else if swapped.is_none() {
             p.line(format!("- {line}"));
             p.fail("the icon reached the navy picture's subject and no new wallpaper came within 10 s");
-        } else if same && shown == showing && sets == 0 {
+        } else if same && shown != showing && sets > 0 {
             p.line(format!("- {line}"));
         } else {
             p.fail(line);
