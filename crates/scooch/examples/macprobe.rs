@@ -4189,7 +4189,9 @@ mod probe {
         watch_act(p, display, screen, (skip, masks), |_| drag(from, to))
     }
 
-    fn watch_act(p: &mut Probe, display: u32, screen: &Screen, (skip, masks): (Option<[usize; 4]>, &[Vec<(usize, usize)>]), act: impl FnOnce(&mut Probe)) -> Option<Dragged> {
+    type Masked<'a> = (Option<[usize; 4]>, &'a [Vec<(usize, usize)>]);
+
+    fn watch_act(p: &mut Probe, display: u32, screen: &Screen, (skip, masks): Masked<'_>, act: impl FnOnce(&mut Probe)) -> Option<Dragged> {
         let baseline = grab(display)?;
         let old = platform::current().ok().and_then(|desktop| desktop.wallpaper(screen).ok().flatten());
         let old_tables = old.as_deref().and_then(|old| tables_of(p, old));
@@ -6113,7 +6115,7 @@ mod probe {
         drag((one.0 - 95.0, one.1 - 85.0), (two.0 + 95.0, two.1 + 95.0));
         std::thread::sleep(Duration::from_millis(400));
         let start = (position(p, names[0]), position(p, names[1]));
-        let (acted, moved, changed) = path_try(p, &screen, "two icons selected together and dragged with the mouse", |_| {
+        let (acted, _, changed) = path_try(p, &screen, "two icons selected together and dragged with the mouse", |_| {
             drag(one, (one.0 + 220.0, one.1 + 160.0));
             true
         });

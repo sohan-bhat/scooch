@@ -649,6 +649,7 @@ impl Daemon {
     #[cfg(not(test))]
     fn mark(&self, _what: &str, _screen: &str) {}
 
+    #[cfg(test)]
     pub fn quick_look(&self) -> bool {
         let dropped = self.desktop.dropped();
         self.look_after(dropped)
