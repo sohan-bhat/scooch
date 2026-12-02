@@ -6,7 +6,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{msg_send, MainThreadMarker};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDidChangeScreenParametersNotification, NSEvent, NSEventMask, NSEventType, NSRunningApplication, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceApplicationKey,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDidChangeScreenParametersNotification, NSEvent, NSEventMask, NSEventType, NSRunningApplication, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceApplicationKey, NSWorkspaceDidActivateApplicationNotification,
     NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidMountNotification, NSWorkspaceDidUnmountNotification, NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{NSArray, NSNotification, NSNotificationCenter, NSNotificationName, NSString};
@@ -15,7 +15,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, NonNull};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 type Shared = Arc<dyn Fn() + Send + Sync>;
@@ -26,6 +26,71 @@ pub static FILES: AtomicU64 = AtomicU64::new(0);
 static DROPPED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 pub static DRAG: OnceLock<DragHooks> = OnceLock::new();
 static PRESSED: AtomicU64 = AtomicU64::new(0);
+
+const KEY_DOWN: u32 = 10;
+const KEYS_EVERY: Duration = Duration::from_secs(1);
+const KEYS_QUIET: Duration = Duration::from_millis(500);
+const KEYS_WINDOW: Duration = Duration::from_secs(5);
+
+struct Keys {
+    until: Mutex<Option<Instant>>,
+    ready: Condvar,
+}
+
+static KEYS: OnceLock<Arc<Keys>> = OnceLock::new();
+
+fn since(kind: u32) -> Duration {
+    let seconds = unsafe { sys::CGEventSourceSecondsSinceLastEventType(super::COMBINED_SESSION, kind) };
+    Duration::from_secs_f64(if seconds.is_finite() { seconds.clamp(0.0, 1e6) } else { 1e6 })
+}
+
+fn arm_keys(armed: bool) {
+    if let Some(keys) = KEYS.get() {
+        *keys.until.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = armed.then(|| Instant::now() + KEYS_WINDOW);
+        keys.ready.notify_one();
+    }
+}
+
+fn keys(wake: Shared) {
+    let shared = Arc::new(Keys { until: Mutex::new(None), ready: Condvar::new() });
+    if KEYS.set(shared.clone()).is_err() {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("scooch-keys".into()).spawn(move || loop {
+        {
+            let mut until = shared.until.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            while until.is_none() {
+                until = shared.ready.wait(until).unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+        let mut last = Instant::now().checked_sub(since(KEY_DOWN));
+        let mut pending = false;
+        loop {
+            std::thread::sleep(KEYS_EVERY);
+            let key = since(KEY_DOWN);
+            let at = Instant::now().checked_sub(key);
+            if at.is_some_and(|at| last.is_none_or(|last| at > last + Duration::from_millis(20))) {
+                last = at;
+                if super::on_main(|_| finder_in_front()) {
+                    pending = true;
+                    let mut until = shared.until.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if until.is_some() {
+                        *until = Some(Instant::now() + KEYS_WINDOW);
+                    }
+                }
+            }
+            if pending && key >= KEYS_QUIET {
+                pending = false;
+                wake();
+            }
+            let mut until = shared.until.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !pending && until.is_none_or(|until| Instant::now() >= until) {
+                *until = None;
+                break;
+            }
+        }
+    });
+}
 
 pub fn last_drop() -> Option<Instant> {
     *DROPPED_AT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -78,6 +143,7 @@ pub fn run(wake: Wake) -> Result<()> {
     let application = NSApplication::sharedApplication(marker);
     application.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     desktop_files(tag("desktop"), &home.join("Desktop"))?;
+    keys(tag("keys"));
     mouse(tag("drag"));
     let workspace = NSWorkspace::sharedWorkspace().notificationCenter();
     unsafe {
@@ -85,6 +151,7 @@ pub fn run(wake: Wake) -> Result<()> {
             observe(&workspace, name, tag(kind));
         }
         on_finder_launch(&workspace, tag("finder"));
+        on_activate(&workspace);
         observe(&NSNotificationCenter::defaultCenter(), NSApplicationDidChangeScreenParametersNotification, tag("screens"));
     }
     wallpaper_file(tag("wallpaper"), &home.join(INDEX));
@@ -167,6 +234,7 @@ fn mouse(wake: Shared) {
             }
             if front {
                 drop_now();
+                arm_keys(true);
                 wake();
             }
         }
@@ -206,6 +274,16 @@ unsafe fn on_finder_launch(center: &NSNotificationCenter, wake: Shared) {
         }
     });
     std::mem::forget(unsafe { center.addObserverForName_object_queue_usingBlock(Some(NSWorkspaceDidLaunchApplicationNotification), None, None, &block) });
+}
+
+unsafe fn on_activate(center: &NSNotificationCenter) {
+    let block = RcBlock::new(move |note: NonNull<NSNotification>| {
+        let note = unsafe { note.as_ref() };
+        let application: Option<Retained<AnyObject>> = note.userInfo().and_then(|info| unsafe { msg_send![&*info, objectForKey: NSWorkspaceApplicationKey] });
+        let bundle = application.as_deref().and_then(|object| object.downcast_ref::<NSRunningApplication>()).and_then(|application| application.bundleIdentifier()).map(|name| name.to_string());
+        arm_keys(finder_launched(bundle.as_deref()));
+    });
+    std::mem::forget(unsafe { center.addObserverForName_object_queue_usingBlock(Some(NSWorkspaceDidActivateApplicationNotification), None, None, &block) });
 }
 
 fn finder_in_front() -> bool {
