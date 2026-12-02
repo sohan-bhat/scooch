@@ -37,10 +37,11 @@ const MIST_FALL: f32 = 0.6;
 const MIST_COVER: f32 = 1.0;
 const MIST_LAND: (f32, f32) = (0.4, 0.7);
 pub(crate) const MIST_PURE: (f32, f32) = (0.7, 1.0);
-const MIST_TINT: (f32, f32) = (1.6, 0.05);
+const MIST_TINT: (f32, f32, f32) = (0.6, 1.2, 0.045);
+const MIST_WHITE: (f32, f32, f32, f32) = (0.72, 0.8, 0.03, 0.06);
 const MIST_INNER: f32 = 0.08;
-const MIST_LIT: (f32, f32, f32) = (0.12, 0.9, 0.5);
-const MIST_DEEP: (f32, f32) = (0.14, 1.2);
+const MIST_LIT: (f32, f32, f32) = (0.12, 0.9, 0.9);
+const MIST_DEEP: (f32, f32) = (0.14, 1.1);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Materials {
@@ -71,11 +72,28 @@ pub struct Tones {
     pub haze: f32,
 }
 
-fn mist_tones(wide: [f32; 3]) -> [[f32; 3]; 3] {
+fn fit(lab: [f32; 3]) -> [f32; 3] {
+    let inside = |k: f32| raw_linear([lab[0], lab[1] * k, lab[2] * k]).iter().all(|v| (-1e-4..=1.0 + 1e-4).contains(v));
+    if inside(1.0) {
+        return lab;
+    }
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..10 {
+        let mid = 0.5 * (lo + hi);
+        if inside(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    [lab[0], lab[1] * lo, lab[2] * lo]
+}
+
+fn mist_tones(local: [f32; 3], wide: [f32; 3]) -> [[f32; 3]; 3] {
     let l = (wide[0] + MIST_PALE.0).clamp(MIST_PALE.1, MIST_PALE.2) - MIST_FALL * (wide[0] - MIST_PALE.2).max(0.0);
-    let c = chroma(&wide[..]);
-    let k = (c * MIST_TINT.0).min(MIST_TINT.1) / c.max(1e-6);
-    let tint = |l: f32, g: f32| [l, wide[1] * k * g, wide[2] * k * g];
+    let c = chroma(&local[..]);
+    let k = (c * MIST_TINT.0).max((c * MIST_TINT.1).min(MIST_TINT.2)) / c.max(1e-6);
+    let tint = |l: f32, g: f32| fit([l, local[1] * k * g, local[2] * k * g]);
     [tint(l - MIST_INNER, 1.0), tint((l + MIST_LIT.0).min(MIST_LIT.1), MIST_LIT.2), tint(l - MIST_DEEP.0, MIST_DEEP.1)]
 }
 
@@ -100,9 +118,11 @@ pub fn tones(local: [f32; 3], sand: [f32; 3], mottle: f32, mist: Mist) -> Tones 
     let top = sand[0] - UNDER_SAND.0;
     let land = (1.0 - smoothstep(top - UNDER_SAND.1, top + UNDER_SAND.1, local[0])) * (1.0 - smoothstep(MIST_LAND.0, MIST_LAND.1, mist.share));
     let cloud = smoothstep(CONTRAST.0, CONTRAST.1, contrast);
-    let haze = mist.tone + (1.0 - mist.tone) * mist.share * (1.0 - cloud);
+    let white = smoothstep(MIST_WHITE.0, MIST_WHITE.1, mist.wide[0]) * (1.0 - smoothstep(MIST_WHITE.2, MIST_WHITE.3, chroma(&local[..])));
+    let tone = mist.tone * (1.0 - white);
+    let haze = tone + (1.0 - tone) * mist.share * (1.0 - cloud);
     let cloud = cloud + (MIST_COVER - cloud) * haze;
-    let [body, rim, under] = mist_tones(mist.wide);
+    let [body, rim, under] = mist_tones(local, mist.wide);
     let blend = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] { std::array::from_fn(|k| a[k] + (b[k] - a[k]) * haze) };
     Tones {
         colors: [
@@ -120,16 +140,16 @@ pub fn tones(local: [f32; 3], sand: [f32; 3], mottle: f32, mist: Mist) -> Tones 
     }
 }
 
-pub fn to_linear(lab: [f32; 3]) -> [f32; 3] {
+fn raw_linear(lab: [f32; 3]) -> [f32; 3] {
     let [l, a, b] = lab;
     let l_ = (l + 0.396_337_78 * a + 0.215_803_76 * b).powi(3);
     let m_ = (l - 0.105_561_346 * a - 0.063_854_17 * b).powi(3);
     let s_ = (l - 0.089_484_18 * a - 1.291_485_5 * b).powi(3);
-    [
-        (4.076_741_7 * l_ - 3.307_711_6 * m_ + 0.230_969_94 * s_).clamp(0.0, 1.0),
-        (-1.268_438 * l_ + 2.609_757_4 * m_ - 0.341_319_38 * s_).clamp(0.0, 1.0),
-        (-0.004_196_086_3 * l_ - 0.703_418_6 * m_ + 1.707_614_7 * s_).clamp(0.0, 1.0),
-    ]
+    [4.076_741_7 * l_ - 3.307_711_6 * m_ + 0.230_969_94 * s_, -1.268_438 * l_ + 2.609_757_4 * m_ - 0.341_319_38 * s_, -0.004_196_086_3 * l_ - 0.703_418_6 * m_ + 1.707_614_7 * s_]
+}
+
+pub fn to_linear(lab: [f32; 3]) -> [f32; 3] {
+    raw_linear(lab).map(|v| v.clamp(0.0, 1.0))
 }
 
 pub fn composite(picture: &mut RgbImage, layer: &RgbaImage) {
