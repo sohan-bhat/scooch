@@ -25,33 +25,49 @@ on run argv
     set scoochApp to first process whose bundle identifier is "me.sohanbhat.scooch.window"
     set everything to entire contents of window 1 of scoochApp
     repeat with label in wanted
+      set sought to label as text
       set found to "missing"
+      set best to missing value
+      set shortest to 0
       repeat with element in everything
         try
           if role of element is in {"AXCheckBox", "AXRadioButton"} then
             set seen to ""
+            set exact to false
             try
-              set seen to seen & (name of element as text)
+              set part to name of element as text
+              set seen to seen & part
+              if part is sought then set exact to true
             end try
             try
-              set seen to seen & (description of element as text)
+              set part to description of element as text
+              set seen to seen & part
+              if part is sought then set exact to true
             end try
             try
-              set seen to seen & (title of element as text)
+              set part to title of element as text
+              set seen to seen & part
+              if part is sought then set exact to true
             end try
-            if seen contains (label as text) then
-              set raw to value of element
-              if (raw as text) is in {"1", "true"} then
-                set found to "on"
-              else
-                set found to "off"
-              end if
-              exit repeat
+            if exact or (seen contains sought and (best is missing value or (length of seen) < shortest)) then
+              set best to contents of element
+              set shortest to length of seen
             end if
+            if exact then exit repeat
           end if
         end try
       end repeat
-      set end of told to (label as text) & " " & found
+      if best is not missing value then
+        try
+          set raw to value of best
+          if (raw as text) is in {"1", "true"} then
+            set found to "on"
+          else
+            set found to "off"
+          end if
+        end try
+      end if
+      set end of told to sought & " " & found
     end repeat
   end tell
   set AppleScript's text item delimiters to "; "
