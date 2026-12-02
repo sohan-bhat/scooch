@@ -11,12 +11,15 @@ const SCREEN: (u32, u32) = (2880, 1800);
 const LAYOUTS: [&str; 4] = ["mac", "windows", "scattered", "cluster"];
 const TILE: (u32, u32) = (720, 450);
 const RING: f32 = 0.5;
+const CORE: f32 = 0.25;
+const MOSTLY: f64 = 0.5;
 const APART: f32 = 0.10;
 const SHARE: f64 = 0.60;
 const CONTRAST: f64 = 2.0;
 const UNIT_FLOOR: f32 = 16.0;
 const PAINT: usize = 16;
 const LOOK: usize = 4;
+const SALIENT: f32 = 0.35;
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> T {
     serde_json::from_slice(&std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).expect("json")
@@ -49,6 +52,12 @@ fn unit(scene: &Scene) -> f32 {
     heights.get(heights.len() / 2).copied().unwrap_or(UNIT_FLOOR).max(UNIT_FLOOR)
 }
 
+fn at(table: &[f32], t: f32) -> f32 {
+    let f = t.clamp(0.0, 1.0) * (table.len() - 1) as f32;
+    let k = (f as usize).min(table.len() - 2);
+    table[k] + (table[k + 1] - table[k]) * (f - k as f32)
+}
+
 fn away(r: &Rect, x: f32, y: f32) -> f32 {
     let (dx, dy) = ((r.x - x).max(x - r.x - r.w).max(0.0), (r.y - y).max(y - r.y - r.h).max(0.0));
     (dx * dx + dy * dy).sqrt()
@@ -56,21 +65,38 @@ fn away(r: &Rect, x: f32, y: f32) -> f32 {
 
 struct Seen {
     kind: &'static str,
-    on_subject: bool,
+    solid: f64,
+    salient: f64,
     ring: f64,
+    core: f64,
     contrast: f64,
+}
+
+impl Seen {
+    fn cored(&self) -> bool {
+        self.solid > MOSTLY
+    }
+
+    fn share(&self) -> f64 {
+        if self.cored() {
+            self.core
+        } else {
+            self.ring
+        }
+    }
 }
 
 struct Shot {
     still: RgbImage,
     icons: Vec<Seen>,
     solid: (Vec<bool>, u32, u32),
+    cover: image::GrayImage,
 }
 
 fn shot(photo: &RgbImage, analysis: &Analysis, scene: &Scene, session: &mut Session) -> Shot {
     let auto = Options { scenery: Scenery::Auto, ..Options::default() };
     let options = session.options(photo, analysis, scene, &auto);
-    let placement = scooch_core::solve(analysis, scene, &options, None);
+    let placement = session.solve(photo, analysis, scene, &auto, None);
     let plain = scooch_core::render_with(photo, analysis, &placement, scene, &Options { scenery: Scenery::Off, ..options });
     let layers = scooch_core::render_layers(photo, analysis, &placement, scene, &options);
     let mut still = layers.picture.clone();
@@ -82,26 +108,39 @@ fn shot(photo: &RgbImage, analysis: &Analysis, scene: &Scene, session: &mut Sess
     let u = unit(scene);
     let reach = RING * u;
     let gw = bundle.grid_width as usize;
+    let (aw, ah) = (analysis.width as usize, analysis.height as usize);
+    let salient = |x: u32, y: u32| {
+        let (fx, fy) = (at(&placement.fx, (x as f32 + 0.5) / w as f32), at(&placement.fy, (y as f32 + 0.5) / h as f32));
+        !analysis.flat && analysis.saliency[((fy * ah as f32) as usize).min(ah - 1) * aw + ((fx * aw as f32) as usize).min(aw - 1)] >= SALIENT
+    };
     let icons = scene
         .icons
         .iter()
         .map(|r| {
             let (x0, y0) = ((r.x - reach).floor().max(0.0) as u32, (r.y - reach).floor().max(0.0) as u32);
             let (x1, y1) = (((r.x + r.w + reach).ceil().max(0.0) as u32).min(w), ((r.y + r.h + reach).ceil().max(0.0) as u32).min(h));
-            let span = |lo: f32, hi: f32, n: u32| (((lo - reach) / PAINT as f32).floor().max(0.0) as usize, (((hi + reach) / PAINT as f32).ceil().max(0.0) as usize).min(n as usize));
-            let ((i0, i1), (j0, j1)) = (span(r.x, r.x + r.w, pw), span(r.y, r.y + r.h, ph));
-            let on_subject = (j0..j1).any(|j| (i0..i1).any(|i| solid[j * pw as usize + i]));
-            let (mut differ, mut all) = (0usize, 0usize);
+            let (mut differ, mut all, mut hard, mut held) = (0usize, 0usize, 0usize, 0usize);
+            let (mut inner, mut within) = (0usize, 0usize);
             for y in y0..y1 {
                 for x in x0..x1 {
                     let d = away(r, x as f32 + 0.5, y as f32 + 0.5);
-                    if d <= 0.0 || d > reach {
+                    if d > reach {
                         continue;
                     }
-                    all += 1;
-                    differ += ((lightness(&still.get_pixel(x, y).0) - lightness(&plain.get_pixel(x, y).0)).abs() >= APART) as usize;
+                    let apart = (lightness(&still.get_pixel(x, y).0) - lightness(&plain.get_pixel(x, y).0)).abs() >= APART;
+                    if d <= CORE * u {
+                        within += 1;
+                        inner += apart as usize;
+                    }
+                    if d > 0.0 {
+                        all += 1;
+                        differ += apart as usize;
+                        hard += solid.get((y as usize / PAINT) * pw as usize + x as usize / PAINT).copied().unwrap_or(false) as usize;
+                        held += salient(x, y) as usize;
+                    }
                 }
             }
+            let share = |part: usize, whole: usize| if whole > 0 { part as f64 / whole as f64 } else { 1.0 };
             let (lx0, lx1) = (r.x.max(0.0) as u32, ((r.x + r.w).max(0.0) as u32).min(w));
             let (ly0, ly1) = ((r.y + r.h * 2.0 / 3.0).max(0.0) as u32, ((r.y + r.h).max(0.0) as u32).min(h));
             let (mut sum, mut count) = (0.0f64, 0usize);
@@ -115,17 +154,18 @@ fn shot(photo: &RgbImage, analysis: &Analysis, scene: &Scene, session: &mut Sess
             let cell = (cy as usize / LOOK) * gw + cx as usize / LOOK;
             let kind = if layers.scenery.get_pixel(cx, cy).0[3] == 0 {
                 "none"
-            } else if regions.get(cell).is_some_and(|c| c[2] >= 128) {
+            } else if regions.get(cell).is_some_and(|c| c[3] >= 128) {
                 "mist"
             } else if bundle.look.get(cell * 4).is_some_and(|k| *k >= 128) {
                 "cloud"
             } else {
                 "sand"
             };
-            Seen { kind, on_subject, ring: if all > 0 { differ as f64 / all as f64 } else { 1.0 }, contrast: if count > 0 { 1.05 / (sum / count as f64 + 0.05) } else { f64::INFINITY } }
+            Seen { kind, solid: share(hard, all), salient: share(held, all), ring: share(differ, all), core: share(inner, within), contrast: if count > 0 { 1.05 / (sum / count as f64 + 0.05) } else { f64::INFINITY } }
         })
         .collect();
-    Shot { still, icons, solid: (solid, pw, ph) }
+    let cover = image::GrayImage::from_fn(w, h, |x, y| image::Luma([layers.scenery.get_pixel(x, y).0[3]]));
+    Shot { still, icons, solid: (solid, pw, ph), cover }
 }
 
 fn pictures(dirs: &[String]) -> Vec<(String, PathBuf)> {
@@ -146,7 +186,7 @@ fn sweep(args: &[String]) {
     let built = std::env::var_os("SEEN_LAYOUTS").is_none_or(|v| v != "owner");
     std::fs::create_dir_all(&out).expect("out");
     let mut rows = Vec::new();
-    let mut table = String::from("| group | picture | layout | icons | on subject | cloud | sand | mist | none | least ring | under 60% | least contrast on mist | least contrast |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
+    let mut table = String::from("| group | picture | layout | icons | measured on the core | cloud | sand | mist | none | least share | under 60% | of those beside the subject | least contrast on mist | least contrast |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
     for (group, path) in pictures(&args[split + 1..]) {
         let name = path.file_stem().unwrap().to_string_lossy().to_string();
         let photo = scooch_core::open(&path).expect("picture");
@@ -161,35 +201,39 @@ fn sweep(args: &[String]) {
         let mut session = Session::new();
         for (layout, scene) in scenes {
             let made = shot(&photo, &analysis, &scene, &mut session);
-            let off: Vec<&Seen> = made.icons.iter().filter(|s| !s.on_subject).collect();
-            let count = |kind: &str| off.iter().filter(|s| s.kind == kind).count();
+            let count = |kind: &str| made.icons.iter().filter(|s| s.kind == kind).count();
             let least = |values: Vec<f64>| values.into_iter().fold(f64::INFINITY, f64::min);
-            let ring = least(off.iter().map(|s| s.ring).collect());
-            let under = off.iter().filter(|s| s.ring < SHARE).count();
-            let mist = least(off.iter().filter(|s| s.kind == "mist").map(|s| s.contrast).collect());
-            let any = least(off.iter().map(|s| s.contrast).collect());
+            let share = least(made.icons.iter().map(Seen::share).collect());
+            let under = made.icons.iter().filter(|s| s.share() < SHARE).count();
+            let beside = made.icons.iter().filter(|s| s.share() < SHARE && s.salient > MOSTLY).count();
+            let mist = least(made.icons.iter().filter(|s| s.kind == "mist").map(|s| s.contrast).collect());
+            let any = least(made.icons.iter().map(|s| s.contrast).collect());
             let show = |v: f64, digits: usize| if v.is_finite() { format!("{v:.digits$}") } else { "none".to_string() };
             let line = format!(
-                "| {group} | {name} | {layout} | {} | {} | {} | {} | {} | {} | {} | {under} | {} | {} |",
+                "| {group} | {name} | {layout} | {} | {} | {} | {} | {} | {} | {} | {under} | {beside} | {} | {} |",
                 made.icons.len(),
-                made.icons.len() - off.len(),
+                made.icons.iter().filter(|s| s.cored()).count(),
                 count("cloud"),
                 count("sand"),
                 count("mist"),
                 count("none"),
-                show(ring, 2),
+                show(share, 2),
                 show(mist, 2),
                 show(any, 2)
             );
-            println!("{line}{}", if under > 0 || mist < CONTRAST { " <- short" } else { "" });
+            println!("{line}{}", if under > beside || mist < CONTRAST { " <- short" } else { "" });
             table.push_str(&line);
             table.push('\n');
             let mut drawn = made.still.clone();
             desk::draw_icons(&mut drawn, &scene.icons);
-            imageops::resize(&drawn, TILE.0, TILE.1, imageops::FilterType::Triangle).save(tiles.join(format!("{layout}.png"))).expect("tile");
+            if std::env::var_os("SEEN_FULL").is_some_and(|v| v.to_string_lossy() == name) {
+                std::fs::write(tiles.join(format!("{layout}-full.jpg")), scooch_core::encode_jpeg(&drawn, 90).expect("jpeg")).expect("full");
+            }
+            let tile = imageops::resize(&drawn, TILE.0, TILE.1, imageops::FilterType::Triangle);
+            std::fs::write(tiles.join(format!("{layout}.jpg")), scooch_core::encode_jpeg(&tile, 90).expect("jpeg")).expect("tile");
             rows.push(serde_json::json!({
                 "group": group, "picture": name, "layout": layout,
-                "icons": made.icons.iter().map(|s| serde_json::json!({"kind": s.kind, "on_subject": s.on_subject, "ring": s.ring, "contrast": if s.contrast.is_finite() { s.contrast } else { -1.0 }})).collect::<Vec<_>>(),
+                "icons": made.icons.iter().map(|s| serde_json::json!({"kind": s.kind, "solid": s.solid, "salient": s.salient, "ring": s.ring, "core": s.core, "contrast": if s.contrast.is_finite() { s.contrast } else { -1.0 }})).collect::<Vec<_>>(),
             }));
         }
     }
@@ -208,7 +252,7 @@ fn sheets(args: &[String]) {
     for group in folders(&after.join("tiles")) {
         for picture in folders(&group) {
             let (g, name) = (group.file_name().unwrap().to_string_lossy().to_string(), picture.file_name().unwrap().to_string_lossy().to_string());
-            let mut layouts: Vec<PathBuf> = std::fs::read_dir(&picture).expect("tiles").filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "png")).collect();
+            let mut layouts: Vec<PathBuf> = std::fs::read_dir(&picture).expect("tiles").filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "jpg") && !p.to_string_lossy().ends_with("-full.jpg")).collect();
             layouts.sort();
             let mut tiles = Vec::new();
             for tile in &layouts {
@@ -223,6 +267,20 @@ fn sheets(args: &[String]) {
     }
 }
 
+fn pick(args: &[String]) {
+    let (before, after, out) = (PathBuf::from(&args[0]), PathBuf::from(&args[1]), PathBuf::from(&args[2]));
+    let mut tiles = Vec::new();
+    for wanted in &args[3..] {
+        let (group, rest) = wanted.split_once('/').expect("group/picture:layout");
+        let (name, layout) = rest.split_once(':').expect("group/picture:layout");
+        for root in [&before, &after] {
+            let tile = root.join(group).join("tiles").join(group).join(name).join(format!("{layout}.jpg"));
+            tiles.push(image::open(&tile).map(|i| i.to_rgb8()).unwrap_or_else(|_| RgbImage::from_pixel(TILE.0, TILE.1, Rgb([60, 60, 60]))));
+        }
+    }
+    std::fs::write(&out, scooch_core::encode_jpeg(&desk::grid(&tiles, 2, 10), 88).expect("jpeg")).expect("save");
+}
+
 fn desk_picture(args: &[String]) {
     let (picture, scene_path, out) = (Path::new(&args[0]), Path::new(&args[1]), Path::new(&args[2]));
     let photo = scooch_core::open(picture).expect("picture");
@@ -230,7 +288,10 @@ fn desk_picture(args: &[String]) {
     let scene: Scene = read_json(scene_path);
     let made = shot(&photo, &analysis, &scene, &mut Session::new());
     for (k, s) in made.icons.iter().enumerate() {
-        println!("icon {k}: {} on subject {} ring {:.2} contrast {:.2}", s.kind, s.on_subject, s.ring, s.contrast);
+        println!("icon {k}: {} ring {:.2} of it solid {:.2} salient {:.2} core {:.2} contrast {:.2}", s.kind, s.ring, s.solid, s.salient, s.core, s.contrast);
+    }
+    if let Some(path) = std::env::var_os("SEEN_COVER") {
+        made.cover.save(path).expect("cover");
     }
     let mut drawn = made.still;
     if std::env::var_os("SEEN_SOLID").is_some() {
@@ -251,6 +312,7 @@ fn main() {
         Some("sweep") => sweep(&args[1..]),
         Some("sheets") => sheets(&args[1..]),
         Some("desk") => desk_picture(&args[1..]),
-        _ => eprintln!("seen sweep <out> [scene.json ...] -- <picture folders> | sheets <before> <after> <out> | desk <picture> <scene.json> <out.jpg>"),
+        Some("pick") => pick(&args[1..]),
+        _ => eprintln!("seen sweep <out> [scene.json ...] -- <picture folders> | sheets <before> <after> <out> | desk <picture> <scene.json> <out.jpg> | pick <before> <after> <out.jpg> <group/picture:layout ...>"),
     }
 }
