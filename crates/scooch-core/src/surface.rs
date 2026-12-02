@@ -80,12 +80,7 @@ fn holds_of(icons: &[Icon], grid: &Grid, u: f32) -> Spots {
 }
 
 fn guard_cell(fixed: &Fixed, puffs: &[[f32; 3]], holds: &Spots, p: usize) -> u8 {
-    let grid = &fixed.paint_grid;
-    let kept = fixed.paints[(paint::GUARD * grid.w * grid.h + p) * 4 + 3];
-    if kept == 0 {
-        return 0;
-    }
-    let (x, y) = grid.center(p);
+    let (x, y) = fixed.paint_grid.center(p);
     let reach = MIST_WAVE.0 * CELL * fixed.u + MIST_OPEN * P as f32;
     let mut away = f32::MAX;
     for &k in holds.at(x, y) {
