@@ -117,7 +117,8 @@ impl<'a> Shape<'a> {
         if c <= 0.01 {
             return none;
         }
-        let airy = smoothstep(0.3, 0.7, f.at(&f.sky, x, y)) * smoothstep(0.05, 0.4, f.at(&f.belong, x, y));
+        let misty = f.at(&f.mist, x, y);
+        let airy = (smoothstep(0.3, 0.7, f.at(&f.sky, x, y)) * smoothstep(0.05, 0.4, f.at(&f.belong, x, y)) + misty).min(1.0);
         if airy <= 0.0 {
             return none;
         }
@@ -131,8 +132,9 @@ impl<'a> Shape<'a> {
         if r <= 0.0 {
             return none;
         }
-        let clear = f.subject(x, y) - CLEAR * cell;
+        let clear = (f.subject(x, y) - CLEAR * cell) * (1.0 - misty) + (f.whole(x, y) - (MIST_CLEAR.0 * cell).max(MIST_CLEAR.1 * P as f32)) * misty;
         r = (r * smoothstep(ROOM.0, ROOM.1, clear / r)).min(clear.max(0.0));
+        r *= 1.0 - misty * (1.0 - smoothstep(MIST_SMALL.0 * cell, MIST_SMALL.1 * cell, r));
         if r <= 0.0 {
             return none;
         }
@@ -182,7 +184,7 @@ impl<'a> Shape<'a> {
         let f = self.fixed;
         let cell = self.cell;
         let mut out = Vec::with_capacity(self.icons.len() * 4);
-        let mut air = Vec::with_capacity(self.icons.len() * 4);
+        let mut air = Vec::with_capacity(self.icons.len() * MIST_PUFFS);
         let mut bare = Vec::new();
         for icon in &self.icons {
             let r = &icon.r;
@@ -193,12 +195,28 @@ impl<'a> Shape<'a> {
             let room = spots.iter().map(|(x, y)| f.solid(*x, *y) - CORE * cell).fold(f32::MAX, f32::min);
             let fit = smoothstep(FIT.0 * cell, FIT.1 * cell, room);
             let sky = smoothstep(0.3, 0.7, f.at(&f.sky, cx, cy)) * smoothstep(0.05, 0.4, f.at(&f.belong, cx, cy));
-            for (x, y) in spots {
-                out.push([x, y, CORE * cell * water * fit]);
+            let mut kept = 1.0f32;
+            let clouds = spots.map(|(x, y)| {
                 let r = CORE * cell * sky;
+                if r <= 0.0 {
+                    return 0.0;
+                }
                 let clear = f.subject(x, y) - CLEAR * cell;
-                let r = if r > 0.0 { (r * smoothstep(ROOM.0, ROOM.1, clear / r)).min(clear.max(0.0)) } else { 0.0 };
-                air.push([x, y, r * smoothstep(FADE.0 * cell, FADE.1 * cell, r)]);
+                let trimmed = (r * smoothstep(ROOM.0, ROOM.1, clear / r)).min(clear.max(0.0));
+                kept = kept.min(trimmed / r);
+                trimmed * smoothstep(FADE.0 * cell, FADE.1 * cell, trimmed)
+            });
+            let ring = smoothstep(MIST_RING.0, MIST_RING.1, 1.0 - sky * kept - water * fit);
+            for ((x, y), cloud) in spots.into_iter().zip(clouds) {
+                out.push([x, y, CORE * cell * water * fit * (1.0 - ring)]);
+                air.push([x, y, cloud.max(MIST_FILL * cell * ring)]);
+            }
+            let flip = if shape::noise(cx / cell, cy / cell, MIST_LOBE.3) < 0.0 { -1.0 } else { 1.0 };
+            for (u, v, size) in MIST_LOBES {
+                let (ox, oy) = (cx + 2.0 * flip * u * qx, cy + 2.0 * v * qy);
+                let wobble = |seed: u32| shape::noise(ox / (MIST_LOBE.1 * cell), oy / (MIST_LOBE.1 * cell), seed);
+                let (lx, ly) = (ox + MIST_SHIFT * cell * wobble(MIST_LOBE.2 + 1), oy + MIST_SHIFT * cell * wobble(MIST_LOBE.2 + 2));
+                air.push([lx, ly, size * (1.0 + MIST_LOBE.0 * wobble(MIST_LOBE.2)) * cell * ring]);
             }
             if water * (1.0 - fit) > 0.0 {
                 bare.push((*icon, water * (1.0 - fit)));

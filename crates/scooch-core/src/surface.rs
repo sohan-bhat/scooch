@@ -2,7 +2,7 @@ use crate::area::{self, Area};
 use crate::look::*;
 use crate::puffs::*;
 use crate::shape::{self, smoothstep, Grid, Ground};
-use crate::{blur, math};
+use crate::{blur, math, paint};
 use rayon::prelude::*;
 
 pub struct Live {
@@ -25,6 +25,8 @@ pub struct Live {
     px: Vec<f32>,
     u: f32,
     pub look: Vec<u8>,
+    holds: Spots,
+    guard: Vec<u8>,
 }
 
 fn field_of(px: f32, u: f32) -> f32 {
@@ -38,7 +40,7 @@ impl Live {
 
     pub fn bytes(&self) -> usize {
         let floats = [&self.cloud, &self.land, &self.deep, &self.lit, &self.px].iter().map(|v| v.len()).sum::<usize>();
-        floats * 4 + self.solid.len() + self.closed.len() + self.look.len() + (self.raw.len() + self.clouds.len() + self.isles.len() + self.cores.len() + self.puffs.len()) * 12 + self.piles.len() + self.prio.len() * 4
+        floats * 4 + self.solid.len() + self.closed.len() + self.look.len() + self.guard.len() + (self.raw.len() + self.clouds.len() + self.isles.len() + self.cores.len() + self.puffs.len()) * 12 + self.piles.len() + self.prio.len() * 4
     }
 
     pub fn field(&self) -> Vec<f32> {
@@ -48,6 +50,65 @@ impl Live {
     pub fn field_in(&self, w: usize, a: Area) -> Vec<f32> {
         area::take(&self.px, w, a).into_iter().map(|v| field_of(v, self.u)).collect()
     }
+
+    pub fn guard_into(&self, paints: &mut [u8]) {
+        let at = paint::GUARD * self.guard.len() * 4 + 3;
+        for (i, g) in self.guard.iter().enumerate() {
+            paints[at + i * 4] = *g;
+        }
+    }
+
+    pub fn guard_in(&self, w: usize, a: Area, paints: &mut [u8]) {
+        let at = paint::GUARD * self.guard.len() * 4 + 3;
+        for y in a[1]..a[3] {
+            for x in a[0]..a[2] {
+                paints[at + (y * w + x) * 4] = self.guard[y * w + x];
+            }
+        }
+    }
+}
+
+fn opening(u: f32) -> f32 {
+    let cell = CELL * u;
+    ((1.0 + MIST_LOBE.0) * MIST_LOBES.iter().map(|l| l.2).fold(0.0, f32::max) + MIST_SHIFT + MIST_WAVE.0) * cell + (MIST_OPEN + 1.0) * P as f32
+}
+
+fn holds_of(icons: &[Icon], grid: &Grid, u: f32) -> Spots {
+    let grow = opening(u);
+    let rects: Vec<[f32; 4]> = icons.iter().map(|icon| [icon.r[0] - grow, icon.r[1] - grow, icon.r[2] + grow, icon.r[3] + grow]).collect();
+    Spots::new(&rects, 2.0 * CELL * u, (grid.w * grid.cell) as f32, (grid.h * grid.cell) as f32)
+}
+
+fn guard_cell(fixed: &Fixed, puffs: &[[f32; 3]], holds: &Spots, p: usize) -> u8 {
+    let grid = &fixed.paint_grid;
+    let kept = fixed.paints[(paint::GUARD * grid.w * grid.h + p) * 4 + 3];
+    if kept == 0 {
+        return 0;
+    }
+    let (x, y) = grid.center(p);
+    let reach = MIST_WAVE.0 * CELL * fixed.u + MIST_OPEN * P as f32;
+    let mut away = f32::MAX;
+    for &k in holds.at(x, y) {
+        for q in puffs.iter().skip(k as usize * MIST_PUFFS).take(MIST_PUFFS).filter(|q| q[2] > 0.0) {
+            away = away.min(length(x - q[0], y - q[1]) - q[2]);
+        }
+    }
+    byte(kept as f32 / 255.0 * smoothstep(reach, reach + P as f32, away))
+}
+
+fn guard_areas(fixed: &Fixed, live: &mut Live, areas: &[Area]) -> Vec<Area> {
+    let w = fixed.paint_grid.w;
+    let mut changed = Vec::new();
+    for a in area::merge(areas.to_vec()) {
+        let before = area::take(&live.guard, w, a);
+        for y in a[1]..a[3] {
+            for x in a[0]..a[2] {
+                live.guard[y * w + x] = guard_cell(fixed, &live.puffs, &live.holds, y * w + x);
+            }
+        }
+        changed.extend(area::moved(&before, &live.guard, w, a, area::equal));
+    }
+    area::merge(changed)
 }
 
 struct Run<'a> {
@@ -111,13 +172,20 @@ impl Run<'_> {
         self.splat(land, Splat { extra: land_high + kl, k: kl, floor: low - coast, start: land_high + kl }, area, land_out);
         cloud_out.par_chunks_mut(grid.w).zip(land_out.par_chunks_mut(grid.w)).enumerate().skip(area[1]).take(area[3] - area[1]).for_each(|(y, (cloud_row, land_row))| {
             for x in area[0]..area[2] {
-                cloud_row[x] = cloud_row[x].clamp(low, high);
+                let (px, py) = grid.center(y * grid.w + x);
+                let mut c = cloud_row[x];
+                if c < high {
+                    let mist = self.fixed.hazy(px, py);
+                    if mist > 0.0 {
+                        c += mist * MIST_WAVE.0 * self.cell * shape::noise(px / (MIST_WAVE.1 * self.cell), py / (MIST_WAVE.1 * self.cell), MIST_WAVE.2);
+                    }
+                }
+                cloud_row[x] = c.clamp(low, high);
                 let e = land_row[x];
                 if e == land_high + kl {
                     land_row[x] = high;
                     continue;
                 }
-                let (px, py) = grid.center(y * grid.w + x);
                 let e = e + coast * shape::noise(px / (COAST.1 * self.cell), py / (COAST.1 * self.cell), COAST.2);
                 let scaled = if e > 0.0 { e * self.cell / self.shallow(px, py) + (1.0 - self.guard(px, py)) * PUSHED * self.cell } else { e };
                 land_row[x] = scaled.clamp(low, high);
@@ -153,8 +221,7 @@ fn labels_of(icons: &[Icon], grid: &Grid, cell: f32) -> Spots {
     Spots::new(&rects, 2.0 * cell, (grid.w * grid.cell) as f32, (grid.h * grid.cell) as f32)
 }
 
-fn label_hold(icons: &[Icon], labels: &Spots, x: f32, y: f32, cell: f32) -> f32 {
-    let fall = LABEL_FALL * cell;
+fn label_hold(icons: &[Icon], labels: &Spots, x: f32, y: f32, fall: f32) -> f32 {
     let mut most = 0.0f32;
     for &k in labels.at(x, y) {
         let r = label(&icons[k as usize], 0.0);
@@ -205,6 +272,8 @@ pub fn live(fixed: &Fixed, g: &Ground) -> Live {
         px: vec![f32::NAN; cells],
         u,
         look: vec![0; cells * 4],
+        holds: Spots::new(&[], 2.0 * cell, width as f32, height as f32),
+        guard: vec![0; fixed.paint_grid.w * fixed.paint_grid.h],
     };
     let all: Vec<usize> = (0..n).collect();
     let shape = Shape::new(fixed, icons(g, cell), cell);
@@ -215,7 +284,9 @@ pub fn live(fixed: &Fixed, g: &Ground) -> Live {
     out.cores = cores;
     out.puffs = puffs;
     out.labels = labels_of(&shape.icons, &grid, cell);
+    out.holds = holds_of(&shape.icons, &grid, u);
     out.icons = shape.icons;
+    guard_areas(fixed, &mut out, &[shape::whole(&fixed.paint_grid)]);
     let whole = shape::whole(&grid);
     rebuild(fixed, &mut out, &[whole]);
     out
@@ -381,6 +452,8 @@ fn look_cell(run: &Run, live: &Live, piles: &Buckets, i: usize) -> [u8; 4] {
     if live.px[i] >= HOLD.1 * run.u {
         return [byte(smoothstep(0.3, 0.7, fixed.at(&fixed.sky, px, py))), 0, 0, 128];
     }
+    let mist = fixed.hazy(px, py);
+    let dense = 1.0 - mist * smoothstep(-MIST_SOFT * run.u, 0.0, live.px[i]);
     let light = fixed.light(px, py);
     let (gx, gy) = gradient(&live.px, &grid, i);
     let g = length(gx, gy);
@@ -389,8 +462,12 @@ fn look_cell(run: &Run, live: &Live, piles: &Buckets, i: usize) -> [u8; 4] {
     let blend = fixed.blend(px, py);
     let middle = 4.0 * blend * (1.0 - blend);
     let broad = 1.0 - smoothstep(BROAD.0 * cell, BROAD.1 * cell, live.lit[i]);
-    let hold = label_hold(&live.icons, &live.labels, px, py, cell);
+    let hold = label_hold(&live.icons, &live.labels, px, py, LABEL_FALL * cell);
     let broad = (broad + (1.0 - broad) * MIDDLE_LIFT * middle) * (1.0 - hold);
+    let near = if mist > 0.0 { label_hold(&live.icons, &live.labels, px, py, MIST_HOLD * cell) } else { hold };
+    let edge = 1.0 - smoothstep(MIST_RIM.0 * run.u, MIST_RIM.1 * run.u, -live.px[i]);
+    let swirl = MIST_SWIRL.0 * shape::noise(px / (MIST_SWIRL.1 * run.u), py / (MIST_SWIRL.1 * run.u), MIST_SWIRL.2) * (1.0 - near);
+    let broad = broad + (broad.max(edge * (1.0 - near)) - broad) * mist;
     let (mut arc, mut shade) = (0.0f32, 0.0f32);
     if live.cloud[i] <= grid.cell as f32 {
         let rim = RIM * grid.cell as f32;
@@ -417,8 +494,8 @@ fn look_cell(run: &Run, live: &Live, piles: &Buckets, i: usize) -> [u8; 4] {
             }
         }
     }
-    let pile = (LIFT * arc * (1.0 - hold) - DIM * shade) * (1.0 - CALM * middle);
-    let pile = (pile + DIM) / (LIFT + DIM);
+    let pile = (LIFT * arc * (1.0 - hold) - DIM * shade) * (1.0 - CALM * middle) * (1.0 - mist);
+    let pile = (pile + DIM) / (LIFT + DIM) + swirl * mist;
     let foam = if kind < 1.0 {
         let along = 0.5 + 0.5 * shape::noise(px / (FOAM_ALONG.0 * cell), py / (FOAM_ALONG.0 * cell), FOAM_ALONG.3);
         let strength = 0.5 + 0.5 * shape::noise(px / (FOAM_STRENGTH.0 * cell), py / (FOAM_STRENGTH.0 * cell), FOAM_STRENGTH.3);
@@ -426,11 +503,12 @@ fn look_cell(run: &Run, live: &Live, piles: &Buckets, i: usize) -> [u8; 4] {
     } else {
         0.0
     };
-    let facing = if facing > 0.0 { facing * (1.0 - hold) } else { facing };
-    [byte(kind), byte(kind * pile + (1.0 - kind) * foam), byte(kind * broad + (1.0 - kind) * hold), byte(0.5 + 0.5 * facing)]
+    let held = hold + (near - hold) * mist;
+    let facing = if facing > 0.0 { facing * (1.0 - held) } else { facing * (1.0 - mist * edge) };
+    [byte(kind * dense), byte(kind * pile + (1.0 - kind) * foam), byte(kind * broad + (1.0 - kind) * hold), byte(0.5 + 0.5 * facing)]
 }
 
-pub fn relive(fixed: &Fixed, live: &mut Live, g: &Ground, moved: &[[f32; 4]]) -> Option<(Vec<Area>, Vec<Area>)> {
+pub fn relive(fixed: &Fixed, live: &mut Live, g: &Ground, moved: &[[f32; 4]]) -> Option<(Vec<Area>, Vec<Area>, Vec<Area>)> {
     let cell = CELL * fixed.u;
     let fresh_icons = icons(g, cell);
     if fresh_icons.len() != live.icons.len() {
@@ -511,15 +589,20 @@ pub fn relive(fixed: &Fixed, live: &mut Live, g: &Ground, moved: &[[f32; 4]]) ->
     live.isles = isles_now;
     live.cores = cores;
     live.puffs = puffs;
+    let open = opening(fixed.u);
+    let holes: Vec<Area> = changed.iter().map(|icon| shape::cells_near(&fixed.paint_grid, &icon.r, open)).collect();
     if !changed.is_empty() {
         live.labels = labels_of(&shape.icons, &grid, cell);
+        live.holds = holds_of(&shape.icons, &grid, fixed.u);
     }
     live.icons = shape.icons;
+    let guard = guard_areas(fixed, live, &holes);
     let areas: Vec<Area> = areas.into_iter().filter(|a| a[0] < a[2] && a[1] < a[3]).collect();
     if areas.is_empty() {
-        return Some((Vec::new(), Vec::new()));
+        return Some((Vec::new(), Vec::new(), guard));
     }
-    Some(rebuild(fixed, live, &areas))
+    let (field, look) = rebuild(fixed, live, &areas);
+    Some((field, look, guard))
 }
 
 fn bits(v: &[f32]) -> Key {
