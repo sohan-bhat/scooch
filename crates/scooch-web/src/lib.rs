@@ -62,7 +62,7 @@ pub struct Core {
     height: u32,
     placement: Option<Placement>,
     options: Options,
-    chosen: Option<(u64, Options)>,
+    chosen: Option<(u64, Options, Options)>,
 }
 
 pub struct Answer {
@@ -91,31 +91,32 @@ impl Core {
         Scene { width: self.width, height: self.height, icons }
     }
 
-    fn options(&mut self, scene: &Scene) -> Options {
+    fn options(&mut self, scene: &Scene) -> (Options, Options) {
         let stamp = self.session.stamp(&self.analysis, scene, &self.options);
-        if let Some((_, options)) = self.chosen.filter(|c| c.0 == stamp) {
-            return options;
+        if let Some((_, draw, solve)) = self.chosen.filter(|c| c.0 == stamp) {
+            return (draw, solve);
         }
-        let options = self.session.options(&self.picture, &self.analysis, scene, &self.options);
-        self.chosen = Some((stamp, options));
-        options
+        let draw = self.session.options(&self.picture, &self.analysis, scene, &self.options);
+        let solve = self.session.solving(&self.picture, &self.analysis, scene, &self.options);
+        self.chosen = Some((stamp, draw, solve));
+        (draw, solve)
     }
 
     pub fn drop_icons(&mut self, icons: &[f32]) -> Answer {
         let scene = self.scene(icons);
-        let options = self.options(&scene);
-        let placement = scooch_core::solve(&self.analysis, &scene, &options, self.placement.as_ref());
-        self.answer(&scene, placement, &options)
+        let (draw, solve) = self.options(&scene);
+        let placement = scooch_core::solve(&self.analysis, &scene, &solve, self.placement.as_ref());
+        self.answer(&scene, placement, &draw)
     }
 
     pub fn drag(&mut self, icons: &[f32], budget: Duration, elapsed: &dyn Fn() -> Duration) -> Answer {
         let scene = self.scene(icons);
-        let options = self.options(&scene);
+        let (draw, solve) = self.options(&scene);
         let placement = match &self.placement {
-            Some(previous) => scooch_core::solve_near_timed(&self.analysis, &scene, &options, previous, budget, elapsed),
-            None => scooch_core::solve(&self.analysis, &scene, &options, None),
+            Some(previous) => scooch_core::solve_near_timed(&self.analysis, &scene, &solve, previous, budget, elapsed),
+            None => scooch_core::solve(&self.analysis, &scene, &solve, None),
         };
-        self.answer(&scene, placement, &options)
+        self.answer(&scene, placement, &draw)
     }
 
     fn answer(&mut self, scene: &Scene, placement: Placement, options: &Options) -> Answer {
@@ -348,20 +349,24 @@ mod tests {
         bare.options = off;
         on.screen(w, h);
         bare.screen(w, h);
-        let same = |a: &Answer, b: &Answer| a.bundle == b.bundle && a.fits == b.fits;
-        assert!(same(&on.drop_icons(&icons), &bare.drop_icons(&icons)), "at rest the page placed the bare picture unlike scenery off");
+        let (a, b) = (on.drop_icons(&icons), bare.drop_icons(&icons));
+        assert!(on.placement == bare.placement && a.fits == b.fits, "at rest the page placed the bare picture unlike scenery off");
+        assert!(a.bundle != b.bundle, "at rest the page drew no mist on the bare picture");
         let mut moving = icons.clone();
         for step in 0..12 {
             moving[0] = (moving[0] + 9.0).min(w as f32 - 76.0);
             moving[1] = (moving[1] + 5.0).min(h as f32 - 94.0);
             let zero = || Duration::ZERO;
-            assert!(same(&on.drag(&moving, Duration::from_secs(1), &zero), &bare.drag(&moving, Duration::from_secs(1), &zero)), "drag step {step} placed the bare picture unlike scenery off");
+            let (a, b) = (on.drag(&moving, Duration::from_secs(1), &zero), bare.drag(&moving, Duration::from_secs(1), &zero));
+            assert!(on.placement == bare.placement && a.fits == b.fits, "drag step {step} placed the bare picture unlike scenery off");
         }
-        assert!(same(&on.drop_icons(&moving), &bare.drop_icons(&moving)), "the drop after the drag placed the bare picture unlike scenery off");
+        let (a, b) = (on.drop_icons(&moving), bare.drop_icons(&moving));
+        assert!(on.placement == bare.placement && a.fits == b.fits, "the drop after the drag placed the bare picture unlike scenery off");
+        assert!(a.bundle != b.bundle, "after the drag the page drew no mist on the bare picture");
         for icons in [&icons, &moving] {
             let placement = scooch_core::solve(&analysis, &scene(w, h, icons), &off, None);
             let drawn = |options: &Options| scooch_core::bundle(&image, &analysis, &placement, &scene(w, h, icons), options);
-            assert!(drawn(&auto) == drawn(&off), "the bare picture drawn with scenery on differs from scenery off, so the page must also draw with the session's options");
+            assert!(drawn(&auto) != drawn(&off), "the bare picture drawn with scenery on shows no mist");
         }
     }
 }
