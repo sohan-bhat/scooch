@@ -5816,7 +5816,7 @@ mod probe {
         Rise { values, steady, between, step, apart }
     }
 
-    fn told(rise: &Rise) -> String {
+    fn rose(rise: &Rise) -> String {
         format!("{} captures, steady {}, {} between 0.1 and 0.9, largest step {:.2}, the two stills differ there by {:.1} of 255, progress {:?}", rise.values.len(), rise.steady, rise.between, rise.step, rise.apart, rise.values.iter().map(|value| (value * 100.0).round() / 100.0).collect::<Vec<f32>>())
     }
 
@@ -5902,13 +5902,13 @@ mod probe {
             let first_rise = rise(&watched.seen, first_drop, &a_ring, (&a_still, &b_still));
             let second_rise = rise(&watched.seen, second_at.unwrap_or(first_drop), &b_ring, (&b_still, &c_still));
             p.line(format!("- round {}: the second drop {:?} ms after the first, the second move {}, its first moving frame {first_move:?} ms after its drop, lines {:?}", round + 1, second_at.map(|at| ((at - first_drop) * 1000.0).round()), if on.is_some() { "glided on from the frame on screen" } else { "did not glide on from the frame on screen" }, lines.iter().map(|line| line.chars().take(160).collect::<String>()).collect::<Vec<_>>()));
-            p.line(format!("  - around the first icon, from the first still to the second, {}", told(&first_rise)));
-            p.line(format!("  - around the second icon, from the second still to the last, {}", told(&second_rise)));
+            p.line(format!("  - around the first icon, from the first still to the second, {}", rose(&first_rise)));
+            p.line(format!("  - around the second icon, from the second still to the last, {}", rose(&second_rise)));
             if first_rise.apart > 2.0 && (!first_rise.steady || first_rise.step > 0.45) {
-                faults.push(format!("round {} the first icon's banks jumped or went back when the second drop came, {}", round + 1, told(&first_rise)));
+                faults.push(format!("round {} the first icon's banks jumped or went back when the second drop came, {}", round + 1, rose(&first_rise)));
             }
             if second_rise.apart > 2.0 && (!second_rise.steady || second_rise.between < 2) {
-                faults.push(format!("round {} the second icon's banks did not glide steadily from the frame on screen, {}", round + 1, told(&second_rise)));
+                faults.push(format!("round {} the second icon's banks did not glide steadily from the frame on screen, {}", round + 1, rose(&second_rise)));
             }
         }
         firsts.sort_by(f64::total_cmp);
@@ -5968,9 +5968,9 @@ mod probe {
             let size = (old_still.width() as usize, old_still.height() as usize);
             let region = ring_of(&[rect], &screen, size, 70.0);
             let grown = rise(&watched.seen, at, &region, (&old_still, &new_still));
-            p.line(format!("  - the bank {} {}", if adding { "grows from nothing," } else { "shrinks away," }, told(&grown)));
+            p.line(format!("  - the bank {} {}", if adding { "grows from nothing," } else { "shrinks away," }, rose(&grown)));
             if !glided || grown.apart <= 2.0 || !grown.steady || grown.between < 3 || grown.step > 0.5 {
-                faults.push(format!("{label} did not {} over the glide, glided {glided}, {}", if adding { "grow a bank from nothing" } else { "shrink its bank away" }, told(&grown)));
+                faults.push(format!("{label} did not {} over the glide, glided {glided}, {}", if adding { "grow a bank from nothing" } else { "shrink its bank away" }, rose(&grown)));
             }
             poke(p);
             quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
@@ -5980,14 +5980,6 @@ mod probe {
             p.fail(fault);
         }
         Ok(())
-    }
-
-    fn click(at: (f32, f32)) {
-        post(5, at);
-        std::thread::sleep(Duration::from_millis(60));
-        post(1, at);
-        std::thread::sleep(Duration::from_millis(80));
-        post(2, at);
     }
 
     fn menu_spot(p: &mut Probe, item: &str) -> Option<(f32, f32)> {
