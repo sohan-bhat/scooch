@@ -5,18 +5,18 @@
         "label": "main",
         "create": false,
         "title": "Scooch",
-        "width": 900,
-        "height": 620,
-        "minWidth": 640,
-        "minHeight": 480,
+        "width": 480,
+        "height": 470,
+        "minWidth": 420,
+        "minHeight": 420,
         "visible": false,
         "backgroundColor": "#14110e",
         "dragDropEnabled": true,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
         "trafficLightPosition": {
-          "x": 22,
-          "y": 26
+          "x": 16,
+          "y": 20
         }
       }
     ]

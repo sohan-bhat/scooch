@@ -40,6 +40,7 @@ struct Icon(Mutex<Option<lock::Held>>);
 
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 const IDENTIFIER: &str = "me.sohanbhat.scooch.window";
+const WINDOW_STATE: &str = ".window-small.json";
 
 fn let_go<R: Runtime>(app: &AppHandle<R>) {
     if let Some(icon) = app.try_state::<Icon>() {
@@ -543,7 +544,7 @@ fn main() {
     let builder = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_window_state::Builder::default().with_state_flags(StateFlags::SIZE | StateFlags::MAXIMIZED).build());
+        .plugin(tauri_plugin_window_state::Builder::default().with_state_flags(StateFlags::SIZE | StateFlags::MAXIMIZED).with_filename(WINDOW_STATE).build());
     #[cfg(feature = "updater")]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     #[cfg(target_os = "macos")]
