@@ -136,6 +136,8 @@ pub struct Belongs {
     pub key: u64,
     pub stamp: u64,
     pub answer: bool,
+    #[serde(default)]
+    pub mist: bool,
 }
 
 fn is_zero(count: &u32) -> bool {
@@ -597,7 +599,7 @@ mod tests {
 
     fn read_with(field: &str, odd: serde_json::Value) -> State {
         let mut state = State { on: true, ..State::default() };
-        state.screens.insert("main".into(), Entry { output: Some("/d/out/main-3.jpg".into()), counter: 3, belongs: Some(Belongs { key: 1, stamp: 2, answer: false }), drawn: Some("f".into()), ..Entry::new(Path::new("/p/mine.jpg")) });
+        state.screens.insert("main".into(), Entry { output: Some("/d/out/main-3.jpg".into()), counter: 3, belongs: Some(Belongs { key: 1, stamp: 2, answer: false, mist: false }), drawn: Some("f".into()), ..Entry::new(Path::new("/p/mine.jpg")) });
         let mut text = serde_json::to_value(&state).unwrap();
         text["screens"]["main"][field] = odd;
         parse(Some(serde_json::to_vec(&text).unwrap().as_slice()))
