@@ -472,7 +472,7 @@ pub fn regions(image: &RgbImage, found: &Analysis, placement: &Placement, scene:
     let cells = match &parts.fixed {
         Some(f) => (0..f.sky.len()).map(|i| {
             let (x, y) = grid.center(i);
-            [look::byte(f.sky[i]), look::byte(f.belong[i]), look::byte(f.mist[i]), look::byte(f.hazy(x, y))]
+            [look::byte(f.sky[i]), look::byte(f.belong[i]), look::byte(f.mist[i]), look::byte(f.haze(x, y))]
         }).collect(),
         None => vec![[0; 4]; grid.w * grid.h],
     };

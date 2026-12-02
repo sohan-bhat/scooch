@@ -132,7 +132,7 @@ impl<'a> Shape<'a> {
         if r <= 0.0 {
             return none;
         }
-        let clear = (f.subject(x, y) - CLEAR * cell) * (1.0 - misty) + (f.whole(x, y) - (MIST_CLEAR.0 * cell).max(MIST_CLEAR.1 * P as f32)) * misty;
+        let clear = (f.subject(x, y) - CLEAR * cell) * (1.0 - misty) + (f.solid(x, y) - (MIST_CLEAR.0 * cell).max(MIST_CLEAR.1 * P as f32)) * misty;
         r = (r * smoothstep(ROOM.0, ROOM.1, clear / r)).min(clear.max(0.0));
         r *= 1.0 - misty * (1.0 - smoothstep(MIST_SMALL.0 * cell, MIST_SMALL.1 * cell, r));
         if r <= 0.0 {
@@ -212,14 +212,18 @@ impl<'a> Shape<'a> {
                 air.push([x, y, cloud.max(MIST_FILL * cell * ring)]);
             }
             let flip = if shape::noise(cx / cell, cy / cell, MIST_LOBE.3) < 0.0 { -1.0 } else { 1.0 };
+            let span = (4.0 * (qx * qy).max(0.0).sqrt() / (MIST_SPAN.0 * cell)).clamp(MIST_SPAN.1, MIST_SPAN.2);
             for (u, v, size) in MIST_LOBES {
                 let (ox, oy) = (cx + 2.0 * flip * u * qx, cy + 2.0 * v * qy);
                 let wobble = |seed: u32| shape::noise(ox / (MIST_LOBE.1 * cell), oy / (MIST_LOBE.1 * cell), seed);
                 let (lx, ly) = (ox + MIST_SHIFT * cell * wobble(MIST_LOBE.2 + 1), oy + MIST_SHIFT * cell * wobble(MIST_LOBE.2 + 2));
-                air.push([lx, ly, size * (1.0 + MIST_LOBE.0 * wobble(MIST_LOBE.2)) * cell * ring]);
+                let base = size * span * (1.0 + MIST_LOBE.0 * wobble(MIST_LOBE.2)) * cell * ring;
+                let free = f.solid(lx, ly) - (MIST_CLEAR.0 * cell).max(MIST_CLEAR.1 * P as f32);
+                air.push([lx, ly, base.max((MIST_GROW * base).min(free))]);
             }
-            if water * (1.0 - fit) > 0.0 {
-                bare.push((*icon, water * (1.0 - fit)));
+            let away = (water * (1.0 - fit)).max(water * ring);
+            if away > 0.0 {
+                bare.push((*icon, away));
             }
         }
         Cores { land: out, air, bare }

@@ -26,9 +26,11 @@ pub(crate) const MIST_CLEAR: (f32, f32) = (0.12, 2.5);
 pub(crate) const MIST_SMALL: (f32, f32) = (0.35, 0.5);
 pub(crate) const MIST_SOFT: f32 = 0.035;
 pub(crate) const MIST_FILL: f32 = 0.3;
-pub(crate) const MIST_RING: (f32, f32) = (0.5, 0.9);
+pub(crate) const MIST_RING: (f32, f32) = (0.5, 0.6);
 pub(crate) const MIST_LOBE: (f32, f32, u32, u32) = (0.25, 0.45, 67, 71);
 pub(crate) const MIST_SHIFT: f32 = 0.08;
+pub(crate) const MIST_SPAN: (f32, f32, f32) = (0.82, 0.8, 1.5);
+pub(crate) const MIST_GROW: f32 = 1.6;
 pub(crate) const MIST_LOBES: [(f32, f32, f32); 8] = [(-0.55, -0.95, 0.3), (0.1, -1.15, 0.42), (0.7, -0.9, 0.32), (1.05, 0.0, 0.28), (0.75, 1.0, 0.25), (0.0, 1.05, 0.28), (-0.7, 0.95, 0.26), (-1.05, -0.2, 0.3)];
 pub(crate) const MIST_PUFFS: usize = 4 + MIST_LOBES.len();
 pub(crate) const MIST_OPEN: f32 = 1.5;
@@ -588,7 +590,6 @@ pub struct Fixed {
     pub(crate) u: f32,
     subject: Vec<f32>,
     solid: Vec<f32>,
-    whole: Vec<f32>,
     haze: Vec<f32>,
     light: Vec<[i16; 2]>,
     blend: Vec<u8>,
@@ -596,7 +597,7 @@ pub struct Fixed {
 
 impl Fixed {
     pub fn bytes(&self) -> usize {
-        (self.sky.len() + self.belong.len() + self.mist.len() + self.subject.len() + self.solid.len() + self.whole.len() + self.haze.len()) * 4 + self.light.len() * 4 + self.blend.len() + self.paints.len()
+        (self.sky.len() + self.belong.len() + self.mist.len() + self.subject.len() + self.solid.len() + self.haze.len()) * 4 + self.light.len() * 4 + self.blend.len() + self.paints.len()
     }
 
     pub fn u(&self) -> f32 {
@@ -619,12 +620,12 @@ impl Fixed {
         self.solid.iter().map(|d| *d <= 0.0).collect()
     }
 
-    pub(crate) fn whole(&self, x: f32, y: f32) -> f32 {
-        self.coarse(&self.whole, x, y)
+    pub(crate) fn haze(&self, x: f32, y: f32) -> f32 {
+        self.coarse(&self.haze, x, y)
     }
 
     pub(crate) fn hazy(&self, x: f32, y: f32) -> f32 {
-        self.coarse(&self.haze, x, y) * smoothstep(paint::MIST_PURE.0, paint::MIST_PURE.1, self.at(&self.mist, x, y))
+        self.haze(x, y) * smoothstep(paint::MIST_PURE.0, paint::MIST_PURE.1, self.at(&self.mist, x, y))
     }
 
     pub(crate) fn solid(&self, x: f32, y: f32) -> f32 {
@@ -750,9 +751,6 @@ pub fn fixed(input: &Sampled, belonging: &Belonging, materials: &Materials, u: f
     let subject = chamfer(&paint_grid, coarse, far, &|p| inside(p).any(|i| input.saliency[i] >= SALIENT));
     let backdrop: Vec<Vec<f32>> = pooled.iter().map(|c| blurred(c, &paint_grid, BACKDROP * cell / P as f32)).collect();
     let solid = chamfer(&paint_grid, coarse, far, &|p| inside(p).any(|i| input.saliency[i] >= SALIENT && (0..3).map(|k| (lab[i][k] - backdrop[k][p]).powi(2)).sum::<f32>().sqrt() > APART));
-    let seeds = (0..solid.len()).map(|p| if solid[p] <= 0.0 { p } else { NONE }).collect();
-    let joined = flood(&paint_grid, seeds, true, &|_, n, _| subject[n] <= 0.0);
-    let whole = chamfer(&paint_grid, coarse, far, &|p| joined[p] != NONE);
     let luminance = pool(&|i| 0.2126 * input.small[i][0] + 0.7152 * input.small[i][1] + 0.0722 * input.small[i][2]);
     let half = |x0: usize, x1: usize, y0: usize, y1: usize| (y0..y1).map(|y| (x0..x1).map(|x| luminance[y * paint_grid.w + x]).sum::<f32>()).sum::<f32>();
     let (mw, mh) = (paint_grid.w / 2, paint_grid.h / 2);
@@ -818,7 +816,7 @@ pub fn fixed(input: &Sampled, belonging: &Belonging, materials: &Materials, u: f
         let fade = fade + (MIST_GUARD.1 * P as f32 - fade) * misty[i];
         paints[paint::GUARD * plane + i * 4 + 3] = byte(1.0 - smoothstep(clear, clear + fade, solid[i]));
     }
-    Fixed { sky, belong, mist, paints, paint_grid, grid, u, subject, solid, whole, haze, light, blend }
+    Fixed { sky, belong, mist, paints, paint_grid, grid, u, subject, solid, haze, light, blend }
 }
 
 

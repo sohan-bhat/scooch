@@ -70,7 +70,7 @@ impl Live {
 
 fn opening(u: f32) -> f32 {
     let cell = CELL * u;
-    ((1.0 + MIST_LOBE.0) * MIST_LOBES.iter().map(|l| l.2).fold(0.0, f32::max) + MIST_SHIFT + MIST_WAVE.0) * cell + (MIST_OPEN + 1.0) * P as f32
+    ((1.0 + MIST_LOBE.0) * MIST_SPAN.2 * MIST_GROW * MIST_LOBES.iter().map(|l| l.2).fold(0.0, f32::max) + MIST_SHIFT + MIST_WAVE.0) * cell + (MIST_OPEN + 1.0) * P as f32
 }
 
 fn holds_of(icons: &[Icon], grid: &Grid, u: f32) -> Spots {
