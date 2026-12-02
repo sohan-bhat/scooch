@@ -1029,7 +1029,6 @@ impl Daemon {
     }
 
     fn tick_once(&self) -> Report {
-        self.drops.store(self.desktop.drops(), std::sync::atomic::Ordering::SeqCst);
         let handed = self.handed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
         let before = self.store.read();
         *self.ledger.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Ledger { expected: before.clone(), external: false };
@@ -1057,6 +1056,7 @@ impl Daemon {
                 Some((_, snapshot)) => Ok(snapshot),
                 None => self.desktop.snapshot(),
             };
+            self.drops.store(self.desktop.drops(), std::sync::atomic::Ordering::SeqCst);
             lap("snapshot");
             let mut moved = false;
             if let Ok(snapshot) = &snapshot {
