@@ -4179,12 +4179,6 @@ mod probe {
     }
 
     fn watch_drag(p: &mut Probe, display: u32, screen: &Screen, from: (f32, f32), to: (f32, f32), masks: &[Vec<(usize, usize)>]) -> Option<Dragged> {
-        let baseline = grab(display)?;
-        let old = platform::current().ok().and_then(|desktop| desktop.wallpaper(screen).ok().flatten());
-        let old_tables = old.as_deref().and_then(|old| tables_of(p, old));
-        let old_still = old.as_deref().and_then(|path| objc2::rc::autoreleasepool(|_| picture::decode(path)).ok()).map(|image| halved(&image));
-        let menu = (30.0 * screen.scale) as usize;
-        let lines = daemon_log(p).lines().count();
         let grow = 6usize;
         let skip = finder::named(&finder::view()).ok().and_then(|items| items.into_iter().map(|(_, rect)| rect).find(|rect| from.0 >= rect.x && from.0 <= rect.x + rect.w && from.1 >= rect.y && from.1 <= rect.y + rect.h)).map(|rect| {
             let pixel = |value: f32, origin: f32| ((value - origin) * screen.scale).max(0.0) as usize;
@@ -4192,7 +4186,17 @@ mod probe {
             let (right, bottom) = (pixel(rect.x + rect.w + to.0 - from.0, screen.frame.x), pixel(rect.y + rect.h + to.1 - from.1, screen.frame.y));
             [left.saturating_sub(grow), top.saturating_sub(grow), right + grow, bottom + grow]
         });
-        drag(from, to);
+        watch_act(p, display, screen, (skip, masks), |_| drag(from, to))
+    }
+
+    fn watch_act(p: &mut Probe, display: u32, screen: &Screen, (skip, masks): (Option<[usize; 4]>, &[Vec<(usize, usize)>]), act: impl FnOnce(&mut Probe)) -> Option<Dragged> {
+        let baseline = grab(display)?;
+        let old = platform::current().ok().and_then(|desktop| desktop.wallpaper(screen).ok().flatten());
+        let old_tables = old.as_deref().and_then(|old| tables_of(p, old));
+        let old_still = old.as_deref().and_then(|path| objc2::rc::autoreleasepool(|_| picture::decode(path)).ok()).map(|image| halved(&image));
+        let menu = (30.0 * screen.scale) as usize;
+        let lines = daemon_log(p).lines().count();
+        act(p);
         let dropped = epoch();
         let started = Instant::now();
         let mut seen = Vec::new();
@@ -4301,7 +4305,8 @@ mod probe {
         let (o, n) = (old_still.as_raw(), new_still.as_raw());
         let apart: Vec<usize> = keep.iter().copied().filter(|index| (0..3).any(|channel| o[index * 3 + channel].abs_diff(n[index * 3 + channel]) > 24)).collect();
         let new_tables = new.as_deref().and_then(|new| tables_of(p, new));
-        let frames: Vec<(f32, RgbImage)> = match (&dragged.old_tables, &new_tables, p.subject.clone()) {
+        let source = state(p)["screens"].as_object().and_then(|screens| screens.values().next().and_then(|entry| entry["source"].as_str().map(PathBuf::from))).or_else(|| p.subject.clone());
+        let frames: Vec<(f32, RgbImage)> = match (&dragged.old_tables, &new_tables, source) {
             (Some(old_tables), Some(new_tables), Some(subject)) => objc2::rc::autoreleasepool(|_| picture::decode(&subject)).ok().map_or(Vec::new(), |image| {
                 let canvas = scooch_core::canvas(&image, (width * 2) as u32, (height * 2) as u32);
                 match (scooch_core::Bundle::tables_from_bytes(old_tables, canvas.clone()), scooch_core::Bundle::tables_from_bytes(new_tables, canvas)) {
@@ -5747,8 +5752,9 @@ mod probe {
             .collect()
     }
 
-    const MEET_DELAYS: [u64; 3] = [0, 250, 500];
-    const WATCHED_MOST: usize = 220;
+    const MEET_DELAYS: [u64; 3] = [0, 150, 300];
+    const WATCHED_MOST: usize = 320;
+    const WATCH_EVERY: Duration = Duration::from_millis(40);
 
     fn glide_ms() -> u64 {
         u64::from(scooch::live::GLIDE_MS)
@@ -5774,9 +5780,11 @@ mod probe {
         let mut seen = Vec::new();
         let mut last = (0usize, Instant::now());
         while started.elapsed() < Duration::from_millis(glide_ms() * 2 + 8000) && seen.len() < WATCHED_MOST {
+            let began = Instant::now();
             if let Some(shot) = grab(display) {
                 seen.push((epoch(), half_shot(&shot)));
             }
+            std::thread::sleep(WATCH_EVERY.saturating_sub(began.elapsed()));
             if seen.len() % 4 != 0 {
                 continue;
             }
@@ -5887,7 +5895,7 @@ mod probe {
                 let at = epoch();
                 let _ = std::thread::Builder::new().name("probe-second-drag".into()).spawn(move || {
                     std::thread::sleep(Duration::from_millis(delay));
-                    drag(b_from, b_to);
+                    quick_drag(b_from, b_to);
                     if let Ok(mut slot) = dropped.lock() {
                         *slot = Some(epoch());
                     }
@@ -5939,9 +5947,23 @@ mod probe {
         Ok(())
     }
 
+    fn grown(p: &Probe, screen: &Screen, dragged: &Dragged, rect: &Rect, adding: bool) -> Option<Vec<usize>> {
+        let new = platform::current().ok().and_then(|desktop| desktop.wallpaper(screen).ok().flatten())?;
+        let new_tables = tables_of(p, &new)?;
+        let source = state(p)["screens"].as_object().and_then(|screens| screens.values().next().and_then(|entry| entry["source"].as_str().map(PathBuf::from)))?;
+        let image = objc2::rc::autoreleasepool(|_| picture::decode(&source)).ok()?;
+        let (width, height) = pixels(screen);
+        let canvas = scooch_core::canvas(&image, width, height);
+        let (a, b) = (scooch_core::Bundle::tables_from_bytes(dragged.old_tables.as_ref()?, canvas.clone()).ok()?, scooch_core::Bundle::tables_from_bytes(&new_tables, canvas).ok()?);
+        let frames: Vec<RgbImage> = [0.0, 0.25, 0.5, 0.75, 1.0].iter().map(|s| halved(&scooch_core::frame(&a, &b, *s))).collect();
+        let size = (frames[0].width() as usize, frames[0].height() as usize);
+        let region = ring_of(&[*rect], screen, size, 70.0);
+        let base = if adding { &frames[0] } else { &frames[4] };
+        Some(frames.iter().map(|frame| region.iter().filter(|index| (0..3).any(|channel| frame.as_raw()[*index * 3 + channel].abs_diff(base.as_raw()[*index * 3 + channel]) > 24)).count()).collect())
+    }
+
     fn appear_check(p: &mut Probe) -> Result<()> {
         let Some((screen, display)) = glide_setup(p, "the new and gone icons")? else { return Ok(()) };
-        let desktop = platform::current()?;
         let name = "scooch-probe-new.txt";
         let path = p.desktop.join(name);
         let _ = fs::remove_file(&path);
@@ -5949,38 +5971,35 @@ mod probe {
         quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
         let mut faults = Vec::new();
         for (label, adding) in [("a new file on the desktop", true), ("the same file deleted", false)] {
-            let before = desktop.wallpaper(&screen).ok().flatten();
-            let old_still = still_of(before.as_deref());
             let rect_before = icon_rect(name);
-            let (at, watched) = watch_moves(p, display, 1, |p| {
+            let file = path.clone();
+            let Some(dragged) = watch_act(p, display, &screen, (None, &[]), |p| {
                 if adding {
-                    if fs::write(&path, b"scooch probe new").is_ok() {
-                        p.made.push(path.clone());
+                    if fs::write(&file, b"scooch probe new").is_ok() {
+                        p.made.push(file.clone());
                     }
                 } else {
-                    let _ = fs::remove_file(&path);
-                    p.made.retain(|made| made != &path);
+                    let _ = fs::remove_file(&file);
+                    p.made.retain(|made| made != &file);
                 }
-                epoch()
-            });
-            let after = desktop.wallpaper(&screen).ok().flatten();
-            let rect = if adding { icon_rect(name) } else { rect_before };
-            let wakes = wakes_in(&watched.log);
-            let said = move_line(&watched.log);
-            let glided = said.as_deref().is_some_and(|line| line.contains(" glide slid"));
-            let changed = before != after;
-            let set = watched.log.iter().find(|line| line.contains(" glide settle ")).and_then(|line| stamp_of(line)).map(|stamp| ((stamp - at) * 1000.0).round());
-            p.line(format!("- {label}: wakes {wakes:?}, a new wallpaper {changed}, set {set:?} ms after the file changed, the icon at {rect:?}, the daemon said {:?}", said.as_deref().map(|line| line.chars().take(220).collect::<String>())));
-            let (Some(rect), Some(old_still), Some(new_still)) = (rect, old_still, still_of(after.as_deref())) else {
-                faults.push(format!("{label} brought no glide to judge, a new wallpaper {changed}, wakes {wakes:?}"));
+            }) else {
+                faults.push(format!("{label} could not be watched, the screen could not be captured"));
                 continue;
             };
-            let size = (old_still.width() as usize, old_still.height() as usize);
-            let region = ring_of(&[rect], &screen, size, 70.0);
-            let grown = rise(&watched.seen, at, &region, (&old_still, &new_still));
-            p.line(format!("  - the bank {} {}", if adding { "grows from nothing," } else { "shrinks away," }, rose(&grown)));
-            if !glided || grown.apart <= 2.0 || !grown.steady || grown.between < 3 || grown.step > 0.5 {
-                faults.push(format!("{label} did not {} over the glide, glided {glided}, {}", if adding { "grow a bank from nothing" } else { "shrink its bank away" }, rose(&grown)));
+            let rect = if adding { icon_rect(name) } else { rect_before };
+            let wakes = wakes_in(&dragged.log);
+            let said = move_line(&dragged.log);
+            let glided = said.as_deref().is_some_and(|line| line.contains(" glide slid"));
+            p.line(format!("- {label}: wakes {wakes:?}, the icon at {rect:?}, first moving frame {:?} ms after the file changed by the daemon's line, the daemon said {:?}", said.as_deref().and_then(|line| number_after(line, ", first moving frame ")), said.as_deref().map(|line| line.chars().take(160).collect::<String>())));
+            let evidence = if adding { "appear" } else { "vanish" };
+            let judged = judge_glide(p, &dragged, &screen, label, Some(evidence), false);
+            let counts = rect.as_ref().and_then(|rect| grown(p, &screen, &dragged, rect, adding));
+            p.line(format!("  - on the CPU frames at progress 0, 0.25, 0.5, 0.75 and 1, pixels within 70 points of the icon that differ from the {} {counts:?}", if adding { "start, so the bank grows from nothing" } else { "end, so the bank shrinks away" }));
+            let growing = counts.as_ref().is_some_and(|counts| counts.first() == Some(&0) && counts.windows(2).all(|pair| pair[1] >= pair[0]) && counts.last().is_some_and(|last| *last > 50));
+            let shrinking = counts.as_ref().is_some_and(|counts| counts.last() == Some(&0) && counts.windows(2).all(|pair| pair[1] <= pair[0]) && counts.first().is_some_and(|first| *first > 50));
+            p.line(format!("  - the captures followed the glide and landed {}, faults {:?}", judged.rest, judged.faults));
+            if !glided || !(if adding { growing } else { shrinking }) || !judged.faults.is_empty() {
+                faults.push(format!("{label} did not {} on screen, glided {glided}, CPU frame counts {counts:?}, capture faults {:?}", if adding { "grow a bank from nothing" } else { "shrink its bank away" }, judged.faults));
             }
             poke(p);
             quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
@@ -5990,6 +6009,20 @@ mod probe {
             p.fail(fault);
         }
         Ok(())
+    }
+
+    fn quick_drag(from: (f32, f32), to: (f32, f32)) {
+        post(5, from);
+        std::thread::sleep(Duration::from_millis(60));
+        post(1, from);
+        std::thread::sleep(Duration::from_millis(160));
+        for step in 1..=8 {
+            let share = step as f32 / 8.0;
+            post(6, (from.0 + (to.0 - from.0) * share, from.1 + (to.1 - from.1) * share));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        post(2, to);
     }
 
     fn menu_spot(p: &mut Probe, item: &str) -> Option<(f32, f32)> {
