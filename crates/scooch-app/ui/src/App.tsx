@@ -181,7 +181,7 @@ export function App({ backend, first, later }: { backend: Backend; first: View |
             </Button>
           )}
         </Bar>
-        <div className={`min-h-0 flex-1 px-[16px] ${blocked ? 'pb-[16px]' : ''}`}>
+        <div className={`min-h-0 flex-1 px-[16px] pt-[4px] ${blocked ? 'pb-[16px]' : 'pb-[4px]'}`}>
           <Desk monitors={view.monitors} system={view.system} empty={view.problem?.kind === 'wallpaper' ? EMPTY[view.problem.what] : undefined}>
             <Status line={words.line} fix={fix} shown={words.shown} />
           </Desk>
