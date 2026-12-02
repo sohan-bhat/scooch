@@ -59,26 +59,43 @@ on run argv
     set scoochApp to first process whose bundle identifier is "me.sohanbhat.scooch.window"
     set frontmost of scoochApp to true
     set everything to entire contents of window 1 of scoochApp
+    set best to missing value
+    set shortest to 0
     repeat with element in everything
       try
         if role of element is in {"AXButton", "AXCheckBox", "AXRadioButton"} then
           set seen to ""
+          set exact to false
           try
-            set seen to seen & (name of element as text)
+            set part to name of element as text
+            set seen to seen & part
+            if part is wanted then set exact to true
           end try
           try
-            set seen to seen & (description of element as text)
+            set part to description of element as text
+            set seen to seen & part
+            if part is wanted then set exact to true
           end try
           try
-            set seen to seen & (title of element as text)
+            set part to title of element as text
+            set seen to seen & part
+            if part is wanted then set exact to true
           end try
-          if seen contains wanted then
+          if exact then
             click element
             return "pressed " & wanted
+          end if
+          if seen contains wanted and (best is missing value or (length of seen) < shortest) then
+            set best to contents of element
+            set shortest to length of seen
           end if
         end if
       end try
     end repeat
+    if best is not missing value then
+      click best
+      return "pressed " & wanted
+    end if
   end tell
   return "no button " & wanted
 end run

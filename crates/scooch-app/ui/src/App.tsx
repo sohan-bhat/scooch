@@ -2,6 +2,7 @@ import { FilmStrip, type Icon, Image, ImageBroken, PaintBucket, Slideshow } from
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Backend } from '~/backend';
 import type { Picture, Problem, SwitchName, Switches as Values, View, WallpaperKind } from '~/backend/types';
+import { Button } from '~/components/ui/button';
 import { copy } from '~/lib/copy';
 import { Desk } from '~/parts/Desk';
 import { Pictures } from '~/parts/Pictures';
@@ -91,10 +92,11 @@ function useView(backend: Backend, first: View | null, later: Promise<View | nul
   return { view, known: base?.current ?? null, refresh, set, use };
 }
 
-function Header({ system, children }: { system?: View['system']; children?: ReactNode }) {
+function Bar({ system, children }: { system?: View['system']; children?: ReactNode }) {
+  const lights = system ? system === 'macos' : /Macintosh/.test(navigator.userAgent);
   return (
-    <header data-tauri-drag-region className={`flex min-h-[64px] flex-wrap items-center justify-between gap-x-[24px] gap-y-[8px] px-[24px] py-[10px] cramped:min-h-[56px] cramped:px-[16px] cramped:py-[8px] ${system === 'macos' ? 'pl-[96px] cramped:pl-[88px]' : ''}`}>
-      <h1 data-tauri-drag-region className="wordmark m-0 text-[1.625rem] text-paper cramped:text-[1.375rem]">
+    <header data-tauri-drag-region className={`flex min-h-[44px] shrink-0 items-center justify-between gap-[12px] py-[8px] pr-[16px] ${lights ? 'pl-[84px]' : 'pl-[16px]'}`}>
+      <h1 data-tauri-drag-region className="wordmark m-0 translate-y-px text-[1.0625rem] text-paper">
         {copy.name}
       </h1>
       {children}
@@ -143,8 +145,8 @@ export function App({ backend, first, later }: { backend: Backend; first: View |
 
   if (!view) {
     return (
-      <main className="grid h-full grid-rows-[auto_minmax(0,1fr)] bg-room">
-        <Header />
+      <main className="flex h-full flex-col bg-room">
+        <Bar />
       </main>
     );
   }
@@ -160,28 +162,37 @@ export function App({ backend, first, later }: { backend: Backend; first: View |
   const busy = view.phase === 'starting' || view.phase === 'stopping';
   const label = view.phase === 'starting' ? copy.pill.starting : view.phase === 'stopping' ? copy.pill.stopping : on ? copy.pill.off : copy.pill.on;
   const cannotTurnOn = view.problem?.kind === 'admin' && !on;
-  const toggle: Act | null = blocked || cannotTurnOn ? null : { label, busy, run: () => (on ? backend.turnOff() : backend.turnOn()) };
+  const standing: Act | null = blocked || cannotTurnOn ? null : { label, busy, run: () => (on ? backend.turnOff() : backend.turnOn()) };
   const again = (command: 'turn-on' | 'turn-off'): Act | null => {
     if (command === 'turn-on' && cannotTurnOn) return null;
     const named = view.phase === 'starting' ? copy.pill.starting : view.phase === 'stopping' ? copy.pill.stopping : command === 'turn-off' ? copy.pill.off : copy.pill.on;
     return { label: named, busy, run: () => (command === 'turn-off' ? backend.turnOff() : backend.turnOn()) };
   };
-  const { pill, quiet } = choose<Act>(view.failedWith, words.fix, toggle, again);
+  const { toggle, fix } = choose<Act>(view.failedWith, words.fix, standing, again);
+  const lit = view.phase === 'off' && !fix;
 
   return (
     <>
-      <main className="grid h-full grid-cols-[minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)_auto_minmax(0,auto)] bg-room" data-system={view.system}>
-        <Header system={view.system}>{!blocked && <Switches values={view.switches} onChange={set} />}</Header>
-        <div className="min-h-0 px-[40px] py-[12px] cramped:px-[24px] cramped:py-[8px]">
-          <Desk monitors={view.monitors} system={view.system} empty={view.problem?.kind === 'wallpaper' ? EMPTY[view.problem.what] : undefined} />
+      <main className="flex h-full flex-col bg-room" data-system={view.system}>
+        <Bar system={view.system}>
+          {toggle && (
+            <Button variant={lit ? 'pill' : 'quiet'} onClick={toggle.busy ? undefined : toggle.run} aria-disabled={toggle.busy || undefined} className="min-w-[6rem]">
+              {toggle.label}
+            </Button>
+          )}
+        </Bar>
+        <div className={`min-h-0 flex-1 px-[16px] pt-[4px] ${blocked ? 'pb-[16px]' : 'pb-[4px]'}`}>
+          <Desk monitors={view.monitors} system={view.system} empty={view.problem?.kind === 'wallpaper' ? EMPTY[view.problem.what] : undefined}>
+            <Status line={words.line} fix={fix} shown={words.shown} />
+          </Desk>
         </div>
-        <Status line={words.line} pill={pill} quiet={quiet} />
         {!blocked && <Pictures pictures={pictures} current={view.current} onUse={use} onPick={pick} />}
+        {!blocked && <Switches values={view.switches} onChange={set} />}
       </main>
       {dropping && (
-        <div className="fixed inset-0 z-10 grid place-items-center bg-room/90 p-4">
-          <div className="grid size-full place-items-center rounded-panel border-2 border-dashed border-paper/35">
-            <p className="m-0 text-[2rem] font-semibold tracking-[-0.02em] text-paper">{copy.pictures.drop}</p>
+        <div className="fixed inset-0 z-10 bg-room/92 p-[8px]">
+          <div className="grid size-full place-items-center rounded-[14px] border-[1.5px] border-dashed border-paper/35">
+            <p className="m-0 text-[1.0625rem] font-semibold text-paper">{copy.pictures.drop}</p>
           </div>
         </div>
       )}

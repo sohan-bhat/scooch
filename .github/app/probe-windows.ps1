@@ -564,9 +564,9 @@ Line '### Large text'
 foreach ($scale in 150, 200) {
     Set-ItemProperty -Path $access -Name TextScaleFactor -Value $scale -Type DWord
     [Desk]::Announce('WindowMetrics')
-    $edgeX = [int]$box.Width - 900
-    $edgeY = [int]$box.Height - 620
-    foreach ($size in @(@((640 + $edgeX), (480 + $edgeY), 'smallest'), @([int]$box.Width, [int]$box.Height, 'default'))) {
+    $edgeX = [int]$box.Width - 480
+    $edgeY = [int]$box.Height - 470
+    foreach ($size in @(@((420 + $edgeX), (420 + $edgeY), 'smallest'), @([int]$box.Width, [int]$box.Height, 'default'))) {
         [Desk]::SetWindowPos($handle, [IntPtr]::Zero, [int]$box.X, [int]$box.Y, $size[0], $size[1], 0x0014) | Out-Null
         Refocus
         Shot "text-$scale-$($size[2])"
@@ -583,14 +583,14 @@ Start-Sleep -Seconds 2
 Line ''
 Line '### Switches, off and removal'
 $glideBefore = (Read-Shared "$data\state.json") -match '"glide": true'
-Line "- $(Press 'Slide' 1)"
+Line "- $(Press 'Slide' 4)"
 Start-Sleep -Seconds 2
 $glideAfter = (Read-Shared "$data\state.json") -match '"glide": true'
 Line "- Slide was on $glideBefore and after one press is on $glideAfter"
 Expect "one press of Slide flipped it" ($glideBefore -ne $glideAfter)
 Shot 'slide'
 
-Line "- $(Press 'Turn off' 4)"
+Line "- $(Press 'Turn off' 1)"
 $off = Wait-For 30 { -not (State-On) }
 Line "- off after $off s"
 Expect "Turn off turned Scooch off" ($off -ge 0)
