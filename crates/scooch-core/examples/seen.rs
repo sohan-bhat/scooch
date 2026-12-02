@@ -189,7 +189,7 @@ fn shot(photo: &RgbImage, analysis: &Analysis, scene: &Scene, session: &mut Sess
                     }
                     let apart = (lightness(&still.get_pixel(x, y).0) - lightness(&plain.get_pixel(x, y).0)).abs() >= APART;
                     let cell = (y as usize / LOOK) * gw + x as usize / LOOK;
-                    if d > 0.0 && layers.scenery.get_pixel(x, y).0[3] >= 128 && regions.get(cell).is_some_and(|c| c[3] >= 128) {
+                    if d > 0.0 && layers.scenery.get_pixel(x, y).0[3] >= 128 && regions.get(cell).is_some_and(|c| c[3] >= 128) && bundle.look.get(cell * 4).is_some_and(|k| *k >= 128) {
                         let (g, b) = (oklab(&plain.get_pixel(x, y).0), oklab(&still.get_pixel(x, y).0));
                         under = [under[0] + g[1] as f64, under[1] + g[2] as f64];
                         over = [over[0] + b[1] as f64, over[1] + b[2] as f64];
@@ -221,12 +221,12 @@ fn shot(photo: &RgbImage, analysis: &Analysis, scene: &Scene, session: &mut Sess
             let cell = (cy as usize / LOOK) * gw + cx as usize / LOOK;
             let kind = if layers.scenery.get_pixel(cx, cy).0[3] == 0 {
                 "none"
+            } else if bundle.look.get(cell * 4).is_none_or(|k| *k < 128) {
+                "sand"
             } else if regions.get(cell).is_some_and(|c| c[3] >= 128) {
                 "mist"
-            } else if bundle.look.get(cell * 4).is_some_and(|k| *k >= 128) {
-                "cloud"
             } else {
-                "sand"
+                "cloud"
             };
             let (ground, hue, tint) = if tinted > 0 {
                 let (g, b) = (under.map(|v| v / tinted as f64), over.map(|v| v / tinted as f64));
@@ -364,6 +364,29 @@ fn pick(args: &[String]) {
     std::fs::write(&out, scooch_core::encode_jpeg(&desk::grid(&tiles, 2, 10), 88).expect("jpeg")).expect("save");
 }
 
+fn glide(args: &[String]) {
+    let (picture, out) = (Path::new(&args[0]), Path::new(&args[3]));
+    let photo = scooch_core::open(picture).expect("picture");
+    let analysis = scooch_core::analyze(&photo);
+    let auto = Options { scenery: Scenery::Auto, ..Options::default() };
+    let mut session = Session::new();
+    let (first, last): (Scene, Scene) = (read_json(Path::new(&args[1])), read_json(Path::new(&args[2])));
+    let mut state = |scene: &Scene| {
+        let placement = session.solve(&photo, &analysis, scene, &auto, None);
+        scooch_core::bundle(&photo, &analysis, &placement, scene, &session.options(&photo, &analysis, scene, &auto))
+    };
+    let (a, b) = (state(&first), state(&last));
+    let tiles: Vec<RgbImage> = [0.0f32, 0.25, 0.5, 0.75, 1.0]
+        .iter()
+        .map(|s| {
+            let mut frame = scooch_core::frame(&a, &b, *s);
+            desk::draw_icons(&mut frame, if *s < 0.5 { &first.icons } else { &last.icons });
+            imageops::resize(&frame, TILE.0, TILE.1, imageops::FilterType::Triangle)
+        })
+        .collect();
+    std::fs::write(out, scooch_core::encode_jpeg(&desk::grid(&tiles, 1, 10), 88).expect("jpeg")).expect("save");
+}
+
 fn desk_picture(args: &[String]) {
     let (picture, scene_path, out) = (Path::new(&args[0]), Path::new(&args[1]), Path::new(&args[2]));
     let photo = scooch_core::open(picture).expect("picture");
@@ -396,6 +419,7 @@ fn main() {
         Some("sheets") => sheets(&args[1..]),
         Some("desk") => desk_picture(&args[1..]),
         Some("pick") => pick(&args[1..]),
-        _ => eprintln!("seen sweep <out> [scene.json ...] -- <picture folders> | sheets <before> <after> <out> | desk <picture> <scene.json> <out.jpg> | pick <before> <after> <out.jpg> <group/picture:layout ...>"),
+        Some("glide") => glide(&args[1..]),
+        _ => eprintln!("seen sweep <out> [scene.json ...] -- <picture folders> | sheets <before> <after> <out> | desk <picture> <scene.json> <out.jpg> | pick <before> <after> <out.jpg> <group/picture:layout ...> | glide <picture> <from.json> <to.json> <out.jpg>"),
     }
 }
