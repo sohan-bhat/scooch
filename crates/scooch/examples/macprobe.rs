@@ -997,6 +997,8 @@ mod probe {
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGEventCreateMouseEvent(source: *const c_void, kind: u32, point: Point, button: u32) -> *mut c_void;
+        fn CGEventCreateKeyboardEvent(source: *const c_void, key: u16, down: bool) -> *mut c_void;
+        fn CGEventSetFlags(event: *mut c_void, flags: u64);
         fn CGEventPost(tap: u32, event: *mut c_void);
         fn CGPreflightPostEventAccess() -> bool;
         fn CGPreflightScreenCaptureAccess() -> bool;
@@ -5997,6 +5999,22 @@ mod probe {
     }
 
     const VIEW: &str = "menu bar item \"View\" of menu bar 1";
+    const KEY_ONE: u16 = 18;
+    const OPTION_COMMAND: u64 = 0x80000 | 0x100000;
+
+    fn press(key: u16, flags: u64) {
+        for down in [true, false] {
+            unsafe {
+                let event = CGEventCreateKeyboardEvent(std::ptr::null(), key, down);
+                if !event.is_null() {
+                    CGEventSetFlags(event, flags);
+                    CGEventPost(0, event);
+                    CFRelease(event);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    }
 
     fn menu_click(p: &mut Probe, item: &str) -> bool {
         p.osa(&format!("with timeout of 10 seconds\ntell application \"System Events\" to tell process \"Finder\" to click {item}\nend timeout")).ok()
@@ -6095,6 +6113,16 @@ mod probe {
             missed.push("Clean Up with no mouse");
         }
         scatter(p);
+        let (acted, moved, changed) = path_try(p, &screen, "Clean Up By Name with its shortcut option command 1 on the keyboard", |_| {
+            click(at(0.9, 0.9));
+            std::thread::sleep(Duration::from_millis(500));
+            press(KEY_ONE, OPTION_COMMAND);
+            true
+        });
+        if acted && moved && changed.is_none() {
+            missed.push("Clean Up By with the keyboard");
+        }
+        scatter(p);
         let (acted, moved, changed) = path_try(p, &screen, "Sort By Name chosen with no mouse, as a shortcut does", |p| menu_click(p, &format!("menu item \"Name\" of menu 1 of menu item \"Sort By\" of menu 1 of {VIEW}")));
         if acted && moved && changed.is_none() {
             missed.push("Sort By with no mouse");
@@ -6110,7 +6138,7 @@ mod probe {
         quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
         put_motion_back(p);
         p.line(format!("- ways icons moved that brought no new wallpaper within 8 s {missed:?}"));
-        for way in missed.iter().filter(|way| way.contains("mouse") && !way.contains("no mouse")) {
+        for way in missed.iter().filter(|way| (way.contains("mouse") && !way.contains("no mouse")) || way.contains("keyboard")) {
             p.fail(format!("{way} brought no new wallpaper"));
         }
         Ok(())
