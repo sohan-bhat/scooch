@@ -489,10 +489,10 @@ fn label_grounds(picture: &RgbImage, layer: &scooch_core::RgbaImage, bundle: &sc
         for x in x0..x1 {
             let cell = (y as usize / 4) * gw + x as usize / 4;
             let (cover, kind) = (layer.get_pixel(x, y).0[3], bundle.look[cell * 4]);
-            let [_, _, mist, hazy] = regions.get(cell).copied().unwrap_or([0; 4]);
-            let k = if kind >= 200 && hazy >= 250 && cover >= MIST_COVER {
+            let [_, _, mist, tone] = regions.get(cell).copied().unwrap_or([0; 4]);
+            let k = if kind >= 200 && tone >= 250 && cover >= MIST_COVER {
                 2
-            } else if kind >= 200 && hazy <= 5 && cover >= 230 {
+            } else if kind >= 200 && tone <= 5 && cover >= 230 {
                 0
             } else if kind <= 55 && mist == 0 && cover >= 230 {
                 1
