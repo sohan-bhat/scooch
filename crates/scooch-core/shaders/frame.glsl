@@ -194,6 +194,8 @@ void main() {
         color = vec4(picture, 1.0);
         return;
     }
+    vec4 here_a = layer(0, p, 7);
+    vec4 here_b = layer(1, p, 7);
     float grain = sand_grain(uvec2(p));
     vec4 land = vec4(0.0);
     if (spare > 0.5) {
@@ -201,8 +203,8 @@ void main() {
         Parts b = parts(1, p, d_b, d_b, picture, grain);
         land = mix(under(a.shallow, a.rest), under(b.shallow, b.rest), s);
     } else {
-        float sky_a = textureLod(look_a, quarter(p), 0.0).r * (1.0 - smoothstep(0.5 * reach, reach, d_a));
-        float sky_b = textureLod(look_b, quarter(p), 0.0).r * (1.0 - smoothstep(0.5 * reach, reach, d_b));
+        float sky_a = textureLod(look_a, quarter(p), 0.0).r * (1.0 - smoothstep(0.5 * reach, reach, d_a)) * (1.0 - here_a.r);
+        float sky_b = textureLod(look_b, quarter(p), 0.0).r * (1.0 - smoothstep(0.5 * reach, reach, d_b)) * (1.0 - here_b.r);
         float tide = 1.0 - max(sky_a, sky_b);
         vec4 faded = vec4(0.0);
         if (tide < 1.0) {
@@ -212,8 +214,9 @@ void main() {
         }
         vec4 moved = vec4(0.0);
         if (tide > 0.0) {
-            float ta = d_a + s * grain_scale;
-            float tb = d_b + (1.0 - s) * grain_scale;
+            float rise = 1.0 + 1.0 * max(here_a.r, here_b.r);
+            float ta = d_a + grain_scale * pow(s, rise);
+            float tb = d_b + grain_scale * pow(1.0 - s, rise);
             float bump = 4.0 * s * (1.0 - s);
             float both = max(d_a, d_b);
             float near = min(ta, tb);
@@ -233,8 +236,8 @@ void main() {
         }
         land = mix(faded, moved, clamp(tide, 0.0, 1.0));
     }
-    float guard_a = layer(0, follow(0, pixel, from_a, uv, p), 7).a;
-    float guard_b = layer(1, follow(1, pixel, from_b, uv, p), 7).a;
+    float guard_a = layer(0, follow(0, pixel, from_a, uv, p), 7).a * (1.0 - here_a.g);
+    float guard_b = layer(1, follow(1, pixel, from_b, uv, p), 7).a * (1.0 - here_b.g);
     float block = max(guard_a * min(4.0 * (1.0 - s), 1.0), guard_b * min(4.0 * s, 1.0));
     land = land * (1.0 - block);
     color = vec4(over_picture(picture, land), 1.0);

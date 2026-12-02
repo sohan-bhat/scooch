@@ -133,7 +133,7 @@ pub fn tones(local: [f32; 3], sand: [f32; 3], mottle: f32, mist: Mist) -> Tones 
             to_linear(blend(tint(SHADED.0, SHADED.1), body)),
             to_linear(blend(bright, rim)),
             to_linear(blend(tint(UNDERSIDE.0, UNDERSIDE.1), under)),
-            [0.0; 3],
+            [haze * smoothstep(MIST_PURE.0, MIST_PURE.1, mist.share), 0.0, 0.0],
         ],
         alphas: [land, 1.0, land, 1.0, cloud, 1.0, 1.0, 0.0],
         haze,

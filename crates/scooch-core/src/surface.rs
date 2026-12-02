@@ -2,7 +2,7 @@ use crate::area::{self, Area};
 use crate::look::*;
 use crate::puffs::*;
 use crate::shape::{self, smoothstep, Grid, Ground};
-use crate::{blur, math, paint};
+use crate::{blur, color, math, paint};
 use rayon::prelude::*;
 
 pub struct Live {
@@ -52,14 +52,14 @@ impl Live {
     }
 
     pub fn guard_into(&self, paints: &mut [u8]) {
-        let at = paint::GUARD * self.guard.len() * 4 + 3;
+        let at = paint::GUARD * self.guard.len() * 4 + 1;
         for (i, g) in self.guard.iter().enumerate() {
             paints[at + i * 4] = *g;
         }
     }
 
     pub fn guard_in(&self, w: usize, a: Area, paints: &mut [u8]) {
-        let at = paint::GUARD * self.guard.len() * 4 + 3;
+        let at = paint::GUARD * self.guard.len() * 4 + 1;
         for y in a[1]..a[3] {
             for x in a[0]..a[2] {
                 paints[at + (y * w + x) * 4] = self.guard[y * w + x];
@@ -93,7 +93,7 @@ fn guard_cell(fixed: &Fixed, puffs: &[[f32; 3]], holds: &Spots, p: usize) -> u8 
             away = away.min(length(x - q[0], y - q[1]) - q[2]);
         }
     }
-    byte(kept as f32 / 255.0 * smoothstep(reach, reach + P as f32, away))
+    color::encode(color::encode_table(), 1.0 - smoothstep(reach, reach + P as f32, away))
 }
 
 fn guard_areas(fixed: &Fixed, live: &mut Live, areas: &[Area]) -> Vec<Area> {

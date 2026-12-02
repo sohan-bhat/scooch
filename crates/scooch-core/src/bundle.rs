@@ -26,6 +26,7 @@ const GRAIN_DOUBLE: f32 = 0.6;
 const GRAIN_MIX: [u32; 3] = [0x8da6_b343, 0xd816_3841, 0x5bd1_e995];
 const GRAIN_SHIFT: [u32; 3] = [13, 15, 8];
 const GLIDE_REACH: f32 = 1.8;
+const GLIDE_MIST: f32 = 1.0;
 const LABEL_DEEPEN: f32 = 0.0;
 const LABEL_CAP: f32 = 0.373;
 const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
@@ -1006,6 +1007,8 @@ fn finish_with(a: &Bundle, b: &Bundle, s: f32, mut picture: RgbImage, scope: Opt
                 let tints = &tint_lines[k];
                 pieces(&shares[k].1.constants, &planes[k].ramps, (d, own), lerp4(&look_lines[k], column), |layer| lerp4(&tints[layer], tint_column), here, grain)
             };
+            let guard_layer = |k: usize| lerp4(&tint_lines[k][GUARD], tint_column);
+            let mist = |k: usize| guard_layer(k)[0];
             let faded = || {
                 let mut sum = Paint::default();
                 for (k, (share, _)) in shares.iter().enumerate() {
@@ -1017,7 +1020,9 @@ fn finish_with(a: &Bundle, b: &Bundle, s: f32, mut picture: RgbImage, scope: Opt
             };
             let moved = || {
                 let (da, db) = (ds[0], ds[1]);
-                let (ta, tb) = (da + s * c.grain_scale, db + (1.0 - s) * c.grain_scale);
+                let rise = 1.0 + GLIDE_MIST * mist(0).max(mist(1));
+                let lift = |t: f32| if rise > 1.0 { c.grain_scale * math::powf(t, rise) } else { t * c.grain_scale };
+                let (ta, tb) = (da + lift(s), db + lift(1.0 - s));
                 let bump = 4.0 * s * (1.0 - s);
                 let (shared, near, most) = (da.max(db), ta.min(tb), c.shadow[0] * bump * bump);
                 let felt = near > shared && near.min(shared + most) > GLIDE_FELT.0 && shared < GLIDE_FELT.1;
@@ -1030,7 +1035,7 @@ fn finish_with(a: &Bundle, b: &Bundle, s: f32, mut picture: RgbImage, scope: Opt
                 let ((sa, ra), (sb, rb)) = (part(0, d, da), part(1, d, db));
                 under((sa.scaled(1.0 - s).plus(sb.scaled(s)), ra.scaled(1.0 - w).plus(rb.scaled(w))))
             };
-            let sky = |k: usize| lerp4(&look_lines[k], column)[0] * (1.0 - smoothstep(0.5 * c.reach, c.reach, ds[k]));
+            let sky = |k: usize| lerp4(&look_lines[k], column)[0] * (1.0 - smoothstep(0.5 * c.reach, c.reach, ds[k])) * (1.0 - mist(k));
             let tide = if planes.len() == 1 || glide == Glide::Dissolve { 0.0 } else { 1.0 - sky(0).max(sky(1)) };
             let total = if planes.len() == 1 {
                 under(part(0, ds[0], ds[0]))
@@ -1041,9 +1046,13 @@ fn finish_with(a: &Bundle, b: &Bundle, s: f32, mut picture: RgbImage, scope: Opt
             } else {
                 faded().toward(moved(), tide)
             };
-            let guard = |k: usize| match &held {
-                Some(held) => guarded(&planes[k].paints[GUARD], paint_grid.w, &held[k].0[x], &held[k].1[y]),
-                None => lerp4(&tint_lines[k][GUARD], tint_column)[3],
+            let guard = |k: usize| {
+                let open = guard_layer(k);
+                let kept = match &held {
+                    Some(held) => guarded(&planes[k].paints[GUARD], paint_grid.w, &held[k].0[x], &held[k].1[y]),
+                    None => open[3],
+                };
+                kept * (1.0 - open[1])
             };
             let block = if planes.len() == 1 { guard(0) } else { (guard(0) * (GLIDE_EDGE * (1.0 - s)).min(1.0)).max(guard(1) * (GLIDE_EDGE * s).min(1.0)) };
             let total = total.scaled(1.0 - block);
@@ -1087,10 +1096,16 @@ mod tests {
         let edge = format!("min({:?} * ", GLIDE_EDGE);
         assert_eq!((wgsl.matches(edge.as_str()).count(), glsl.matches(edge.as_str()).count()), (4, 4), "{edge}");
         let guard = format!(", {GUARD})");
-        assert_eq!((wgsl.matches(guard.as_str()).count(), glsl.matches(guard.as_str()).count()), (2, 2), "{guard}");
+        assert_eq!((wgsl.matches(guard.as_str()).count(), glsl.matches(guard.as_str()).count()), (4, 4), "{guard}");
+        for (k, w, g) in [("a", "paints_a", 0), ("b", "paints_b", 1)] {
+            let (shaded, flat) = (format!("let here_{k} = layer({w}, p, {GUARD});"), format!("vec4 here_{k} = layer({g}, p, {GUARD});"));
+            assert_eq!((wgsl.matches(shaded.as_str()).count(), glsl.matches(flat.as_str()).count()), (1, 1), "{shaded} {flat}");
+        }
+        let rise = format!("rise = 1.0 + {GLIDE_MIST:?} * max(here_a.r, here_b.r);");
+        assert_eq!((wgsl.matches(rise.as_str()).count(), glsl.matches(rise.as_str()).count()), (1, 1), "{rise}");
         let guards = [
-            (format!("let guard_a = layer(paints_a, follow(map_a, pixel, from_a, uv, p), {GUARD}).a;"), format!("float guard_a = layer(0, follow(0, pixel, from_a, uv, p), {GUARD}).a;")),
-            (format!("let guard_b = layer(paints_b, follow(map_b, pixel, from_b, uv, p), {GUARD}).a;"), format!("float guard_b = layer(1, follow(1, pixel, from_b, uv, p), {GUARD}).a;")),
+            (format!("let guard_a = layer(paints_a, follow(map_a, pixel, from_a, uv, p), {GUARD}).a * (1.0 - here_a.g);"), format!("float guard_a = layer(0, follow(0, pixel, from_a, uv, p), {GUARD}).a * (1.0 - here_a.g);")),
+            (format!("let guard_b = layer(paints_b, follow(map_b, pixel, from_b, uv, p), {GUARD}).a * (1.0 - here_b.g);"), format!("float guard_b = layer(1, follow(1, pixel, from_b, uv, p), {GUARD}).a * (1.0 - here_b.g);")),
             (
                 format!("let block = max(guard_a * min({GLIDE_EDGE:?} * (1.0 - frame.s), 1.0), guard_b * min({GLIDE_EDGE:?} * frame.s, 1.0));"),
                 format!("float block = max(guard_a * min({GLIDE_EDGE:?} * (1.0 - s), 1.0), guard_b * min({GLIDE_EDGE:?} * s, 1.0));"),
