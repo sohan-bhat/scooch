@@ -108,8 +108,11 @@ export const scenarios: Record<string, Scenario> = {
   'mac-move': { desk: mac, phase: 'off', problem: { kind: 'move' } },
   'mac-slideshow': { desk: mac, problem: { kind: 'wallpaper', what: 'slideshow' }, blank: true },
   'mac-moving': { desk: mac, problem: { kind: 'wallpaper', what: 'moving' }, blank: true },
+  'mac-moving-off': { desk: mac, phase: 'off', problem: { kind: 'wallpaper', what: 'moving' }, blank: true },
   'mac-stopped': { desk: mac, problem: { kind: 'stopped' } },
   'mac-other': { desk: mac, problem: { kind: 'other' } },
+  'mac-use-failed': { desk: mac, failure: 'use' },
+  'mac-off-failed': { desk: mac, failure: 'held', failedWith: 'turn-off' },
   'mac-large-text': { desk: mac, textScale: 1.3 },
   'win-on': { desk: windows },
   'win-off': { desk: windows, phase: 'off' },
@@ -128,6 +131,7 @@ export const scenarios: Record<string, Scenario> = {
   'linux-unknown': { desk: gnome, phase: 'off', problem: { kind: 'unknown', desktop: 'Budgie' }, none: true },
   'xfce-on': { desk: xfce, xfce: true },
   'xfce-off': { desk: xfce, xfce: true, phase: 'off' },
+  'xfce-text-200': { desk: xfce, xfce: true, textScale: 2 },
   'no-screen': { desk: mac, problem: { kind: 'screen' }, none: true },
 };
 
