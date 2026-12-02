@@ -29,7 +29,7 @@ static PRESSED: AtomicU64 = AtomicU64::new(0);
 
 const KEY_DOWN: u32 = 10;
 const KEYS_EVERY: Duration = Duration::from_secs(1);
-const KEYS_QUIET: Duration = Duration::from_millis(500);
+const KEYS_QUIET: Duration = Duration::from_millis(200);
 const KEYS_WINDOW: Duration = Duration::from_secs(5);
 
 struct Keys {
