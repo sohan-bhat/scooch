@@ -197,7 +197,7 @@ xdotool windowactivate --sync "$(window)" >/dev/null 2>&1
 sleep 3
 line "- wallpaper while on $(wallpaper)"
 
-press_pill Tab Tab Tab Tab Return
+press_pill Tab Return
 if took=$(wait_for 30 state_off); then line "- the keyboard turned Scooch off after $took s"; else line "- still on after the key presses"; fi
 expect "the keyboard turned Scooch off" state_off
 sleep 3
@@ -226,12 +226,12 @@ clean env NO_AT_BRIDGE=0 scooch-app >"$out/app-text.log" 2>&1 &
 wait_for 40 has_window >/dev/null
 sleep 3
 controls="Slide,Clouds,Flip,Quick drop,Turn off,Turn on,Start again,Pick a file"
-height_of() { sed -n 's/.*, status line \([0-9]*\) high,.*/\1/p' <<<"$1"; }
+height_of() { sed -n 's/.*, the on and off control \([0-9]*\) high,.*/\1/p' <<<"$1"; }
 grew() { [ "${base:-0}" -gt 0 ] && [ "${grown:-0}" -gt "$((base * 5 / 4))" ]; }
 base=""
 for scale in 1.0 1.5 2.0; do
   gsettings set org.gnome.desktop.interface text-scaling-factor "$scale"
-  for size in "640 480 smallest" "900 620 default"; do
+  for size in "420 420 smallest" "480 470 default"; do
     set -- $size
     xdotool windowsize "$(window)" "$1" "$2" >/dev/null 2>&1
     xdotool windowminimize "$(window)" >/dev/null 2>&1
@@ -248,8 +248,8 @@ for scale in 1.0 1.5 2.0; do
     expect "every control is whole inside the window at text $scale, $3 size" grep -q "every control whole inside the window True, found [5-9]" <<<"$said"
     if [ "$3" = default ]; then
       grown=$(height_of "$said")
-      line "- the status line stands ${base:-unread} high at text 1.0 and ${grown:-unread} at $scale"
-      expect "the text scale $scale reached the window, the status line grew taller" grew
+      line "- the on and off control stands ${base:-unread} high at text 1.0 and ${grown:-unread} at $scale"
+      expect "the text scale $scale reached the window, the on and off control grew taller" grew
     fi
   done
 done
@@ -481,7 +481,7 @@ clean "$appimage" >>"$out/appimage.log" 2>&1 &
 wait_for 40 has_window >/dev/null
 sleep 3
 shot appimage-off
-press_pill Tab Tab Tab Tab Return
+press_pill Tab Return
 if took=$(wait_for 30 state_on); then line "- the keyboard turned Scooch on after $took s"; else line "- not on after the key presses"; fi
 expect "the keyboard turned Scooch on from the AppImage" state_on
 wait_for 30 rendered >/dev/null
@@ -609,7 +609,7 @@ chmod +x "$other"
 clean "$other" >"$out/appimage-other.log" 2>&1 &
 wait_for 40 has_window >/dev/null
 sleep 3
-press_pill Tab Tab Tab Tab Return
+press_pill Tab Return
 if took=$(wait_for 30 state_on); then line "- turned on after $took s"; else line "- not on within 30 s"; fi
 sleep 4
 line "- ~/.local/bin/scooch kept its bytes $([ "$(sha256sum "$HOME/.local/bin/scooch" | cut -d' ' -f1)" = "$mine" ] && echo yes || echo no), it says $("$HOME/.local/bin/scooch" 2>&1)"

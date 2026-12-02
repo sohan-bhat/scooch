@@ -89,20 +89,16 @@
   },
   "switch": {
     "glide": {
-      "label": "Slide",
-      "tip": "The picture slides into place."
+      "label": "Slide"
     },
     "scenery": {
-      "label": "Clouds",
-      "tip": "Clouds and islands around your icons."
+      "label": "Clouds"
     },
     "flip": {
-      "label": "Flip",
-      "tip": "The picture may flip to clear your icons."
+      "label": "Flip"
     },
     "predict": {
-      "label": "Quick drop",
-      "tip": "The picture moves sooner after you drop an icon."
+      "label": "Quick drop"
     }
   },
   "failure": {

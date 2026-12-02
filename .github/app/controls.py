@@ -105,8 +105,9 @@ for name in wanted:
     inside = rect.width > 0 and rect.x >= box.x and rect.y >= box.y and rect.x + rect.width <= box.x + box.width and rect.y + rect.height <= box.y + box.height
     inside_all = inside_all and inside
     parts.append("%s %s" % (name, "inside" if inside else "cut"))
-status = found.pop("status", None)
-line = status.queryComponent().getExtents(pyatspi.DESKTOP_COORDS).height if status is not None else 0
+found.pop("status", None)
+toggle = found.get("Turn off") or found.get("Turn on")
+high = toggle.queryComponent().getExtents(pyatspi.DESKTOP_COORDS).height if toggle is not None else 0
 shown = len(found)
 whole = inside_all and shown >= needed
-print("- every control whole inside the window %s, found %d of at least %d, status line %d high, %s" % (whole, shown, needed, line, ", ".join(parts)))
+print("- every control whole inside the window %s, found %d of at least %d, the on and off control %d high, %s" % (whole, shown, needed, high, ", ".join(parts)))

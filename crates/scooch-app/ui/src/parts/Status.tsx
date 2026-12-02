@@ -3,9 +3,9 @@ import { Button } from '~/components/ui/button';
 import { copy, fill } from '~/lib/copy';
 
 export type Act = { label: string; run: () => void; busy?: boolean };
-export type Said = { line: string; fix: Act | null };
+export type Said = { line: string; fix: Act | null; shown: boolean };
 
-export function problemLine(problem: Problem, act: (problem: Problem) => void, pick: () => void): Said {
+export function problemLine(problem: Problem, act: (problem: Problem) => void, pick: () => void): Omit<Said, 'shown'> {
   const fix = (label: string) => ({ label, run: () => act(problem) });
   switch (problem.kind) {
     case 'automation':
@@ -45,41 +45,35 @@ function onLine(view: View) {
 }
 
 export function said(view: View, act: (problem: Problem) => void, pick: () => void, flip: () => void): Said {
+  const rest = (line: string): Said => ({ line, fix: null, shown: false });
   const failure = view.failure ? (copy.failure as Record<string, string>)[view.failure] ?? copy.failure.other : null;
   if (view.problem) {
     const problem = problemLine(view.problem, act, pick);
-    return failure ? { line: failure, fix: problem.fix } : problem;
+    return { line: failure ?? problem.line, fix: problem.fix, shown: true };
   }
-  if (failure) return { line: failure, fix: null };
-  if (view.phase === 'starting') return { line: copy.status.starting, fix: null };
-  if (view.phase === 'stopping') return { line: copy.status.stopping, fix: null };
+  if (failure) return { line: failure, fix: null, shown: true };
+  if (view.phase === 'starting') return rest(copy.status.starting);
+  if (view.phase === 'stopping') return rest(copy.status.stopping);
   if (view.phase === 'off') {
-    if (view.pending === 1) return { line: copy.status.pending.one, fix: null };
-    if (view.pending > 1) return { line: fill(copy.status.pending.many, { n: view.pending }), fix: null };
-    return { line: copy.status.off, fix: null };
+    if (view.pending === 1) return rest(copy.status.pending.one);
+    if (view.pending > 1) return rest(fill(copy.status.pending.many, { n: view.pending }));
+    return rest(copy.status.off);
   }
-  if (view.flipHelps && view.switches.flip === false) return { line: copy.hint.flip.line, fix: { label: copy.hint.flip.fix, run: flip } };
-  return { line: onLine(view), fix: null };
+  if (view.flipHelps && view.switches.flip === false) return { line: copy.hint.flip.line, fix: { label: copy.hint.flip.fix, run: flip }, shown: true };
+  return rest(onLine(view));
 }
 
-export function Status({ line, pill, quiet }: { line: string; pill: Act | null; quiet: Act | null }) {
+const PLATE = 'flex min-h-[2.75rem] w-full flex-wrap items-center gap-x-[12px] gap-y-[8px] rounded-[10px] bg-room py-[8px] pr-[8px] pl-[12px] shadow-[0_0_0_1px_rgb(243_236_220/0.1),0_6px_20px_rgb(20_17_14/0.4)]';
+
+export function Status({ line, fix, shown }: Said) {
   return (
-    <div className="flex min-h-[64px] flex-wrap items-center gap-x-[16px] gap-y-[8px] px-[24px] py-[8px] cramped:min-h-[56px] cramped:px-[16px]">
-      <p role="status" aria-live="polite" className="m-0 min-w-0 text-[1.125rem] leading-snug font-semibold text-paper cramped:text-base">
+    <div className={shown ? PLATE : 'sr-only'}>
+      <p role="status" aria-live="polite" className="m-0 min-w-0 flex-1 basis-auto text-[0.8125rem] leading-[1.35] font-semibold text-paper">
         {line}
       </p>
-      {quiet && (
-        <Button variant="quiet" size="sm" onClick={quiet.busy ? undefined : quiet.run} aria-disabled={quiet.busy || undefined} className="min-h-[40px] shrink-0 px-[20px] py-[6px] aria-disabled:pointer-events-none cramped:min-h-[36px] cramped:px-[16px] cramped:text-[0.875rem]">
-          {quiet.label}
-        </Button>
-      )}
-      {pill && (
-        <Button
-          onClick={pill.busy ? undefined : pill.run}
-          aria-disabled={pill.busy || undefined}
-          className="ml-auto min-h-[48px] min-w-[136px] px-[24px] py-[8px] aria-disabled:pointer-events-none cramped:min-h-[40px] cramped:min-w-[112px] cramped:px-[20px] cramped:text-[0.9375rem]"
-        >
-          {pill.label}
+      {fix && (
+        <Button onClick={fix.run} className="ml-auto">
+          {fix.label}
         </Button>
       )}
     </div>

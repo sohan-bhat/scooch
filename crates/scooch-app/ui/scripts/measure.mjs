@@ -163,7 +163,7 @@ let browser;
 try {
   server = await serve();
   browser = await webkit.launch({ headless: true, executablePath: process.env.WK || undefined });
-  const fresh = async (viewport = { width: 900, height: 620 }) => {
+  const fresh = async (viewport = { width: 480, height: 470 }) => {
     const context = await browser.newContext({ viewport, deviceScaleFactor: 2, colorScheme: 'dark' });
     await context.addInitScript(probe);
     return context;
@@ -271,8 +271,8 @@ try {
 
   const pictures = {};
   for (const [width, height] of quick ? [] : [
-    [900, 620],
-    [640, 480],
+    [480, 470],
+    [420, 420],
   ]) {
     const context = await fresh({ width, height });
     try {

@@ -4,6 +4,13 @@
 @theme {
   --font-display: "Scooch Wordmark", "Arial Black", sans-serif;
   --font-text: "Scooch Text", "Helvetica Neue", Arial, sans-serif;
+  --animate-tile: tile 180ms var(--ease-out);
+
+  @keyframes tile {
+    from {
+      opacity: 0;
+    }
+  }
 }
 
 @custom-variant hover-fine {
@@ -11,12 +18,6 @@
     &:hover {
       @slot;
     }
-  }
-}
-
-@custom-variant cramped {
-  @media (max-width: 760px), (max-height: 540px) {
-    @slot;
   }
 }
 
@@ -126,6 +127,11 @@
 
   &::-webkit-scrollbar-thumb {
     border-radius: 999px;
+    background: transparent;
+  }
+
+  &:hover::-webkit-scrollbar-thumb,
+  &:focus-within::-webkit-scrollbar-thumb {
     background: var(--color-steel);
   }
 
@@ -145,6 +151,7 @@ html[data-calm] *::before,
 html[data-still] *::after,
 html[data-calm] *::after {
   transition: none !important;
+  animation: none !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -152,6 +159,7 @@ html[data-calm] *::after {
   *::before,
   *::after {
     transition-duration: 0.001ms !important;
+    animation-duration: 0.001ms !important;
     scroll-behavior: auto !important;
   }
 }
