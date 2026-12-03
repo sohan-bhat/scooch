@@ -19,7 +19,7 @@ struct Frame {
     shadow: vec2<f32>,
     rim: vec2<f32>,
     belly: vec2<f32>,
-    unused: vec2<f32>,
+    rise: vec2<f32>,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -56,6 +56,10 @@ fn alone(room: f32) -> f32 {
 
 fn pace(t: f32, room: f32) -> f32 {
     return mix(t, pow(t, frame.grain_scale), alone(room));
+}
+
+fn swell(t: f32, room: f32) -> f32 {
+    return mix(pow(t, 0.7), pow(t, frame.grain_scale), alone(room));
 }
 
 fn puff(map: texture_2d<f32>, p: vec2<f32>, own: f32, turn: f32) -> f32 {
@@ -231,14 +235,28 @@ fn draw(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     if (tide > 0.0) {
         let core_a = d_a + here_a.b * 2.0;
         let core_b = d_b + here_b.b * 2.0;
+        let gains = frame.rise.x > 0.0;
+        let loses = frame.rise.y > 0.0;
         let stay = pace(1.0 - frame.s, d_b - core_a - frame.shadow.x);
         let come = pace(frame.s, d_a - core_b - frame.shadow.x);
         let round_a = puff(field_a, p, d_a, here_a.r * alone(d_b - core_a - frame.shadow.x) * (1.0 - stay) * (1.0 - stay) * clamp(core_a / 0.25, 0.0, 1.0));
         let round_b = puff(field_b, p, d_b, here_b.r * alone(d_a - core_b - frame.shadow.x) * (1.0 - come) * (1.0 - come) * clamp(core_b / 0.25, 0.0, 1.0));
         let lift_a = round_a + core_a - d_a;
         let lift_b = round_b + core_b - d_b;
-        let d = min(mix(min(d_b, lift_a + frame.shadow.x), round_a, stay), mix(min(d_a, lift_b + frame.shadow.x), round_b, come));
-        let own = min(mix(min(d_b, lift_a + frame.ramp_high), round_a, stay), mix(min(d_a, lift_b + frame.ramp_high), round_b, come));
+        var d = min(mix(min(d_b, lift_a + frame.shadow.x), round_a, stay), mix(min(d_a, lift_b + frame.shadow.x), round_b, come));
+        var own = min(mix(min(d_b, lift_a + frame.ramp_high), round_a, stay), mix(min(d_a, lift_b + frame.ramp_high), round_b, come));
+        if (gains) {
+            let held_b = select(0.0, d_a - round_b, d_a <= 0.0);
+            let risen = swell(frame.s, d_a - core_b - frame.shadow.x);
+            d = mix(d, min(d_a, mix(round_b + max(frame.rise.x + frame.shadow.x, held_b), round_b, risen)), here_b.r);
+            own = mix(own, min(d_a, mix(round_b + max(frame.rise.x + frame.ramp_high, held_b), round_b, risen)), here_b.r);
+        }
+        if (loses) {
+            let held_a = select(0.0, d_b - round_a, d_b <= 0.0);
+            let sunk = swell(1.0 - frame.s, d_b - core_a - frame.shadow.x);
+            d = mix(d, min(d_b, mix(round_a + max(frame.rise.y + frame.shadow.x, held_a), round_a, sunk)), here_a.r);
+            own = mix(own, min(d_b, mix(round_a + max(frame.rise.y + frame.ramp_high, held_a), round_a, sunk)), here_a.r);
+        }
         let in_a = owns(d_a);
         let in_b = owns(d_b);
         var w = in_b * (1.0 - in_a * (1.0 - frame.s)) + (1.0 - in_a) * (1.0 - in_b) * smoothstep(-frame.grain_floor, frame.grain_floor, d_a - d_b);

@@ -24,6 +24,7 @@ uniform float volume_dark;
 uniform vec2 shadow_at;
 uniform vec2 rim_at;
 uniform vec2 belly_at;
+uniform vec2 rise;
 
 uniform sampler2D canvas;
 uniform sampler2D map_a;
@@ -59,6 +60,10 @@ float alone(float room) {
 
 float pace(float t, float room) {
     return mix(t, pow(t, grain_scale), alone(room));
+}
+
+float swell(float t, float room) {
+    return mix(pow(t, 0.7), pow(t, grain_scale), alone(room));
 }
 
 float deep(int which, vec2 p) {
@@ -238,6 +243,8 @@ void main() {
     if (tide > 0.0) {
         float core_a = d_a + here_a.b * 2.0;
         float core_b = d_b + here_b.b * 2.0;
+        bool gains = rise.x > 0.0;
+        bool loses = rise.y > 0.0;
         float stay = pace(1.0 - s, d_b - core_a - shadow_at.x);
         float come = pace(s, d_a - core_b - shadow_at.x);
         float round_a = puff(0, p, d_a, here_a.r * alone(d_b - core_a - shadow_at.x) * (1.0 - stay) * (1.0 - stay) * clamp(core_a / 0.25, 0.0, 1.0));
@@ -246,6 +253,18 @@ void main() {
         float lift_b = round_b + core_b - d_b;
         float d = min(mix(min(d_b, lift_a + shadow_at.x), round_a, stay), mix(min(d_a, lift_b + shadow_at.x), round_b, come));
         float own = min(mix(min(d_b, lift_a + ramp_high), round_a, stay), mix(min(d_a, lift_b + ramp_high), round_b, come));
+        if (gains) {
+            float held_b = d_a <= 0.0 ? d_a - round_b : 0.0;
+            float risen = swell(s, d_a - core_b - shadow_at.x);
+            d = mix(d, min(d_a, mix(round_b + max(rise.x + shadow_at.x, held_b), round_b, risen)), here_b.r);
+            own = mix(own, min(d_a, mix(round_b + max(rise.x + ramp_high, held_b), round_b, risen)), here_b.r);
+        }
+        if (loses) {
+            float held_a = d_b <= 0.0 ? d_b - round_a : 0.0;
+            float sunk = swell(1.0 - s, d_b - core_a - shadow_at.x);
+            d = mix(d, min(d_b, mix(round_a + max(rise.y + shadow_at.x, held_a), round_a, sunk)), here_a.r);
+            own = mix(own, min(d_b, mix(round_a + max(rise.y + ramp_high, held_a), round_a, sunk)), here_a.r);
+        }
         float in_a = owns(d_a);
         float in_b = owns(d_b);
         float w = in_b * (1.0 - in_a * (1.0 - s)) + (1.0 - in_a) * (1.0 - in_b) * smoothstep(-grain_floor, grain_floor, d_a - d_b);

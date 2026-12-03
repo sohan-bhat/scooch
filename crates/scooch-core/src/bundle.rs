@@ -29,6 +29,8 @@ const GLIDE_RISE: f32 = 0.6;
 const GLIDE_PAST: f32 = 0.08;
 const GLIDE_LONE: f32 = 0.3;
 const GLIDE_ROOM: f32 = 0.0001;
+const GLIDE_SAME: f32 = 0.001;
+const GLIDE_BESIDE: f32 = 0.7;
 const GLIDE_ROUND: (f32, f32, f32, f32) = (0.22, 0.01, 0.2, 0.25);
 const GLIDE_OWNED: (f32, f32) = (1.6, 0.8);
 const GLIDE_NEAR: (f32, f32) = (0.6, 1.2);
@@ -613,6 +615,31 @@ struct Lines {
     tints: Vec<Vec<Vec<[f32; 4]>>>,
 }
 
+pub fn change(a: &[f32], b: &[f32]) -> [f32; 2] {
+    if a.len() != b.len() {
+        return [0.0; 2];
+    }
+    let (mut gained, mut lost, mut new, mut gone) = (false, false, 0.0f32, 0.0f32);
+    for (da, db) in a.iter().zip(b) {
+        gained |= *db < *da - GLIDE_SAME;
+        lost |= *db > *da + GLIDE_SAME;
+        if gained && lost {
+            return [0.0; 2];
+        }
+        if *da > 0.0 {
+            new = new.max(-*db);
+        }
+        if *db > 0.0 {
+            gone = gone.max(-*da);
+        }
+    }
+    match (gained, lost) {
+        (true, false) => [new, 0.0],
+        (false, true) => [0.0, gone],
+        _ => [0.0; 2],
+    }
+}
+
 fn field_at(field: &[f32], grid: &Grid, x: f32, y: f32) -> f32 {
     let probe = |v: f32, n: usize| {
         let g = (v / Q as f32 - 0.5).clamp(0.0, (n - 1) as f32);
@@ -992,6 +1019,8 @@ fn finish_with(a: &Bundle, b: &Bundle, s: f32, mut picture: RgbImage, scope: Opt
     }
     let c = a.constants;
     let fields: Vec<&[f32]> = shares.iter().map(|(_, x)| &x.field[..]).collect();
+    let rise = if fields.len() == 2 { change(fields[0], fields[1]) } else { [0.0; 2] };
+    let (gains, loses) = (rise[0] > 0.0, rise[1] > 0.0);
     let active = dilate(&(0..grid.w * grid.h).map(|cell| fields.iter().any(|f| f[cell] < c.reach)).collect::<Vec<bool>>(), &grid);
     if !active.iter().any(|a| *a) {
         return (picture, layer);
@@ -1079,6 +1108,10 @@ fn finish_with(a: &Bundle, b: &Bundle, s: f32, mut picture: RgbImage, scope: Opt
                 let lone = |near: f32, core: f32| ((near - core - c.shadow[0]) / c.shadow[1].max(GLIDE_ROOM)).clamp(0.0, 1.0);
                 let (lone_a, lone_b) = (lone(db, da + deep_a), lone(da, db + deep_b));
                 let pace = |t: f32, lone: f32| t + (math::powf(t, c.grain_scale) - t) * lone;
+                let swell = |t: f32, lone: f32| {
+                    let beside = math::powf(t, GLIDE_BESIDE);
+                    beside + (math::powf(t, c.grain_scale) - beside) * lone
+                };
                 let (stay, come) = (pace(1.0 - s, lone_a), pace(s, lone_b));
                 let puff = |k: usize, own: f32, core: f32, lone: f32, here: f32| {
                     let turn = mist(k) * lone * (1.0 - here) * (1.0 - here) * (core / GLIDE_ROUND.3).clamp(0.0, 1.0);
@@ -1091,7 +1124,18 @@ fn finish_with(a: &Bundle, b: &Bundle, s: f32, mut picture: RgbImage, scope: Opt
                 let lifted = |past: f32| {
                     let ta = stay * round_a + (1.0 - stay) * db.min(round_a + deep_a + past);
                     let tb = come * round_b + (1.0 - come) * da.min(round_b + deep_b + past);
-                    ta.min(tb)
+                    let both = ta.min(tb);
+                    if gains {
+                        let held = if da <= 0.0 { da - round_b } else { 0.0 };
+                        let risen = da.min(round_b + (1.0 - swell(s, lone_b)) * (rise[0] + past).max(held));
+                        return both + (risen - both) * mist(1);
+                    }
+                    if loses {
+                        let held = if db <= 0.0 { db - round_a } else { 0.0 };
+                        let sunk = db.min(round_a + (1.0 - swell(1.0 - s, lone_a)) * (rise[1] + past).max(held));
+                        return both + (sunk - both) * mist(0);
+                    }
+                    both
                 };
                 let (d, own) = (lifted(c.shadow[0]), lifted(c.ramp_high));
                 let owns = |v: f32| 1.0 - smoothstep(-GLIDE_OWNED.0 * c.grain_floor, -GLIDE_OWNED.1 * c.grain_floor, v);
@@ -1172,6 +1216,11 @@ mod tests {
             ("let guard_b = max(kept_a, kept_b) * (1.0 - here_b.g);".to_string(), "float guard_b = max(kept_a, kept_b) * (1.0 - here_b.g);".to_string()),
             (format!("return clamp(room / max(frame.shadow.y, {GLIDE_ROOM:?}), 0.0, 1.0);"), format!("return clamp(room / max(shadow_at.y, {GLIDE_ROOM:?}), 0.0, 1.0);")),
             ("return mix(t, pow(t, frame.grain_scale), alone(room));".to_string(), "return mix(t, pow(t, grain_scale), alone(room));".to_string()),
+            (format!("return mix(pow(t, {GLIDE_BESIDE:?}), pow(t, frame.grain_scale), alone(room));"), format!("return mix(pow(t, {GLIDE_BESIDE:?}), pow(t, grain_scale), alone(room));")),
+            ("let gains = frame.rise.x > 0.0;".to_string(), "bool gains = rise.x > 0.0;".to_string()),
+            ("let loses = frame.rise.y > 0.0;".to_string(), "bool loses = rise.y > 0.0;".to_string()),
+            ("d = mix(d, min(d_a, mix(round_b + max(frame.rise.x + frame.shadow.x, held_b), round_b, risen)), here_b.r);".to_string(), "d = mix(d, min(d_a, mix(round_b + max(rise.x + shadow_at.x, held_b), round_b, risen)), here_b.r);".to_string()),
+            ("d = mix(d, min(d_b, mix(round_a + max(frame.rise.y + frame.shadow.x, held_a), round_a, sunk)), here_a.r);".to_string(), "d = mix(d, min(d_b, mix(round_a + max(rise.y + shadow_at.x, held_a), round_a, sunk)), here_a.r);".to_string()),
             (format!("if (turn <= {:?} || own > {:?}) {{", GLIDE_ROUND.1, GLIDE_ROUND.2), format!("if (turn <= {:?} || own > {:?}) {{", GLIDE_ROUND.1, GLIDE_ROUND.2)),
             (format!("let reach = {:?} * frame.unit;", GLIDE_ROUND.0), format!("float reach = {:?} * unit;", GLIDE_ROUND.0)),
             (

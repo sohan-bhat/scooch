@@ -32,8 +32,8 @@
 //!
 //! The 28 constants are `size` (2), `grid` (2), `paint` (2), `s`, `unit`, `ramp_low`, `ramp_high`,
 //! `reach`, `grain`, `grain_scale`, `grain_floor`, `grain_lod`, `core_lift`, `core_drop`, `volume_lit`,
-//! `volume_dark`, `spare`, `shadow` (2), `rim` (2), `belly` (2) and `unused` (2). `s` is 0, `spare` and
-//! `unused` are 0, and `grain_lod` is `log2(4 * canvasWidth / width)`. In `frame.glsl` the same values
+//! `volume_dark`, `spare`, `shadow` (2), `rim` (2), `belly` (2) and `rise` (2). `s` is 0, `spare` and
+//! `rise` are 0, and `grain_lod` is `log2(4 * canvasWidth / width)`. In `frame.glsl` the same values
 //! go to the uniforms of the same names, with `paint_grid`, `grain_amount`, `shadow_at`, `rim_at` and
 //! `belly_at` for `paint`, `grain`, `shadow`, `rim` and `belly`.
 //!

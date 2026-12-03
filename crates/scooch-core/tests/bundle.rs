@@ -393,6 +393,7 @@ const EVEN_SCREENS: [(u32, u32); 3] = [(1024, 768), (1920, 1080), (2880, 1800)];
 const EVEN_SHARES: [(f32, f32, f32); 3] = [(0.25, 0.10, 0.45), (0.5, 0.35, 0.70), (0.75, 0.60, 0.92)];
 const EVEN_STEPS: [f32; 9] = [0.05, 0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9, 0.95];
 const EVEN_PHOTOS: [&str; 3] = ["bamboo", "two-swans", "lone-canoe"];
+const MIST_PHOTOS: [&str; 2] = ["bamboo", "two-swans"];
 
 struct Lone {
     photo: &'static Photo,
@@ -451,6 +452,41 @@ fn a_new_bank_grows_evenly_and_a_deleted_bank_shrinks_the_same_way() {
                 let back = EVEN_STEPS.iter().position(|step| (*step - (1.0 - s)).abs() < 1e-6).expect("mirror step");
                 assert!((least..=most).contains(&grown.there[at]), "{name} {w}x{h}: at {s} a new bank is {:.3} there, wanted {least} to {most}", grown.there[at]);
                 assert!((least..=most).contains(&shrunk.left[back]), "{name} {w}x{h}: at {} a deleted bank is {:.3} left, wanted {least} to {most}", 1.0 - s, shrunk.left[back]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_new_mist_bank_beside_its_neighbours_grows_evenly_too() {
+    for name in MIST_PHOTOS {
+        let photo = photos().iter().find(|p| p.name == name).expect("photo");
+        for (w, h) in EVEN_SCREENS {
+            let k = layouts::scale(w, h);
+            let beside = |x: f32, y: f32| Rect { x: w as f32 - (1024.0 - x) * k, y: y * k, w: 104.45 * k, h: 110.0 * k };
+            let probed = vec![beside(906.77, 33.0), beside(906.77, 145.0), beside(818.0, 269.0), beside(818.0, 379.0), beside(818.0, 489.0), beside(458.0, 349.0)];
+            for (label, icons, at) in [("below a column", layouts::mac(w, h, 4), 3), ("between the icons of the probe's runner", probed, 1)] {
+                let with = Scene { width: w, height: h, icons };
+                let icon = with.icons[at];
+                let mut without = with.clone();
+                without.icons.remove(at);
+                let made = states(photo, &[&without, &with]);
+                let area = desk::near(&icon, 1.6 * icon.h, w, h);
+                let (grown, shrunk) = (scooch_core::banks(&made[0], &made[1], area, &EVEN_STEPS), scooch_core::banks(&made[1], &made[0], area, &EVEN_STEPS));
+                let rose = made[0].field.iter().zip(&made[1].field).map(|(before, after)| after - before).fold(f32::MIN, f32::max);
+                println!("{name} {w}x{h} {label}: a joined new bank of {} px there at {EVEN_STEPS:?} {:.3?}, deleted {} px left {:.3?}, the field rose at most {rose:.5} units anywhere", grown.came, grown.there, shrunk.went, shrunk.left);
+                let (gain, loss) = (scooch_core::change(&made[0].field, &made[1].field), scooch_core::change(&made[1].field, &made[0].field));
+                assert!(gain[0] > 0.0 && gain[1] == 0.0 && loss == [0.0, gain[0]], "{name} {w}x{h} {label}: a new icon is not seen as a glide that only gains scenery, {gain:?} and back {loss:?}, the field rose {rose} units somewhere");
+                assert!(grown.came > 400 && shrunk.went.abs_diff(grown.came) * 20 <= grown.came, "{name} {w}x{h} {label}: a new icon brought {} px of bank and deleting the icon took {}", grown.came, shrunk.went);
+                assert!(grown.there[1] > 0.0, "{name} {w}x{h} {label}: a joined new bank shows nothing by 0.1");
+                assert!(grown.there.windows(2).all(|pair| pair[1] >= pair[0]), "{name} {w}x{h} {label}: a joined new bank fell back {:.3?}", grown.there);
+                assert!(shrunk.left.windows(2).all(|pair| pair[1] <= pair[0]), "{name} {w}x{h} {label}: a joined deleted bank came back {:.3?}", shrunk.left);
+                for (s, least, most) in EVEN_SHARES {
+                    let at = EVEN_STEPS.iter().position(|step| *step == s).expect("step");
+                    let back = EVEN_STEPS.iter().position(|step| (*step - (1.0 - s)).abs() < 1e-6).expect("mirror step");
+                    assert!((least..=most).contains(&grown.there[at]), "{name} {w}x{h} {label}: at {s} a joined new bank is {:.3} there, wanted {least} to {most}", grown.there[at]);
+                    assert!((least..=most).contains(&shrunk.left[back]), "{name} {w}x{h} {label}: at {} a joined deleted bank is {:.3} left, wanted {least} to {most}", 1.0 - s, shrunk.left[back]);
+                }
             }
         }
     }

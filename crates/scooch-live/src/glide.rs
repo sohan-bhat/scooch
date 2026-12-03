@@ -170,6 +170,7 @@ struct Shape {
     canvas_width: u32,
     xmap: Vec<f64>,
     ymap: Vec<f64>,
+    field: Arc<Vec<f32>>,
     constants: Constants,
 }
 
@@ -183,6 +184,7 @@ impl Shape {
             canvas_width: bundle.canvas_width,
             xmap: bundle.xmap.clone(),
             ymap: bundle.ymap.clone(),
+            field: Arc::new(bundle.field.clone()),
             constants: bundle.constants,
         }
     }
@@ -562,7 +564,7 @@ impl Gpu {
         }
     }
 
-    fn pair(&self, pipes: &Pipes, picture: &Picture, first: (&Shape, &Tables), second: &Tables, size: (u32, u32)) -> Pair {
+    fn pair(&self, pipes: &Pipes, picture: &Picture, first: (&Shape, &Tables), second: &Tables, size: (u32, u32), rise: [f32; 2]) -> Pair {
         let (shape, a) = first;
         let b = second;
         let c = shape.constants;
@@ -595,8 +597,8 @@ impl Gpu {
             c.rim[1],
             c.belly[0],
             c.belly[1],
-            0.0,
-            0.0,
+            rise[0],
+            rise[1],
         ];
         let uniform = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("frame"), size: 112, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let views = [&picture.view, &a.map, &b.map, &a.field, &b.field, &a.look, &b.look, &a.pad, &b.pad, &a.paints, &b.paints, &a.ramps, &b.ramps];
@@ -630,10 +632,11 @@ impl Gpu {
             return Err("the two tables are for screens of different sizes".into());
         }
         let size = (a.shape.width, a.shape.height);
+        let rise = scooch_core::change(&a.shape.field, &b.shape.field);
         let full = Set {
-            ab: self.pair(pipes, picture, (&a.shape, &a.tables), &b.tables, size),
-            aa: self.pair(pipes, picture, (&a.shape, &a.tables), &a.tables, size),
-            bb: self.pair(pipes, picture, (&b.shape, &b.tables), &b.tables, size),
+            ab: self.pair(pipes, picture, (&a.shape, &a.tables), &b.tables, size, rise),
+            aa: self.pair(pipes, picture, (&a.shape, &a.tables), &a.tables, size, [0.0; 2]),
+            bb: self.pair(pipes, picture, (&b.shape, &b.tables), &b.tables, size, [0.0; 2]),
         };
         Ok(Glide { compatible: a.mirrored == b.mirrored, full, picture: picture.clone(), tables: (a.tables.clone(), b.tables.clone()), shapes: (a.shape.clone(), b.shape.clone()), scaled: Mutex::new(Vec::new()), width: size.0, height: size.1 })
     }
@@ -652,10 +655,11 @@ impl Gpu {
             Tables { map, ..tables.clone() }
         };
         let (first, second) = (shrink(&glide.shapes.0, &glide.tables.0), shrink(&glide.shapes.1, &glide.tables.1));
+        let rise = scooch_core::change(&glide.shapes.0.field, &glide.shapes.1.field);
         let set = Set {
-            ab: self.pair(pipes, &glide.picture, (&glide.shapes.0, &first), &second, size),
-            aa: self.pair(pipes, &glide.picture, (&glide.shapes.0, &first), &first, size),
-            bb: self.pair(pipes, &glide.picture, (&glide.shapes.1, &second), &second, size),
+            ab: self.pair(pipes, &glide.picture, (&glide.shapes.0, &first), &second, size, rise),
+            aa: self.pair(pipes, &glide.picture, (&glide.shapes.0, &first), &first, size, [0.0; 2]),
+            bb: self.pair(pipes, &glide.picture, (&glide.shapes.1, &second), &second, size, [0.0; 2]),
         };
         if let Ok(mut scaled) = glide.scaled.lock() {
             scaled.push((key, set.clone()));

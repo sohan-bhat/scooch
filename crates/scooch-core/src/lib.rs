@@ -30,6 +30,7 @@
 //! | `grain_floor` | the field range over which a glide hands the look from A to B |
 //! | `shadow` (`shadow_at` in GLSL) | how far past its own depth a glide lifts scenery that only one bundle holds, in units, and the room between the scenery of the two bundles, in units, over which the pace goes from `s` to its power |
 //! | `spare` | 0 dissolves sky scenery and shrinks and grows land and mist, which stay inside the two end states, 1 dissolves all of it, kept for comparison |
+//! | `rise` | the two numbers of [`change`], both 0 for a glide that moves scenery |
 //! | `rim`, `belly`, `grain_lod` | unused, kept so the block keeps its layout |
 
 mod analysis;
@@ -238,6 +239,11 @@ pub fn frame_through(a: &Bundle, b: &Bundle, s: f32) -> RgbImage {
 
 #[doc(hidden)]
 pub use bundle::Banks;
+
+/// The `rise` uniform for a glide from the field `a` to the field `b`. The first number is the depth in units of the deepest new scenery when the glide only gains scenery, such as a new icon, and the second the depth of the deepest scenery that leaves when the glide only loses scenery, such as a deleted icon. Both are 0 for every other glide. In a glide that only gains scenery the old scenery stands still and the new scenery rises from its deepest place, whether or not it joins a neighbour, and a glide that only loses scenery runs the other way.
+pub fn change(a: &[f32], b: &[f32]) -> [f32; 2] {
+    bundle::change(a, b)
+}
 
 /// How far the banks inside the pixel box `x0, y0, x1, y1` have come at each eased time in `steps` of a glide from `a` to `b`. Every frame's scenery is laid over the picture as `b` shows it, so a picture that moves in the glide does not count. `came` counts the pixels that solid scenery covers in `b` and less than half covers in `a`, where the colour differs by at least 24 of 255, and `there` is the share of them whose colour has moved at least half way to its last colour. `went` and `left` say the same of the pixels that lose their solid scenery, as the share that has not yet moved half way.
 #[doc(hidden)]
