@@ -11,6 +11,7 @@ const SOFTWARE: [&str; 3] = ["basic render driver", "llvmpipe", "swiftshader"];
 const STRIKES: u32 = 2;
 pub const GLIDE_MS: u32 = 1800;
 pub const FADE_MS: u32 = 450;
+pub const HANDOVER_MS: u32 = 450;
 pub const SETTLE_WAIT: Duration = Duration::from_secs(2);
 const SETTLE_AFTER_GLIDE: Duration = Duration::from_secs(3);
 const UNPRIME_WAIT: Duration = Duration::from_millis(150);
@@ -26,6 +27,15 @@ pub const ON_SCREEN: &str = "from the frame on screen";
 pub const NORMAL: [&str; 7] = ["hidden", "no room", "too large", "helper cold", "helper budget", "system picture", "kept"];
 
 pub type Nudge = Arc<dyn Fn() + Send + Sync>;
+
+pub fn ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        2.0 * t * t
+    } else {
+        1.0 - (2.0 - 2.0 * t).powi(2) / 2.0
+    }
+}
 
 const PARK_WARM: u32 = 1;
 const LAPS_KEPT: usize = 64;

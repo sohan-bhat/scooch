@@ -525,7 +525,7 @@ fn failure(status: i32) -> Result<Option<Retained<NSAppleEventDescriptor>>> {
         NO_SUCH_OBJECT => Ok(None),
         NOT_RUNNING => Err(anyhow!("{FINDER_OFF}")),
         NOT_ALLOWED | WOULD_ASK => Err(anyhow!("{DENIED}")),
-        TIMED_OUT => Err(anyhow!("Finder took over two seconds to list the desktop, so Scooch will try again at the next change.")),
+        TIMED_OUT => Err(anyhow!("{}", crate::platform::FINDER_SLOW)),
         BUILD => Err(anyhow!("Scooch could not build its question for Finder, so run scooch doctor.")),
         other => Err(anyhow!("Finder answered with code {other}, so run scooch doctor to see more.")),
     }
