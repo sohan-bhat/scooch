@@ -219,6 +219,36 @@ fn judge_steps(seen: &[(f64, f64, f32)], hurried: f64) -> Steps {
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn rest_in(text: &str) -> bool {
+    let busy = text.lines().rev().position(|line| line.contains("shown and gliding") || matches!(line.split_whitespace().nth(1), Some("wake" | "snapshot")));
+    let ticked = text.lines().rev().position(|line| line.split_whitespace().nth(1) == Some("tick"));
+    busy.is_none_or(|busy| ticked.is_some_and(|ticked| ticked < busy))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn glide_at(log: &[String], at: f64) -> Option<String> {
+    let stamp = |line: &str| line.split_whitespace().next().and_then(|word| word.parse::<f64>().ok());
+    let ms = |from: f64, to: f64| ((to - from) * 1000.0).round();
+    let mut shown: Option<f64> = None;
+    for line in log {
+        let Some(now) = stamp(line) else { continue };
+        if line.contains("shown and gliding") {
+            shown.get_or_insert(now);
+        } else if line.contains(" glide closed ") {
+            if let Some(from) = shown.take().filter(|from| *from <= at && at < now) {
+                return Some(format!("a glide shown {} ms before the path began and closed {} ms after", ms(from, at), ms(at, now)));
+            }
+        } else if line.split_whitespace().nth(1) == Some("tick") && line.contains("Rendered") {
+            let from = line.split_whitespace().nth(2).and_then(|took| took.parse::<f64>().ok()).map(|took| now - took / 1000.0);
+            if let Some(from) = from.filter(|from| *from <= at && at < now) {
+                return Some(format!("a tick that rendered, begun {} ms before the path began and ended {} ms after", ms(from, at), ms(at, now)));
+            }
+        }
+    }
+    shown.filter(|from| *from <= at).map(|from| format!("a glide shown {} ms before the path began and not closed when the path was judged", ms(from, at)))
+}
+
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Debug, PartialEq)]
 struct Drawn {
     at: f64,
@@ -998,6 +1028,51 @@ mod tests {
         assert_eq!(half(0.4), None, "0.5 over 400 ms failed, where the pace gives 0.51 and the margin 0.1");
         assert_eq!(super::judge_steps(&captured(&[0.47, 0.93], 0.5, None), super::taking_over()).over, None, "the step of run 47119204283 over the 500 ms of two captures a second failed");
         assert_eq!(super::judge_steps(&[], super::CARRIED), super::Steps::default());
+    }
+
+    const SCATTER_OF_RUN_47188491139: [&str; 10] = [
+        "1796330757.585 tick 2277 ms [(\"19A6386A@\", Rendered)] wake 1, prime 5, look 537, state 0, block 0, snapshot 26",
+        "1796330757.609 snapshot icons ec2c92e0ca8d89d9",
+        "1796330757.705 glide open 42 shown and gliding after 27 ms",
+        "1796330757.851 wake wallpaper",
+        "1796330758.945 right mouse down, Finder in front true",
+        "1796330759.880 glide closed 42 300 ms after its wallpaper was set",
+        "1796330759.880 glide slid, on 19A6386A@, times from the drop, helper parked",
+        "1796330759.908 tick 2323 ms [(\"19A6386A@\", Rendered)] wake 2049, prime 0, look 0, state 0, block 0, snapshot 23",
+        "1796330761.917 tick 2007 ms [] wake 2057, prime 0, look 0, state 0, block 0, snapshot 2000, sessions hold 70 MB",
+        "1796330763.802 glide open 43 shown and gliding after 1 ms",
+    ];
+
+    #[test]
+    fn a_path_that_begins_inside_the_glide_or_the_tick_of_the_scatter_before_it_is_found() {
+        let seen = log(&SCATTER_OF_RUN_47188491139);
+        assert_eq!(super::glide_at(&seen, 1796330758.790).as_deref(), Some("a glide shown 1085 ms before the path began and closed 1090 ms after"), "the right click path of run 47188491139 began inside the scatter's glide and passed");
+        assert_eq!(super::glide_at(&seen, 1796330757.650).as_deref(), Some("a tick that rendered, begun 65 ms before the path began and ended 2258 ms after"), "a path begun after the scatter's tick started and before its glide showed passed");
+        assert_eq!(super::glide_at(&seen, 1796330760.500), None, "a path begun after the scatter's tick line, inside a tick with no listing, was held to be inside a glide");
+        assert_eq!(super::glide_at(&seen, 1796330763.000), None, "the path's own glide, shown after the path began, was held against the path");
+        assert_eq!(super::glide_at(&seen, 1796330764.000).as_deref(), Some("a glide shown 198 ms before the path began and not closed when the path was judged"));
+        let idle = log(&["1796330768.753 tick 2617 ms [(\"19A6386A@\", Rendered)] wake 2821", "1796330768.799 tick 45 ms [(\"19A6386A@\", Unchanged)] wake 2268", "1796330770.445 tick 360 ms [(\"19A6386A@\", Unchanged)] wake 0"]);
+        assert_eq!(super::glide_at(&idle, 1796330770.200), None, "a tick that changed nothing was held to be a glide");
+        let handed = log(&["10.000 glide open 9 shown and gliding after 1 ms", "11.000 glide open 9 shown and gliding after 2 ms", "13.200 glide closed 9 300 ms after its wallpaper was set"]);
+        assert_eq!(super::glide_at(&handed, 10.500).as_deref(), Some("a glide shown 500 ms before the path began and closed 2700 ms after"));
+        assert_eq!(super::glide_at(&[], 10.0), None);
+    }
+
+    #[test]
+    fn the_log_is_at_rest_only_once_a_tick_line_follows_the_last_wake_listing_and_glide() {
+        let text = |count: usize| SCATTER_OF_RUN_47188491139[..count].join("\n");
+        assert!(super::rest_in(""));
+        assert!(super::rest_in(&text(1)));
+        assert!(!super::rest_in(&text(2)), "a listing with no tick line after it passed as rest");
+        for count in [3, 4, 7] {
+            assert!(!super::rest_in(&text(count)), "the first {count} lines, with the scatter's glide still on screen, passed as rest");
+        }
+        for count in [8, 9] {
+            assert!(super::rest_in(&text(count)), "the first {count} lines, ending on a tick line, did not pass as rest");
+        }
+        assert!(!super::rest_in(&text(10)), "a glide shown after the last tick line passed as rest");
+        assert!(super::rest_in(&(text(9) + "\n1796330762.100 mouse up, Finder in front false\n1796330762.200 glide drew 42 layer drawables 3 paced by the display's ticks at 33.50 ms")), "lines that start no tick kept the log from rest");
+        assert!(!super::rest_in(&(text(9) + "\n1796330763.314 wake keys")));
     }
 
     #[test]
@@ -6357,19 +6432,21 @@ mod probe {
         seen.iter().filter(|window| window.pid != daemon && (0..20).contains(&window.layer) && window.alpha >= 1.0 && over(window)).map(|window| format!("{} `{}` level {} at {} pid {}{}", window.owner, window.name, window.layer, show(&window.bounds), window.pid, if window.pid == i64::from(std::process::id()) { " which is the probe" } else { "" })).collect()
     }
 
-    fn glide_over(p: &Probe, limit: Duration) -> bool {
-        wait_until(limit, || {
-            let text = daemon_log(p);
-            let gliding = text.lines().rev().position(|line| line.contains("shown and gliding"));
-            let ticked = text.lines().rev().position(|line| line.contains(" tick "));
-            gliding.is_none_or(|gliding| ticked.is_some_and(|ticked| ticked < gliding))
-        })
-        .is_some()
+    fn at_rest(p: &Probe) -> bool {
+        let started = Instant::now();
+        loop {
+            quiet_log(p, Duration::from_millis(800), Duration::from_secs(10));
+            if crate::rest_in(&daemon_log(p)) {
+                return true;
+            }
+            if started.elapsed() >= Duration::from_millis(2 * glide_ms() + 8000) || PAST.load(Ordering::SeqCst) {
+                return false;
+            }
+        }
     }
 
     fn path_try(p: &mut Probe, screen: &Screen, label: &str, act: impl FnOnce(&mut Probe) -> bool) -> (bool, bool, Option<u128>, Option<bool>) {
-        let rested = glide_over(p, Duration::from_millis(glide_ms() + 4000));
-        quiet_log(p, Duration::from_millis(800), Duration::from_secs(10));
+        let rested = at_rest(p);
         let desktop = platform::current().ok();
         let shown = || desktop.as_ref().and_then(|desktop| desktop.wallpaper(screen).ok().flatten());
         let before = shown();
@@ -6392,6 +6469,7 @@ mod probe {
             }
             (looks, covered, windows)
         });
+        let began = epoch();
         let acted = act(p);
         let started = Instant::now();
         let changed = wait_until(Duration::from_secs(8), || shown() != before).map(|_| started.elapsed().as_millis());
@@ -6404,7 +6482,11 @@ mod probe {
         let said = move_line(&log).map(|line| line.split(" glide ").nth(1).unwrap_or(&line).split(", times from the").next().unwrap_or(&line).chars().take(160).collect::<String>());
         stop.store(true, Ordering::SeqCst);
         let (looks, covered, windows) = looking.ok().and_then(|looking| looking.join().ok()).unwrap_or_default();
-        p.line(format!("- {label}: begun with no glide left on screen {rested}, done {acted}, Finder moved icons {moved}, wakes {wakes:?}, new wallpaper after {changed:?} ms, after a longer wait {late:?} ms, the daemon said {said:?}"));
+        let inside = crate::glide_at(&lines_since(p, began - 20.0), began);
+        p.line(format!("- {label}: begun with no glide left on screen {}, the daemon's log at rest before the path {rested}, done {acted}, Finder moved icons {moved}, wakes {wakes:?}, new wallpaper after {changed:?} ms, after a longer wait {late:?} ms, the daemon said {said:?}", inside.is_none()));
+        if let Some(inside) = inside {
+            p.fail(format!("{label} began inside a glide of the scatter before that path, {inside}, so the path was not judged on its own footing"));
+        }
         p.line(format!("  - windows of other apps covered the whole desktop in {covered} of {looks} looks 25 ms apart, those windows {windows:?}"));
         poke(p);
         let slid = said.as_deref().map(|said| said.starts_with("slid"));
@@ -6463,12 +6545,16 @@ mod probe {
         let names = [PROBES[0].0, PROBES[1].0, PROBES[2].0];
         let kept: Vec<Option<(f32, f32)>> = names.iter().map(|name| position(p, name)).collect();
         let scatter = |p: &mut Probe| {
+            at_rest(p);
             let lines = daemon_log(p).lines().count();
             for (index, name) in names.iter().enumerate() {
                 let _ = place(p, name, at(0.31 + 0.13 * index as f32, 0.37 + 0.07 * index as f32));
             }
             poke(p);
-            landed(p, lines);
+            let outcome = |line: &String| line.split_whitespace().nth(1) == Some("tick") && !line.contains("Unchanged") && !line.contains(" ms [] ");
+            if wait_until(Duration::from_millis(glide_ms() + 6000), || new_lines(&daemon_log(p), lines).iter().any(outcome)).is_none() {
+                p.line(format!("  - the scatter before the next path brought no tick with a new picture within {} ms", glide_ms() + 6000));
+            }
         };
         let (mut missed, mut plain) = (Vec::new(), Vec::new());
         scatter(p);
@@ -6485,6 +6571,7 @@ mod probe {
         }
         let (one, two) = (at(0.25, 0.3), at(0.25, 0.3));
         let two = (two.0 + 130.0, two.1);
+        at_rest(p);
         let lines = daemon_log(p).lines().count();
         let _ = place(p, names[0], one);
         let _ = place(p, names[1], two);
