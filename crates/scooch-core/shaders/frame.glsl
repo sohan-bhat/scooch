@@ -53,8 +53,28 @@ float near(float d) {
     return 1.0 - smoothstep(0.6 * grain_floor, 1.2 * grain_floor, d);
 }
 
-float pace(float t, float lone) {
-    return mix(t, pow(t, grain_scale), clamp(lone / max(shadow_at.y, 0.0001), 0.0, 1.0));
+float alone(float room) {
+    return clamp(room / max(shadow_at.y, 0.0001), 0.0, 1.0);
+}
+
+float pace(float t, float room) {
+    return mix(t, pow(t, grain_scale), alone(room));
+}
+
+float deep(int which, vec2 p) {
+    return which == 0 ? textureLod(field_a, quarter(p), 0.0).r : textureLod(field_b, quarter(p), 0.0).r;
+}
+
+float puff(int which, vec2 p, float own, float turn) {
+    if (turn <= 0.01 || own > 0.2) {
+        return own;
+    }
+    float reach = 0.22 * unit;
+    float east = deep(which, p + vec2(reach, 0.0));
+    float west = deep(which, p - vec2(reach, 0.0));
+    float south = deep(which, p + vec2(0.0, reach));
+    float north = deep(which, p - vec2(0.0, reach));
+    return mix(own, (east + west + south + north) / 4.0, turn);
 }
 
 vec2 coarse(vec2 p) {
@@ -220,8 +240,12 @@ void main() {
         float core_b = d_b + here_b.b * 2.0;
         float stay = pace(1.0 - s, d_b - core_a - shadow_at.x);
         float come = pace(s, d_a - core_b - shadow_at.x);
-        float d = min(mix(min(d_b, core_a + shadow_at.x), d_a, stay), mix(min(d_a, core_b + shadow_at.x), d_b, come));
-        float own = min(mix(min(d_b, core_a + ramp_high), d_a, stay), mix(min(d_a, core_b + ramp_high), d_b, come));
+        float round_a = puff(0, p, d_a, here_a.r * alone(d_b - core_a - shadow_at.x) * (1.0 - stay) * (1.0 - stay) * clamp(core_a / 0.25, 0.0, 1.0));
+        float round_b = puff(1, p, d_b, here_b.r * alone(d_a - core_b - shadow_at.x) * (1.0 - come) * (1.0 - come) * clamp(core_b / 0.25, 0.0, 1.0));
+        float lift_a = round_a + core_a - d_a;
+        float lift_b = round_b + core_b - d_b;
+        float d = min(mix(min(d_b, lift_a + shadow_at.x), round_a, stay), mix(min(d_a, lift_b + shadow_at.x), round_b, come));
+        float own = min(mix(min(d_b, lift_a + ramp_high), round_a, stay), mix(min(d_a, lift_b + ramp_high), round_b, come));
         float in_a = owns(d_a);
         float in_b = owns(d_b);
         float w = in_b * (1.0 - in_a * (1.0 - s)) + (1.0 - in_a) * (1.0 - in_b) * smoothstep(-grain_floor, grain_floor, d_a - d_b);

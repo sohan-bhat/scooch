@@ -50,8 +50,24 @@ fn near(d: f32) -> f32 {
     return 1.0 - smoothstep(0.6 * frame.grain_floor, 1.2 * frame.grain_floor, d);
 }
 
-fn pace(t: f32, lone: f32) -> f32 {
-    return mix(t, pow(t, frame.grain_scale), clamp(lone / max(frame.shadow.y, 0.0001), 0.0, 1.0));
+fn alone(room: f32) -> f32 {
+    return clamp(room / max(frame.shadow.y, 0.0001), 0.0, 1.0);
+}
+
+fn pace(t: f32, room: f32) -> f32 {
+    return mix(t, pow(t, frame.grain_scale), alone(room));
+}
+
+fn puff(map: texture_2d<f32>, p: vec2<f32>, own: f32, turn: f32) -> f32 {
+    if (turn <= 0.01 || own > 0.2) {
+        return own;
+    }
+    let reach = 0.22 * frame.unit;
+    let east = textureSampleLevel(map, smooth_filter, quarter(p + vec2<f32>(reach, 0.0)), 0.0).r;
+    let west = textureSampleLevel(map, smooth_filter, quarter(p - vec2<f32>(reach, 0.0)), 0.0).r;
+    let south = textureSampleLevel(map, smooth_filter, quarter(p + vec2<f32>(0.0, reach)), 0.0).r;
+    let north = textureSampleLevel(map, smooth_filter, quarter(p - vec2<f32>(0.0, reach)), 0.0).r;
+    return mix(own, (east + west + south + north) / 4.0, turn);
 }
 
 fn coarse(p: vec2<f32>) -> vec2<f32> {
@@ -217,8 +233,12 @@ fn draw(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         let core_b = d_b + here_b.b * 2.0;
         let stay = pace(1.0 - frame.s, d_b - core_a - frame.shadow.x);
         let come = pace(frame.s, d_a - core_b - frame.shadow.x);
-        let d = min(mix(min(d_b, core_a + frame.shadow.x), d_a, stay), mix(min(d_a, core_b + frame.shadow.x), d_b, come));
-        let own = min(mix(min(d_b, core_a + frame.ramp_high), d_a, stay), mix(min(d_a, core_b + frame.ramp_high), d_b, come));
+        let round_a = puff(field_a, p, d_a, here_a.r * alone(d_b - core_a - frame.shadow.x) * (1.0 - stay) * (1.0 - stay) * clamp(core_a / 0.25, 0.0, 1.0));
+        let round_b = puff(field_b, p, d_b, here_b.r * alone(d_a - core_b - frame.shadow.x) * (1.0 - come) * (1.0 - come) * clamp(core_b / 0.25, 0.0, 1.0));
+        let lift_a = round_a + core_a - d_a;
+        let lift_b = round_b + core_b - d_b;
+        let d = min(mix(min(d_b, lift_a + frame.shadow.x), round_a, stay), mix(min(d_a, lift_b + frame.shadow.x), round_b, come));
+        let own = min(mix(min(d_b, lift_a + frame.ramp_high), round_a, stay), mix(min(d_a, lift_b + frame.ramp_high), round_b, come));
         let in_a = owns(d_a);
         let in_b = owns(d_b);
         var w = in_b * (1.0 - in_a * (1.0 - frame.s)) + (1.0 - in_a) * (1.0 - in_b) * smoothstep(-frame.grain_floor, frame.grain_floor, d_a - d_b);
