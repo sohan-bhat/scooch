@@ -27,6 +27,8 @@ pub struct Live {
     pub look: Vec<u8>,
     holds: Spots,
     guard: Vec<u8>,
+    block: Vec<f32>,
+    depth: Vec<u8>,
 }
 
 fn field_of(px: f32, u: f32) -> f32 {
@@ -40,7 +42,7 @@ impl Live {
 
     pub fn bytes(&self) -> usize {
         let floats = [&self.cloud, &self.land, &self.deep, &self.lit, &self.px].iter().map(|v| v.len()).sum::<usize>();
-        floats * 4 + self.solid.len() + self.closed.len() + self.look.len() + self.guard.len() + (self.raw.len() + self.clouds.len() + self.isles.len() + self.cores.len() + self.puffs.len()) * 12 + self.piles.len() + self.prio.len() * 4
+        floats * 4 + self.block.len() * 4 + self.depth.len() + self.solid.len() + self.closed.len() + self.look.len() + self.guard.len() + (self.raw.len() + self.clouds.len() + self.isles.len() + self.cores.len() + self.puffs.len()) * 12 + self.piles.len() + self.prio.len() * 4
     }
 
     pub fn field(&self) -> Vec<f32> {
@@ -53,8 +55,9 @@ impl Live {
 
     pub fn guard_into(&self, paints: &mut [u8]) {
         let at = paint::GUARD * self.guard.len() * 4 + 1;
-        for (i, g) in self.guard.iter().enumerate() {
+        for (i, (g, d)) in self.guard.iter().zip(&self.depth).enumerate() {
             paints[at + i * 4] = *g;
+            paints[at + i * 4 + 1] = *d;
         }
     }
 
@@ -63,9 +66,52 @@ impl Live {
         for y in a[1]..a[3] {
             for x in a[0]..a[2] {
                 paints[at + (y * w + x) * 4] = self.guard[y * w + x];
+                paints[at + (y * w + x) * 4 + 1] = self.depth[y * w + x];
             }
         }
     }
+}
+
+fn depth_areas(fixed: &Fixed, live: &mut Live, areas: &[Area]) -> Vec<Area> {
+    let (grid, paint) = (fixed.grid, fixed.paint_grid);
+    let step = P / grid.cell;
+    let reach = (BANK_NEAR * fixed.u / P as f32).ceil() as usize;
+    let mut touched = Vec::new();
+    for a in area::merge(areas.to_vec()) {
+        let blocks = [a[0] / step, a[1] / step, a[2].div_ceil(step).min(paint.w), a[3].div_ceil(step).min(paint.h)];
+        let before = area::take(&live.block, paint.w, blocks);
+        for y in blocks[1]..blocks[3] {
+            for x in blocks[0]..blocks[2] {
+                let rows = y * step..((y + 1) * step).min(grid.h);
+                let most = rows.flat_map(|j| live.px[j * grid.w + x * step..j * grid.w + ((x + 1) * step).min(grid.w)].iter()).fold(0.0f32, |most, v| most.max(-field_of(*v, live.u)));
+                live.block[y * paint.w + x] = most;
+            }
+        }
+        touched.extend(area::moved(&before, &live.block, paint.w, blocks, area::bits));
+    }
+    let encode = color::encode_table();
+    let mut changed = Vec::new();
+    for a in area::merge(touched.into_iter().map(|a| area::grow(a, reach, paint.w, paint.h)).collect()) {
+        let wide = area::grow(a, reach, paint.w, paint.h);
+        let (aw, rows) = (a[2] - a[0], wide[3] - wide[1]);
+        let mut across = vec![0.0f32; aw * rows];
+        for (j, line) in across.chunks_mut(aw).enumerate() {
+            let row = &live.block[(wide[1] + j) * paint.w..(wide[1] + j + 1) * paint.w];
+            for (x, slot) in (a[0]..a[2]).zip(line.iter_mut()) {
+                *slot = row[x.saturating_sub(reach)..(x + reach + 1).min(paint.w)].iter().fold(0.0f32, |most, v| most.max(*v));
+            }
+        }
+        let before = area::take(&live.depth, paint.w, a);
+        for y in a[1]..a[3] {
+            let (top, bottom) = (y.saturating_sub(reach) - wide[1], (y + reach + 1).min(paint.h) - wide[1]);
+            for x in a[0]..a[2] {
+                let most = (top..bottom).fold(0.0f32, |most, j| most.max(across[j * aw + x - a[0]]));
+                live.depth[y * paint.w + x] = color::encode(encode, most / BANK_DEEP);
+            }
+        }
+        changed.extend(area::moved(&before, &live.depth, paint.w, a, area::equal));
+    }
+    area::merge(changed)
 }
 
 fn opening(u: f32) -> f32 {
@@ -276,6 +322,8 @@ pub fn live(fixed: &Fixed, g: &Ground) -> Live {
         look: vec![0; cells * 4],
         holds: Spots::new(&[], 2.0 * cell, width as f32, height as f32),
         guard: vec![0; fixed.paint_grid.w * fixed.paint_grid.h],
+        block: vec![0.0; fixed.paint_grid.w * fixed.paint_grid.h],
+        depth: vec![0; fixed.paint_grid.w * fixed.paint_grid.h],
     };
     let all: Vec<usize> = (0..n).collect();
     let shape = Shape::new(fixed, icons(g, cell), cell);
@@ -291,6 +339,7 @@ pub fn live(fixed: &Fixed, g: &Ground) -> Live {
     guard_areas(fixed, &mut out, &[shape::whole(&fixed.paint_grid)]);
     let whole = shape::whole(&grid);
     rebuild(fixed, &mut out, &[whole]);
+    depth_areas(fixed, &mut out, &[whole]);
     out
 }
 
@@ -521,7 +570,14 @@ fn look_cell(run: &Run, live: &Live, (piles, cores): (&Buckets, &Buckets), i: us
     [byte(kind * dense), byte(kind * pile + (1.0 - kind) * foam), byte(kind * broad + (1.0 - kind) * hold), byte(0.5 + 0.5 * facing)]
 }
 
-pub fn relive(fixed: &Fixed, live: &mut Live, g: &Ground, moved: &[[f32; 4]]) -> Option<(Vec<Area>, Vec<Area>, Vec<Area>)> {
+pub struct Relived {
+    pub field: Vec<Area>,
+    pub look: Vec<Area>,
+    pub guard: Vec<Area>,
+    pub depth: Vec<Area>,
+}
+
+pub fn relive(fixed: &Fixed, live: &mut Live, g: &Ground, moved: &[[f32; 4]]) -> Option<Relived> {
     let cell = CELL * fixed.u;
     let fresh_icons = icons(g, cell);
     if fresh_icons.len() != live.icons.len() {
@@ -612,10 +668,11 @@ pub fn relive(fixed: &Fixed, live: &mut Live, g: &Ground, moved: &[[f32; 4]]) ->
     let guard = guard_areas(fixed, live, &holes);
     let areas: Vec<Area> = areas.into_iter().filter(|a| a[0] < a[2] && a[1] < a[3]).collect();
     if areas.is_empty() {
-        return Some((Vec::new(), Vec::new(), guard));
+        return Some(Relived { field: Vec::new(), look: Vec::new(), guard, depth: Vec::new() });
     }
     let (field, look) = rebuild(fixed, live, &areas);
-    Some((field, look, guard))
+    let depth = depth_areas(fixed, live, &field);
+    Some(Relived { field, look, guard, depth })
 }
 
 fn bits(v: &[f32]) -> Key {

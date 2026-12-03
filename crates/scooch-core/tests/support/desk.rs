@@ -76,3 +76,8 @@ pub fn grid(tiles: &[RgbImage], columns: usize, gap: u32) -> RgbImage {
     }
     sheet
 }
+
+pub fn near(rect: &Rect, reach: f32, width: u32, height: u32) -> [u32; 4] {
+    let low = |v: f32| v.floor().max(0.0) as u32;
+    [low(rect.x - reach).min(width), low(rect.y - reach).min(height), low(rect.x + rect.w + reach + 1.0).min(width), low(rect.y + rect.h + reach + 1.0).min(height)]
+}

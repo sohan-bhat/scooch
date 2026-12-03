@@ -23,6 +23,8 @@ pub const HIDDEN: &str = "macOS never reported the live layer as visible, so Sco
 pub const COVERED: &str = "Windows cover the whole desktop on this screen, so Scooch keeps the plain swap.";
 const APP_LEVELS: std::ops::Range<i64> = 0..20;
 const COVER_GRID: usize = 24;
+const COVER_NAMED: usize = 4;
+const DOCK: &str = "Dock";
 const SHOW_WAIT: Duration = Duration::from_millis(400);
 
 const ON_SCREEN: u32 = 1;
@@ -272,11 +274,15 @@ fn overlaps(a: &Rect, b: &Rect) -> bool {
 }
 
 pub fn is_picture(window: &Seen) -> bool {
-    window.owner == "Dock" || window.owner.contains("Wallpaper") || window.name.starts_with("Wallpaper")
+    window.owner == DOCK || window.owner.contains("Wallpaper") || window.name.starts_with("Wallpaper")
+}
+
+fn over(window: &Seen) -> bool {
+    APP_LEVELS.contains(&window.layer) && window.owner != DOCK
 }
 
 pub fn covered(seen: &[Seen], screen: &Rect, ours: i64) -> bool {
-    let opaque: Vec<&Rect> = seen.iter().filter(|window| window.pid != ours && APP_LEVELS.contains(&window.layer) && window.alpha >= 1.0 && overlaps(&window.bounds, screen)).map(|window| &window.bounds).collect();
+    let opaque: Vec<&Rect> = seen.iter().filter(|window| window.pid != ours && over(window) && window.alpha >= 1.0 && overlaps(&window.bounds, screen)).map(|window| &window.bounds).collect();
     if opaque.is_empty() || screen.w <= 0.0 || screen.h <= 0.0 {
         return false;
     }
@@ -289,9 +295,17 @@ pub fn covered(seen: &[Seen], screen: &Rect, ours: i64) -> bool {
     })
 }
 
+pub fn covering(seen: &[Seen], screen: &Rect, ours: i64) -> Option<String> {
+    covered(seen, screen, ours).then(|| {
+        let above = seen.iter().filter(|window| window.pid != ours && over(window) && window.alpha >= 1.0 && overlaps(&window.bounds, screen));
+        let named: Vec<String> = above.take(COVER_NAMED).map(|window| format!("{} `{}` at level {} of {:.0}x{:.0} at {:.0},{:.0}", window.owner, window.name, window.layer, window.bounds.w, window.bounds.h, window.bounds.x, window.bounds.y)).collect();
+        format!("{COVERED} The windows over the desktop are {}.", named.join(", "))
+    })
+}
+
 pub fn desktop_at(seen: &[Seen], (x, y): (f32, f32), desktop: i64, icons: i64) -> bool {
     let here = |window: &&Seen| x >= window.bounds.x && x < window.bounds.x + window.bounds.w && y >= window.bounds.y && y < window.bounds.y + window.bounds.h;
-    let covered = seen.iter().filter(here).any(|window| APP_LEVELS.contains(&window.layer) && window.alpha > 0.0);
+    let covered = seen.iter().filter(here).any(|window| over(window) && window.alpha > 0.0);
     !covered && seen.iter().filter(here).any(|window| window.owner == "Finder" && window.layer > desktop && window.layer <= icons)
 }
 
@@ -478,8 +492,8 @@ pub fn room(screen: &Screen, layer: &Layer) -> Result<bool> {
     let (desktop, _) = levels();
     let seen = listing();
     let ours = std::process::id() as i64;
-    if covered(&seen, &screen.frame, ours) {
-        anyhow::bail!(COVERED);
+    if let Some(why) = covering(&seen, &screen.frame, ours) {
+        anyhow::bail!(why);
     }
     let level = choose(&seen, &screen.frame, desktop, ours).context(NO_ROOM)?;
     Ok(level == layer.level)
@@ -499,8 +513,8 @@ fn build_step(marker: MainThreadMarker, screen: &Screen, making: Making) -> Resu
             let (desktop, _) = levels();
             let seen = listing();
             let ours = std::process::id() as i64;
-            if covered(&seen, &screen.frame, ours) {
-                anyhow::bail!(COVERED);
+            if let Some(why) = covering(&seen, &screen.frame, ours) {
+                anyhow::bail!(why);
             }
             let level = choose(&seen, &screen.frame, desktop, ours).context(NO_ROOM)?;
             Ok(Build::Partly(Making::Level(display, number, level), "list"))
@@ -714,8 +728,13 @@ mod tests {
         assert!(!covered(&[Seen { layer: 20, ..whole.clone() }], &SCREEN, 99));
         assert!(!covered(&[Seen { layer: -2147483623, ..whole.clone() }], &SCREEN, 99));
         assert!(!covered(&[Seen { pid: 99, ..whole.clone() }], &SCREEN, 99));
-        let elsewhere = Seen { bounds: Rect { x: 1440.0, y: 0.0, w: 1920.0, h: 1080.0 }, ..whole };
-        assert!(!covered(&[elsewhere], &SCREEN, 99));
+        let elsewhere = Seen { bounds: Rect { x: 1440.0, y: 0.0, w: 1920.0, h: 1080.0 }, ..whole.clone() };
+        assert!(!covered(std::slice::from_ref(&elsewhere), &SCREEN, 99));
+        assert_eq!(covering(&[elsewhere], &SCREEN, 99), None);
+        assert!(!covered(&[window("Dock", 18, "")], &SCREEN, 99), "the window the Dock lays over a desktop shown by a click on the wallpaper counted as a cover");
+        assert!(covered(&[window("Dock", 18, ""), whole.clone()], &SCREEN, 99));
+        let named = covering(&[whole, window("Dock", 20, "")], &SCREEN, 99);
+        assert_eq!(named.as_deref(), Some("Windows cover the whole desktop on this screen, so Scooch keeps the plain swap. The windows over the desktop are Safari `` at level 0 of 1440x900 at 0,0."));
     }
 
     const DESKTOP: i64 = -2147483623;
@@ -737,7 +756,8 @@ mod tests {
         assert!(!desktop_at(&[browser.clone(), icons.clone()], (100.0, 100.0), DESKTOP, -2147483603));
         assert!(desktop_at(&[browser, icons.clone()], (600.0, 500.0), DESKTOP, -2147483603));
         let clear = Seen { alpha: 0.0, ..window("Overlay", 3, "") };
-        assert!(desktop_at(&[clear, icons], (100.0, 100.0), DESKTOP, -2147483603));
+        assert!(desktop_at(&[clear, icons.clone()], (100.0, 100.0), DESKTOP, -2147483603));
+        assert!(desktop_at(&[window("Dock", 18, ""), icons], (100.0, 100.0), DESKTOP, -2147483603), "a press on an icon of a desktop shown by a click on the wallpaper did not count");
         assert!(!desktop_at(&[window("Dock", -2147483624, "")], (100.0, 100.0), DESKTOP, -2147483603));
     }
 

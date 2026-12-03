@@ -398,8 +398,11 @@ fn lean<const DRAW: bool>(h: &mut Held, analysis: &Analysis, scene: &Scene, move
             return false;
         }
         let icons: Vec<[f32; 4]> = moved.iter().map(|r| r.map(|v| v as f32)).collect();
-        let Some((field, look, guard)) = look::relive(fixed, live, &g, &icons) else { return false };
+        let Some(look::Relived { field, look, guard, depth }) = look::relive(fixed, live, &g, &icons) else { return false };
         let (pw, step) = (fixed.paint_grid.w, look::P / shape::Q);
+        for a in depth {
+            live.guard_in(pw, a, &mut Arc::make_mut(&mut h.bundle).paints);
+        }
         for a in guard {
             live.guard_in(pw, a, &mut Arc::make_mut(&mut h.bundle).paints);
             let wide = [a[0].saturating_sub(1) * step, a[1].saturating_sub(1) * step, ((a[2] + 1) * step).min(w), ((a[3] + 1) * step).min(hh)];

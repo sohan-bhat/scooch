@@ -25,18 +25,27 @@ const UNDER_MIX: f32 = 0.9;
 const GRAIN_DOUBLE: f32 = 0.6;
 const GRAIN_MIX: [u32; 3] = [0x8da6_b343, 0xd816_3841, 0x5bd1_e995];
 const GRAIN_SHIFT: [u32; 3] = [13, 15, 8];
-const GLIDE_REACH: f32 = 1.8;
-const GLIDE_MIST: f32 = 1.0;
+const GLIDE_RISE: f32 = 0.6;
+const GLIDE_PAST: f32 = 0.08;
+const GLIDE_LONE: f32 = 0.3;
+const GLIDE_ROOM: f32 = 0.0001;
+const GLIDE_SAME: f32 = 0.001;
+const GLIDE_BESIDE: f32 = 0.7;
+const GLIDE_CLEAR: f32 = 0.25;
+const RING: (f32, f32) = (0.12, 1.0);
+const GLIDE_ROUND: (f32, f32, f32, f32) = (0.22, 0.01, 0.2, 0.25);
+const GLIDE_OWNED: (f32, f32) = (1.6, 0.8);
+const GLIDE_NEAR: (f32, f32) = (0.6, 1.2);
 const LABEL_DEEPEN: f32 = 0.0;
 const LABEL_CAP: f32 = 0.373;
 const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 const GLIDE_BLEND: f32 = 0.1;
 const GLIDE_EDGE: f32 = 4.0;
-const GLIDE_KEEP: f32 = 0.3;
-const GLIDE_GATE: f32 = 0.2;
-const GLIDE_SPAN: f32 = 0.3;
-const GLIDE_FELT: (f32, f32) = (-0.4, 0.06);
+const GLIDE_RIM: f32 = 40.0;
 const FOLLOW_STEPS: usize = 2;
+const BANK_COVER: i32 = 128;
+const BANK_SOLID: i32 = 250;
+const BANK_TOLD: i32 = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Constants {
@@ -313,11 +322,11 @@ pub fn constants(materials: &Materials, unit: f32) -> Constants {
         ramp_low: RAMP_RANGE.0,
         ramp_high: RAMP_RANGE.1,
         reach: look::REACH,
-        shadow: [GLIDE_KEEP, GLIDE_GATE],
+        shadow: [GLIDE_PAST, GLIDE_LONE],
         rim: [0.0; 2],
         belly: [0.0; 2],
         grain: materials.grain,
-        grain_scale: GLIDE_REACH,
+        grain_scale: GLIDE_RISE,
         grain_floor: GLIDE_BLEND,
         core_lift: look::LIFT + look::DIM,
         core_drop: look::DIM,
@@ -536,8 +545,11 @@ fn probe_at(at: f32, cell: usize, cells: usize) -> Probe {
 }
 
 fn followed(own: &[f64], other: &[f64], s: f32, cell: usize, cells: usize) -> Vec<Probe> {
-    let own: Vec<f32> = own.iter().map(|v| *v as f32).collect();
-    let other: Vec<f32> = other.iter().map(|v| *v as f32).collect();
+    let narrow = |map: &[f64]| -> Vec<f32> { map.iter().map(|v| *v as f32).collect() };
+    follow_row(&narrow(own), &narrow(other), s).into_iter().map(|at| probe_at(at, cell, cells)).collect()
+}
+
+pub fn follow_row(own: &[f32], other: &[f32], s: f32) -> Vec<f32> {
     let last = own.len().saturating_sub(1);
     let seek = |want: f32, start: f32| {
         let mut q = start;
@@ -558,7 +570,7 @@ fn followed(own: &[f64], other: &[f64], s: f32, cell: usize, cells: usize) -> Ve
             let slope = (own[hi] - own[lo]) / (hi - lo).max(1) as f32;
             let want = own[i] + (other[i] - own[i]) * s;
             let start = i as f32 + 0.5 + if slope != 0.0 { (want - own[i]) / slope } else { 0.0 };
-            probe_at(seek(want, start), cell, cells)
+            seek(want, start)
         })
         .collect()
 }
@@ -608,6 +620,35 @@ struct Lines {
     tints: Vec<Vec<Vec<[f32; 4]>>>,
 }
 
+pub fn paces(s: f32, rise: f32) -> [f32; 4] {
+    [math::powf(1.0 - s, rise), math::powf(s, rise), math::powf(1.0 - s, GLIDE_BESIDE), math::powf(s, GLIDE_BESIDE)]
+}
+
+pub fn change(a: &[f32], b: &[f32]) -> [f32; 2] {
+    if a.len() != b.len() {
+        return [0.0; 2];
+    }
+    let (mut gained, mut lost, mut new, mut gone) = (false, false, 0.0f32, 0.0f32);
+    for (da, db) in a.iter().zip(b) {
+        gained |= *db < *da - GLIDE_SAME;
+        lost |= *db > *da + GLIDE_SAME;
+        if gained && lost {
+            return [0.0; 2];
+        }
+        if *da > 0.0 {
+            new = new.max(-*db);
+        }
+        if *db > 0.0 {
+            gone = gone.max(-*da);
+        }
+    }
+    match (gained, lost) {
+        (true, false) => [new, 0.0],
+        (false, true) => [0.0, gone],
+        _ => [0.0; 2],
+    }
+}
+
 fn field_at(field: &[f32], grid: &Grid, x: f32, y: f32) -> f32 {
     let probe = |v: f32, n: usize| {
         let g = (v / Q as f32 - 0.5).clamp(0.0, (n - 1) as f32);
@@ -620,10 +661,8 @@ fn field_at(field: &[f32], grid: &Grid, x: f32, y: f32) -> f32 {
     top + (bottom - top) * ty
 }
 
-fn gap(a: &[f32], b: &[f32], grid: &Grid, (x, y): (f32, f32), here: f32, reach: f32) -> f32 {
-    let change = |dx: f32, dy: f32| (field_at(a, grid, x + dx, y + dy) - field_at(b, grid, x + dx, y + dy)).abs();
-    let side = reach * std::f32::consts::FRAC_1_SQRT_2;
-    here.max(change(side, side)).max(change(side, -side)).max(change(-side, side)).max(change(-side, -side))
+fn rounded(field: &[f32], grid: &Grid, (x, y): (f32, f32), reach: f32) -> f32 {
+    (field_at(field, grid, x + reach, y) + field_at(field, grid, x - reach, y) + field_at(field, grid, x, y + reach) + field_at(field, grid, x, y - reach)) / 4.0
 }
 
 struct Plane {
@@ -713,12 +752,16 @@ fn pieces<L: Fn(usize) -> [f32; 4]>(c: &Constants, ramps: &[[f32; 8]], (d, own):
     let facing = facing * 2.0 - 1.0;
     let here = ramp(ramps, d, c);
     let (mut shallow, mut rest) = (Paint::default(), Paint::default());
+    let ring = d * c.unit > (RING.0 * c.unit).max(RING.1);
     if kind < 1.0 {
         let gain = layer(SHALLOW);
         let sand = layer(SAND);
         let keep = sand[3] * (1.0 - kind);
         shallow.over(std::array::from_fn(|k| (picture[k] * gain[k] * GAIN).min(1.0)), ramp(ramps, own, c).at(0) * gain[3]);
         shallow = shallow.scaled(keep);
+        if ring {
+            return (shallow, rest);
+        }
         let mut land = Paint::default();
         land.over(rgb(layer(FOAM)), here.at(1) * mark);
         let body = mix3(rgb(sand), rgb(layer(WET)), here.at(3)).map(|v| v * grain);
@@ -727,7 +770,7 @@ fn pieces<L: Fn(usize) -> [f32; 4]>(c: &Constants, ramps: &[[f32; 8]], (d, own):
         land.over(body.map(|v| (v * deeper).min(1.0)), here.at(2));
         rest = land.scaled(keep);
     }
-    if kind > 0.0 && here.at(4) > 0.0 {
+    if !ring && kind > 0.0 && here.at(4) > 0.0 {
         let shaded = layer(CLOUD);
         let (lit, deep) = (rgb(layer(LIT)), rgb(layer(DEEP)));
         let mut tone = mix3(rgb(shaded), lit, c.volume_lit * broad);
@@ -795,6 +838,45 @@ pub fn layers(a: &Bundle, b: &Bundle, s: f32) -> (RgbImage, RgbaImage) {
 
 pub fn layers_with(a: &Bundle, b: &Bundle, s: f32, glide: Glide) -> (RgbImage, RgbaImage) {
     draw_with(a, b, s, &a.canvas, glide)
+}
+
+pub struct Banks {
+    pub came: usize,
+    pub there: Vec<f32>,
+    pub went: usize,
+    pub left: Vec<f32>,
+}
+
+pub fn banks(a: &Bundle, b: &Bundle, [x0, y0, x1, y1]: [u32; 4], steps: &[f32]) -> Banks {
+    let (ground, last) = layers(b, b, 0.0);
+    let (w, h) = ground.dimensions();
+    let spots: Vec<(u32, u32)> = (y0.min(h)..y1.min(h)).flat_map(|y| (x0.min(w)..x1.min(w)).map(move |x| (x, y))).collect();
+    let seen = |layer: &RgbaImage| -> Vec<[i32; 4]> {
+        spots
+            .iter()
+            .map(|(x, y)| {
+                let (mut under, over) = (ground.get_pixel(*x, *y).0, layer.get_pixel(*x, *y).0);
+                paint::blend(&mut under, &over);
+                [under[0] as i32, under[1] as i32, under[2] as i32, over[3] as i32]
+            })
+            .collect()
+    };
+    let (start, end) = (seen(&layers(a, a, 0.0).1), seen(&last));
+    let span = |p: usize, c: usize| end[p][c] - start[p][c];
+    let told = |p: &usize| (0..3).any(|c| span(*p, c).abs() >= BANK_TOLD);
+    let came: Vec<usize> = (0..spots.len()).filter(|p| end[*p][3] >= BANK_SOLID && start[*p][3] < BANK_COVER && told(p)).collect();
+    let went: Vec<usize> = (0..spots.len()).filter(|p| start[*p][3] >= BANK_SOLID && end[*p][3] < BANK_COVER && told(p)).collect();
+    let (mut there, mut left) = (Vec::new(), Vec::new());
+    for s in steps {
+        let now = seen(&layers(a, b, *s).1);
+        let passed = |pixels: &[usize]| {
+            let half = |p: &&usize| 2 * (0..3).map(|c| (now[**p][c] - start[**p][c]) * span(**p, c)).sum::<i32>() >= (0..3).map(|c| span(**p, c).pow(2)).sum::<i32>();
+            pixels.iter().filter(half).count() as f32 / pixels.len().max(1) as f32
+        };
+        there.push(passed(&came));
+        left.push(1.0 - passed(&went));
+    }
+    Banks { came: came.len(), there, went: went.len(), left }
 }
 
 fn dilate(cells: &[bool], grid: &Grid) -> Vec<bool> {
@@ -949,7 +1031,11 @@ fn finish_with(a: &Bundle, b: &Bundle, s: f32, mut picture: RgbImage, scope: Opt
         });
     }
     let c = a.constants;
+    let [alone_stay, alone_come, beside_stay, beside_come] = paces(s, c.grain_scale);
+    let (alone, beside) = ([alone_stay, alone_come], [beside_stay, beside_come]);
     let fields: Vec<&[f32]> = shares.iter().map(|(_, x)| &x.field[..]).collect();
+    let rise = if fields.len() == 2 { change(fields[0], fields[1]) } else { [0.0; 2] };
+    let (gains, loses) = (rise[0] > 0.0, rise[1] > 0.0);
     let active = dilate(&(0..grid.w * grid.h).map(|cell| fields.iter().any(|f| f[cell] < c.reach)).collect::<Vec<bool>>(), &grid);
     if !active.iter().any(|a| *a) {
         return (picture, layer);
@@ -1018,53 +1104,81 @@ fn finish_with(a: &Bundle, b: &Bundle, s: f32, mut picture: RgbImage, scope: Opt
             };
             let guard_layer = |k: usize| lerp4(&tint_lines[k][GUARD], tint_column);
             let mist = |k: usize| guard_layer(k)[0];
-            let faded = || {
+            if planes.len() == 2 && ds[0].min(ds[1]) > GLIDE_CLEAR && mist(0) >= 1.0 && mist(1) >= 1.0 {
+                continue;
+            }
+            let kept = |k: usize| match &held {
+                Some(held) => guarded(&planes[k].paints[GUARD], paint_grid.w, &held[k].0[x], &held[k].1[y]),
+                None => guard_layer(k)[3],
+            };
+            let faded = |guards: [f32; 2]| {
                 let mut sum = Paint::default();
                 for (k, (share, _)) in shares.iter().enumerate() {
                     if ds[k] <= c.reach {
-                        sum = sum.plus(under(part(k, ds[k], ds[k])).scaled(*share));
+                        sum = sum.plus(under(part(k, ds[k], ds[k])).scaled(*share * (1.0 - guards[k])));
                     }
                 }
                 sum
             };
-            let moved = || {
+            let moved = |guards: [f32; 2]| {
                 let (da, db) = (ds[0], ds[1]);
-                let rise = 1.0 + GLIDE_MIST * mist(0).max(mist(1));
-                let lift = |t: f32| if rise > 1.0 { c.grain_scale * math::powf(t, rise) } else { t * c.grain_scale };
-                let (ta, tb) = (da + lift(s), db + lift(1.0 - s));
-                let bump = 4.0 * s * (1.0 - s);
-                let (shared, near, most) = (da.max(db), ta.min(tb), c.shadow[0] * bump * bump);
-                let felt = near > shared && near.min(shared + most) > GLIDE_FELT.0 && shared < GLIDE_FELT.1;
-                let change = if felt { gap(fields[0], fields[1], &grid, (x as f32 + 0.5, y as f32 + 0.5), (da - db).abs(), GLIDE_SPAN * c.unit) } else { 0.0 };
-                let kept = shared + most * smoothstep(0.0, c.shadow[1], change);
-                let d = kept.min(ta.min(tb));
-                let mut w = smoothstep(-c.grain_floor, c.grain_floor, ta - tb);
-                w *= (GLIDE_EDGE * s).min(1.0);
-                w = 1.0 - (1.0 - w) * (GLIDE_EDGE * (1.0 - s)).min(1.0);
-                let ((sa, ra), (sb, rb)) = (part(0, d, da), part(1, d, db));
-                under((sa.scaled(1.0 - s).plus(sb.scaled(s)), ra.scaled(1.0 - w).plus(rb.scaled(w))))
+                let (deep_a, deep_b) = (guard_layer(0)[2] * look::BANK_DEEP, guard_layer(1)[2] * look::BANK_DEEP);
+                let lone = |near: f32, core: f32| ((near - core - c.shadow[0]) / c.shadow[1].max(GLIDE_ROOM)).clamp(0.0, 1.0);
+                let (lone_a, lone_b) = (lone(db, da + deep_a), lone(da, db + deep_b));
+                let (stay, come) = ((1.0 - s) + (alone[0] - (1.0 - s)) * lone_a, s + (alone[1] - s) * lone_b);
+                let puff = |k: usize, own: f32, core: f32, lone: f32, here: f32| {
+                    let turn = mist(k) * lone * (1.0 - here) * (1.0 - here) * (core / GLIDE_ROUND.3).clamp(0.0, 1.0);
+                    if turn <= GLIDE_ROUND.1 || own > GLIDE_ROUND.2 {
+                        return own;
+                    }
+                    own + (rounded(fields[k], &grid, (x as f32 + 0.5, y as f32 + 0.5), GLIDE_ROUND.0 * c.unit) - own) * turn
+                };
+                let (round_a, round_b) = (puff(0, da, da + deep_a, lone_a, stay), puff(1, db, db + deep_b, lone_b, come));
+                let lifted = |past: f32| {
+                    let ta = stay * round_a + (1.0 - stay) * db.min(round_a + deep_a + past);
+                    let tb = come * round_b + (1.0 - come) * da.min(round_b + deep_b + past);
+                    let both = ta.min(tb);
+                    if gains {
+                        let held = if da <= 0.0 { da - round_b } else { 0.0 };
+                        let swell = beside[1] + (alone[1] - beside[1]) * lone_b;
+                        let risen = da.min(round_b + (1.0 - swell) * (rise[0] + past).max(held));
+                        return both + (risen - both) * mist(1);
+                    }
+                    if loses {
+                        let held = if db <= 0.0 { db - round_a } else { 0.0 };
+                        let swell = beside[0] + (alone[0] - beside[0]) * lone_a;
+                        let sunk = db.min(round_a + (1.0 - swell) * (rise[1] + past).max(held));
+                        return both + (sunk - both) * mist(0);
+                    }
+                    both
+                };
+                let (d, own) = (lifted(c.shadow[0]), lifted(c.ramp_high));
+                let owns = |v: f32| 1.0 - smoothstep(-GLIDE_OWNED.0 * c.grain_floor, -GLIDE_OWNED.1 * c.grain_floor, v);
+                let near = |v: f32| 1.0 - smoothstep(GLIDE_NEAR.0 * c.grain_floor, GLIDE_NEAR.1 * c.grain_floor, v);
+                let (in_a, in_b) = (owns(da), owns(db));
+                let mut w = in_b * (1.0 - in_a * (1.0 - s)) + (1.0 - in_a) * (1.0 - in_b) * smoothstep(-c.grain_floor, c.grain_floor, da - db);
+                w *= 1.0 - near(da) * (1.0 - (GLIDE_RIM * s).min(1.0));
+                w = 1.0 - (1.0 - w) * (1.0 - near(db) * (1.0 - (GLIDE_RIM * (1.0 - s)).min(1.0)));
+                let ((sa, ra), (sb, rb)) = (part(0, d, own), part(1, d, own));
+                let (shallow, rest) = (sa.toward(sb, s), ra.toward(rb, w));
+                let (over_rest, over_shallow) = (guards[0] + (guards[1] - guards[0]) * w, guards[0] + (guards[1] - guards[0]) * s);
+                rest.scaled(1.0 - over_rest).plus(shallow.scaled((1.0 - rest.a) * (1.0 - over_shallow)))
             };
             let sky = |k: usize| lerp4(&look_lines[k], column)[0] * (1.0 - smoothstep(0.5 * c.reach, c.reach, ds[k])) * (1.0 - mist(k));
             let tide = if planes.len() == 1 || glide == Glide::Dissolve { 0.0 } else { 1.0 - sky(0).max(sky(1)) };
             let total = if planes.len() == 1 {
-                under(part(0, ds[0], ds[0]))
-            } else if tide <= 0.0 {
-                faded()
-            } else if tide >= 1.0 {
-                moved()
+                under(part(0, ds[0], ds[0])).scaled(1.0 - kept(0) * (1.0 - guard_layer(0)[1]))
             } else {
-                faded().toward(moved(), tide)
+                let solid = (kept(0) * (GLIDE_EDGE * (1.0 - s)).min(1.0)).max(kept(1) * (GLIDE_EDGE * s).min(1.0));
+                let guards = [solid * (1.0 - guard_layer(0)[1]), solid * (1.0 - guard_layer(1)[1])];
+                if tide <= 0.0 {
+                    faded(guards)
+                } else if tide >= 1.0 {
+                    moved(guards)
+                } else {
+                    faded(guards).toward(moved(guards), tide)
+                }
             };
-            let guard = |k: usize| {
-                let open = guard_layer(k);
-                let kept = match &held {
-                    Some(held) => guarded(&planes[k].paints[GUARD], paint_grid.w, &held[k].0[x], &held[k].1[y]),
-                    None => open[3],
-                };
-                kept * (1.0 - open[1])
-            };
-            let block = if planes.len() == 1 { guard(0) } else { (guard(0) * (GLIDE_EDGE * (1.0 - s)).min(1.0)).max(guard(1) * (GLIDE_EDGE * s).min(1.0)) };
-            let total = total.scaled(1.0 - block);
             if total.a <= 1e-4 {
                 continue;
             }
@@ -1085,9 +1199,7 @@ mod tests {
     #[test]
     fn the_shaders_hold_the_numbers_the_cpu_frame_uses() {
         let (wgsl, glsl) = (include_str!("../shaders/frame.wgsl"), include_str!("../shaders/frame.glsl"));
-        let side = std::f32::consts::FRAC_1_SQRT_2;
         let both = [
-            (format!("> {:?} && both < {:?}", GLIDE_FELT.0, GLIDE_FELT.1), 1),
             (format!("{:?} * (grain_hash(", GRAIN_DOUBLE), 1),
             ("* grain;".to_string(), 1),
             (format!("1.0 - broad * max({LABEL_DEEPEN:?}, 1.0 - {LABEL_CAP:?} / max(dot(body, "), 1),
@@ -1102,46 +1214,108 @@ mod tests {
             assert_eq!(wgsl.matches(text.as_str()).count(), *count, "wgsl {text}");
             assert_eq!(glsl.matches(text.as_str()).count(), *count, "glsl {text}");
         }
-        let edge = format!("min({:?} * ", GLIDE_EDGE);
-        assert_eq!((wgsl.matches(edge.as_str()).count(), glsl.matches(edge.as_str()).count()), (4, 4), "{edge}");
+        for edge in [format!("min({GLIDE_EDGE:?} * "), format!("min({GLIDE_RIM:?} * ")] {
+            assert_eq!((wgsl.matches(edge.as_str()).count(), glsl.matches(edge.as_str()).count()), (2, 2), "{edge}");
+        }
         let guard = format!(", {GUARD})");
         assert_eq!((wgsl.matches(guard.as_str()).count(), glsl.matches(guard.as_str()).count()), (4, 4), "{guard}");
         for (k, w, g) in [("a", "paints_a", 0), ("b", "paints_b", 1)] {
             let (shaded, flat) = (format!("let here_{k} = layer({w}, p, {GUARD});"), format!("vec4 here_{k} = layer({g}, p, {GUARD});"));
             assert_eq!((wgsl.matches(shaded.as_str()).count(), glsl.matches(flat.as_str()).count()), (1, 1), "{shaded} {flat}");
         }
-        let rise = format!("rise = 1.0 + {GLIDE_MIST:?} * max(here_a.r, here_b.r);");
-        assert_eq!((wgsl.matches(rise.as_str()).count(), glsl.matches(rise.as_str()).count()), (1, 1), "{rise}");
+        let deep = look::BANK_DEEP;
         let guards = [
-            (format!("let guard_a = layer(paints_a, follow(map_a, pixel, from_a, uv, p), {GUARD}).a * (1.0 - here_a.g);"), format!("float guard_a = layer(0, follow(0, pixel, from_a, uv, p), {GUARD}).a * (1.0 - here_a.g);")),
-            (format!("let guard_b = layer(paints_b, follow(map_b, pixel, from_b, uv, p), {GUARD}).a * (1.0 - here_b.g);"), format!("float guard_b = layer(1, follow(1, pixel, from_b, uv, p), {GUARD}).a * (1.0 - here_b.g);")),
+            (format!("let kept_a = layer(paints_a, followed(pixel, 0), {GUARD}).a * min({GLIDE_EDGE:?} * (1.0 - frame.s), 1.0);"), format!("float kept_a = layer(0, follow(0, pixel, from_a, uv, p), {GUARD}).a * min({GLIDE_EDGE:?} * (1.0 - s), 1.0);")),
+            (format!("let kept_b = layer(paints_b, followed(pixel, 2), {GUARD}).a * min({GLIDE_EDGE:?} * frame.s, 1.0);"), format!("float kept_b = layer(1, follow(1, pixel, from_b, uv, p), {GUARD}).a * min({GLIDE_EDGE:?} * s, 1.0);")),
+            ("let guard_a = max(kept_a, kept_b) * (1.0 - here_a.g);".to_string(), "float guard_a = max(kept_a, kept_b) * (1.0 - here_a.g);".to_string()),
+            ("let guard_b = max(kept_a, kept_b) * (1.0 - here_b.g);".to_string(), "float guard_b = max(kept_a, kept_b) * (1.0 - here_b.g);".to_string()),
+            (format!("return clamp(room / max(frame.shadow.y, {GLIDE_ROOM:?}), 0.0, 1.0);"), format!("return clamp(room / max(shadow_at.y, {GLIDE_ROOM:?}), 0.0, 1.0);")),
+            ("return mix(t, power, alone(room));".to_string(), "return mix(t, power, alone(room));".to_string()),
+            ("let stay = pace(1.0 - frame.s, frame.rim.x, d_b - core_a - frame.shadow.x);".to_string(), "float stay = pace(1.0 - s, rim_at.x, d_b - core_a - shadow_at.x);".to_string()),
+            ("let come = pace(frame.s, frame.rim.y, d_a - core_b - frame.shadow.x);".to_string(), "float come = pace(s, rim_at.y, d_a - core_b - shadow_at.x);".to_string()),
+            ("let risen = mix(frame.belly.y, frame.rim.y, alone(d_a - core_b - frame.shadow.x));".to_string(), "float risen = mix(belly_at.y, rim_at.y, alone(d_a - core_b - shadow_at.x));".to_string()),
+            ("let sunk = mix(frame.belly.x, frame.rim.x, alone(d_b - core_a - frame.shadow.x));".to_string(), "float sunk = mix(belly_at.x, rim_at.x, alone(d_b - core_a - shadow_at.x));".to_string()),
+            (format!("if (min(d_a, d_b) > {GLIDE_CLEAR:?} && here_a.r >= 1.0 && here_b.r >= 1.0) {{"), format!("if (min(d_a, d_b) > {GLIDE_CLEAR:?} && here_a.r >= 1.0 && here_b.r >= 1.0) {{")),
+            (format!("if (d * frame.unit > max({:?} * frame.unit, {:?})) {{", RING.0, RING.1), format!("if (d * unit > max({:?} * unit, {:?})) {{", RING.0, RING.1)),
+            ("let gains = frame.rise.x > 0.0;".to_string(), "bool gains = rise.x > 0.0;".to_string()),
+            ("let loses = frame.rise.y > 0.0;".to_string(), "bool loses = rise.y > 0.0;".to_string()),
+            ("d = mix(d, min(d_a, mix(round_b + max(frame.rise.x + frame.shadow.x, held_b), round_b, risen)), here_b.r);".to_string(), "d = mix(d, min(d_a, mix(round_b + max(rise.x + shadow_at.x, held_b), round_b, risen)), here_b.r);".to_string()),
+            ("d = mix(d, min(d_b, mix(round_a + max(frame.rise.y + frame.shadow.x, held_a), round_a, sunk)), here_a.r);".to_string(), "d = mix(d, min(d_b, mix(round_a + max(rise.y + shadow_at.x, held_a), round_a, sunk)), here_a.r);".to_string()),
+            (format!("if (turn <= {:?} || own > {:?}) {{", GLIDE_ROUND.1, GLIDE_ROUND.2), format!("if (turn <= {:?} || own > {:?}) {{", GLIDE_ROUND.1, GLIDE_ROUND.2)),
+            (format!("let reach = {:?} * frame.unit;", GLIDE_ROUND.0), format!("float reach = {:?} * unit;", GLIDE_ROUND.0)),
             (
-                format!("let block = max(guard_a * min({GLIDE_EDGE:?} * (1.0 - frame.s), 1.0), guard_b * min({GLIDE_EDGE:?} * frame.s, 1.0));"),
-                format!("float block = max(guard_a * min({GLIDE_EDGE:?} * (1.0 - s), 1.0), guard_b * min({GLIDE_EDGE:?} * s, 1.0));"),
+                format!("let round_a = puff(field_a, p, d_a, here_a.r * alone(d_b - core_a - frame.shadow.x) * (1.0 - stay) * (1.0 - stay) * clamp(core_a / {:?}, 0.0, 1.0));", GLIDE_ROUND.3),
+                format!("float round_a = puff(0, p, d_a, here_a.r * alone(d_b - core_a - shadow_at.x) * (1.0 - stay) * (1.0 - stay) * clamp(core_a / {:?}, 0.0, 1.0));", GLIDE_ROUND.3),
+            ),
+            (
+                format!("let round_b = puff(field_b, p, d_b, here_b.r * alone(d_a - core_b - frame.shadow.x) * (1.0 - come) * (1.0 - come) * clamp(core_b / {:?}, 0.0, 1.0));", GLIDE_ROUND.3),
+                format!("float round_b = puff(1, p, d_b, here_b.r * alone(d_a - core_b - shadow_at.x) * (1.0 - come) * (1.0 - come) * clamp(core_b / {:?}, 0.0, 1.0));", GLIDE_ROUND.3),
+            ),
+            (format!("let core_a = d_a + here_a.b * {deep:?};"), format!("float core_a = d_a + here_a.b * {deep:?};")),
+            (format!("let core_b = d_b + here_b.b * {deep:?};"), format!("float core_b = d_b + here_b.b * {deep:?};")),
+            (
+                format!("return 1.0 - smoothstep(-{:?} * frame.grain_floor, -{:?} * frame.grain_floor, d);", GLIDE_OWNED.0, GLIDE_OWNED.1),
+                format!("return 1.0 - smoothstep(-{:?} * grain_floor, -{:?} * grain_floor, d);", GLIDE_OWNED.0, GLIDE_OWNED.1),
+            ),
+            (
+                format!("return 1.0 - smoothstep({:?} * frame.grain_floor, {:?} * frame.grain_floor, d);", GLIDE_NEAR.0, GLIDE_NEAR.1),
+                format!("return 1.0 - smoothstep({:?} * grain_floor, {:?} * grain_floor, d);", GLIDE_NEAR.0, GLIDE_NEAR.1),
             ),
         ];
         for (w, g) in &guards {
             assert_eq!(wgsl.matches(w.as_str()).count(), 1, "wgsl {w}");
             assert_eq!(glsl.matches(g.as_str()).count(), 1, "glsl {g}");
         }
-        assert_eq!(wgsl.matches(&format!("for (var k = 0; k < {FOLLOW_STEPS}; k = k + 1)")).count(), 1);
+        assert_eq!(wgsl.matches("return vec2<f32>(textureLoad(follows, vec2<i32>(pixel.x, row), 0).r, textureLoad(follows, vec2<i32>(pixel.y, row + 1), 0).r);").count(), 1);
         assert_eq!(glsl.matches(&format!("for (int k = 0; k < {FOLLOW_STEPS}; k++)")).count(), 1);
-        assert_eq!(wgsl.matches(&format!("let side = {:?} * frame.unit * {side:?};", GLIDE_SPAN)).count(), 1);
-        assert_eq!(glsl.matches(&format!("float side = {:?} * unit * {side:?};", GLIDE_SPAN)).count(), 1);
     }
 
     #[test]
-    fn the_glide_gate_is_skipped_only_where_the_ramps_are_flat() {
+    fn the_follow_row_finds_where_a_state_shows_the_glide_point() {
+        let count = 400usize;
+        let at = |i: usize| (i as f32 + 0.5) / count as f32;
+        let own: Vec<f32> = (0..count).map(|i| at(i) + 0.04 * (at(i) * 6.0).sin() * at(i) * (1.0 - at(i))).collect();
+        let other: Vec<f32> = (0..count).map(|i| 0.1 + 0.8 * at(i)).collect();
+        for (i, place) in follow_row(&own, &own, 0.3).iter().enumerate() {
+            assert!((place - (i as f32 + 0.5)).abs() < 1e-3, "pixel {i} of a state gliding to itself is followed to {place}");
+        }
+        for s in [0.25f32, 0.5, 0.9] {
+            for (i, place) in follow_row(&own, &other, s).iter().enumerate() {
+                let want = own[i] + (other[i] - own[i]) * s;
+                let g = (place - 0.5).clamp(0.0, (count - 1) as f32);
+                let k = (g as usize).min(count - 2);
+                let seen = own[k] + (own[k + 1] - own[k]) * (g - k as f32);
+                assert!((seen - want).abs() < 2e-4, "at s {s} pixel {i} is followed to {place}, where the state shows {seen} and the glide shows {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn past_the_ring_distance_the_ramps_hold_nothing_but_shallows() {
+        for unit in [6.0f32, 8.0, 16.0, 47.0, 94.0, 110.0, 190.0, 224.0, 400.0] {
+            let table = ramps(unit);
+            let step = (RAMP_RANGE.1 - RAMP_RANGE.0) * unit / (RAMP - 1) as f32;
+            let ring = (RING.0 * unit).max(RING.1);
+            for k in 0..RAMP {
+                let d = (RAMP_RANGE.0 + (RAMP_RANGE.1 - RAMP_RANGE.0) * k as f32 / (RAMP - 1) as f32) * unit;
+                if d > ring - step {
+                    assert_eq!((table[k * 4 + 1], table[k * 4 + 2], table[(RAMP + k) * 4]), (0, 0, 0), "unit {unit}: foam, land or cloud is left {d} px out, past the ring at {ring} px less one table step of {step} px");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_bank_lifted_past_its_depth_paints_nothing_solid() {
         for u in [shape::UNIT_FLOOR, 24.0, 60.0, 110.0, 240.0] {
             let table = ramps(u);
-            let entry = |k: usize| [table[k * 4 + 1], table[k * 4 + 2], table[k * 4 + 3], table[(RAMP + k) * 4], table[(RAMP + k) * 4 + 1], table[(RAMP + k) * 4 + 2]];
+            let solid = |k: usize| [table[k * 4 + 1], table[k * 4 + 2], table[(RAMP + k) * 4]];
             let at = |k: usize| RAMP_RANGE.0 + (RAMP_RANGE.1 - RAMP_RANGE.0) * k as f32 / (RAMP - 1) as f32;
             let step = (RAMP_RANGE.1 - RAMP_RANGE.0) / (RAMP - 1) as f32;
-            let low: Vec<usize> = (0..RAMP).filter(|k| at(*k) <= GLIDE_FELT.0 + step).collect();
-            let high: Vec<usize> = (0..RAMP).filter(|k| at(*k) >= GLIDE_FELT.1 - step).collect();
-            assert!(low.iter().all(|k| entry(*k) == entry(0)), "u {u} the ramps still change below {}", GLIDE_FELT.0);
-            assert!(high.iter().all(|k| entry(*k) == entry(RAMP - 1)), "u {u} the ramps still change above {}", GLIDE_FELT.1);
+            assert!((0..RAMP).filter(|k| at(*k) >= GLIDE_PAST - step).all(|k| solid(k) == [0; 3]), "u {u} foam, sand or cloud is still painted {GLIDE_PAST} past the edge");
+            assert!(table[(RAMP - 1) * 4] == 0 && RAMP_RANGE.1 >= look::REACH, "u {u} the shallows are still painted at the top of the ramp");
         }
+        assert!(look::BANK_DEEP >= -look::HOLD.0, "the depth channel is too small for the deepest bank");
     }
 
     #[test]

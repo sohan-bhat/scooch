@@ -1,3 +1,5 @@
+#[path = "support/desk.rs"]
+mod desk;
 #[path = "support/layouts.rs"]
 mod layouts;
 
@@ -384,5 +386,170 @@ fn the_lattice_stays_bounded_for_odd_icons() {
         println!("{label}: {sites} sites, session {:.1} MB, {:.2} s", bytes as f64 / 1048576.0, took.as_secs_f64());
         assert!(sites <= scooch_core::SITES_MOST, "{label} {sites} sites");
         assert!(took <= limit, "{label} took {took:?}");
+    }
+}
+
+const EVEN_SCREENS: [(u32, u32); 3] = [(1024, 768), (1920, 1080), (2880, 1800)];
+const EVEN_SHARES: [(f32, f32, f32); 3] = [(0.25, 0.10, 0.45), (0.5, 0.35, 0.70), (0.75, 0.60, 0.92)];
+const EVEN_STEPS: [f32; 9] = [0.05, 0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9, 0.95];
+const EVEN_PHOTOS: [&str; 3] = ["bamboo", "two-swans", "lone-canoe"];
+const MIST_PHOTOS: [&str; 2] = ["bamboo", "two-swans"];
+
+struct Lone {
+    photo: &'static Photo,
+    icon: Rect,
+    without: Scene,
+    with: Scene,
+}
+
+fn lone(name: &str, w: u32, h: u32, at: (f32, f32)) -> Lone {
+    let photo = photos().iter().find(|p| p.name == name).expect("photo");
+    let k = layouts::scale(w, h);
+    let icon = Rect { x: at.0 * w as f32, y: at.1 * h as f32, w: 76.0 * k, h: 94.0 * k };
+    let without = Scene { width: w, height: h, icons: layouts::mac(w, h, 3) };
+    let mut with = without.clone();
+    with.icons.push(icon);
+    Lone { photo, icon, without, with }
+}
+
+fn placed(lone: &Lone, at: (f32, f32)) -> Scene {
+    let mut scene = lone.with.clone();
+    let last = scene.icons.len() - 1;
+    (scene.icons[last].x, scene.icons[last].y) = at;
+    scene
+}
+
+fn states(photo: &Photo, scenes: &[&Scene]) -> Vec<Bundle> {
+    let mut session = Session::new();
+    let mut previous = None;
+    scenes
+        .iter()
+        .map(|scene| {
+            let placement = session.solve(&photo.image, &photo.analysis, scene, &on(), previous.as_ref());
+            let drawn = session.options(&photo.image, &photo.analysis, scene, &on());
+            let bundle = scooch_core::bundle(&photo.image, &photo.analysis, &placement, scene, &drawn);
+            previous = Some(placement);
+            bundle
+        })
+        .collect()
+}
+
+#[test]
+fn a_new_bank_grows_evenly_and_a_deleted_bank_shrinks_the_same_way() {
+    for name in EVEN_PHOTOS {
+        for (w, h) in EVEN_SCREENS {
+            let lone = lone(name, w, h, (0.3, 0.42));
+            let made = states(lone.photo, &[&lone.without, &lone.with]);
+            let area = desk::near(&lone.icon, 1.6 * lone.icon.h, w, h);
+            let (grown, shrunk) = (scooch_core::banks(&made[0], &made[1], area, &EVEN_STEPS), scooch_core::banks(&made[1], &made[0], area, &EVEN_STEPS));
+            println!("{name} {w}x{h}: a new bank of {} px there at {EVEN_STEPS:?} {:.3?}, a deleted bank of {} px left {:.3?}", grown.came, grown.there, shrunk.went, shrunk.left);
+            assert!(grown.came > 400 && grown.went == 0 && shrunk.came == 0 && shrunk.went.abs_diff(grown.came) * 20 <= grown.came, "{name} {w}x{h}: a new icon brought {} px of bank and took {}, and deleting the icon took {} and brought {}", grown.came, grown.went, shrunk.went, shrunk.came);
+            assert!(grown.there[1] > 0.0, "{name} {w}x{h}: a new bank shows nothing by 0.1");
+            assert!(grown.there.windows(2).all(|pair| pair[1] >= pair[0]), "{name} {w}x{h}: a new bank fell back {:.3?}", grown.there);
+            assert!(shrunk.left.windows(2).all(|pair| pair[1] <= pair[0]), "{name} {w}x{h}: a deleted bank came back {:.3?}", shrunk.left);
+            for (s, least, most) in EVEN_SHARES {
+                let at = EVEN_STEPS.iter().position(|step| *step == s).expect("step");
+                let back = EVEN_STEPS.iter().position(|step| (*step - (1.0 - s)).abs() < 1e-6).expect("mirror step");
+                assert!((least..=most).contains(&grown.there[at]), "{name} {w}x{h}: at {s} a new bank is {:.3} there, wanted {least} to {most}", grown.there[at]);
+                assert!((least..=most).contains(&shrunk.left[back]), "{name} {w}x{h}: at {} a deleted bank is {:.3} left, wanted {least} to {most}", 1.0 - s, shrunk.left[back]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_new_mist_bank_beside_its_neighbours_grows_evenly_too() {
+    for name in MIST_PHOTOS {
+        let photo = photos().iter().find(|p| p.name == name).expect("photo");
+        for (w, h) in EVEN_SCREENS {
+            let k = layouts::scale(w, h);
+            let beside = |x: f32, y: f32| Rect { x: w as f32 - (1024.0 - x) * k, y: y * k, w: 104.45 * k, h: 110.0 * k };
+            let probed = vec![beside(906.77, 33.0), beside(906.77, 145.0), beside(818.0, 269.0), beside(818.0, 379.0), beside(818.0, 489.0), beside(458.0, 349.0)];
+            for (label, icons, at) in [("below a column", layouts::mac(w, h, 4), 3), ("between the icons of the probe's runner", probed, 1)] {
+                let with = Scene { width: w, height: h, icons };
+                let icon = with.icons[at];
+                let mut without = with.clone();
+                without.icons.remove(at);
+                let made = states(photo, &[&without, &with]);
+                let area = desk::near(&icon, 1.6 * icon.h, w, h);
+                let (grown, shrunk) = (scooch_core::banks(&made[0], &made[1], area, &EVEN_STEPS), scooch_core::banks(&made[1], &made[0], area, &EVEN_STEPS));
+                let rose = made[0].field.iter().zip(&made[1].field).map(|(before, after)| after - before).fold(f32::MIN, f32::max);
+                println!("{name} {w}x{h} {label}: a joined new bank of {} px there at {EVEN_STEPS:?} {:.3?}, deleted {} px left {:.3?}, the field rose at most {rose:.5} units anywhere", grown.came, grown.there, shrunk.went, shrunk.left);
+                let (gain, loss) = (scooch_core::change(&made[0].field, &made[1].field), scooch_core::change(&made[1].field, &made[0].field));
+                assert!(gain[0] > 0.0 && gain[1] == 0.0 && loss == [0.0, gain[0]], "{name} {w}x{h} {label}: a new icon is not seen as a glide that only gains scenery, {gain:?} and back {loss:?}, the field rose {rose} units somewhere");
+                assert!(grown.came > 400 && shrunk.went.abs_diff(grown.came) * 20 <= grown.came, "{name} {w}x{h} {label}: a new icon brought {} px of bank and deleting the icon took {}", grown.came, shrunk.went);
+                assert!(grown.there[1] > 0.0, "{name} {w}x{h} {label}: a joined new bank shows nothing by 0.1");
+                assert!(grown.there.windows(2).all(|pair| pair[1] >= pair[0]), "{name} {w}x{h} {label}: a joined new bank fell back {:.3?}", grown.there);
+                assert!(shrunk.left.windows(2).all(|pair| pair[1] <= pair[0]), "{name} {w}x{h} {label}: a joined deleted bank came back {:.3?}", shrunk.left);
+                for (s, least, most) in EVEN_SHARES {
+                    let at = EVEN_STEPS.iter().position(|step| *step == s).expect("step");
+                    let back = EVEN_STEPS.iter().position(|step| (*step - (1.0 - s)).abs() < 1e-6).expect("mirror step");
+                    assert!((least..=most).contains(&grown.there[at]), "{name} {w}x{h} {label}: at {s} a joined new bank is {:.3} there, wanted {least} to {most}", grown.there[at]);
+                    assert!((least..=most).contains(&shrunk.left[back]), "{name} {w}x{h} {label}: at {} a joined deleted bank is {:.3} left, wanted {least} to {most}", 1.0 - s, shrunk.left[back]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_far_drag_shows_both_banks_mid_glide() {
+    for name in EVEN_PHOTOS {
+        for (w, h) in EVEN_SCREENS {
+            let lone = lone(name, w, h, (0.22, 0.3));
+            let far = placed(&lone, (0.58 * w as f32, 0.62 * h as f32));
+            let made = states(lone.photo, &[&lone.with, &far]);
+            let reach = 1.6 * lone.icon.h;
+            let (old, new) = (scooch_core::banks(&made[0], &made[1], desk::near(&lone.icon, reach, w, h), &[0.5]), scooch_core::banks(&made[0], &made[1], desk::near(&far.icons[far.icons.len() - 1], reach, w, h), &[0.5]));
+            println!("{name} {w}x{h}: mid glide {:.3} of the old bank of {} px is left and {:.3} of the new bank of {} px is there", old.left[0], old.went, new.there[0], new.came);
+            assert!(old.went > 400 && new.came > 400 && old.came == 0 && new.went == 0, "{name} {w}x{h}: the two banks touch or are missing, old {} px, new {} px", old.went, new.came);
+            assert!(old.left[0] + new.there[0] >= 0.7, "{name} {w}x{h}: mid glide the two banks add up to {:.3}", old.left[0] + new.there[0]);
+        }
+    }
+}
+
+fn turns(line: &[i32], least: i32) -> usize {
+    let (mut turns, mut way, mut from) = (0, 0, line[0]);
+    for value in &line[1..] {
+        let moved = value - from;
+        if moved * way > 0 {
+            from = *value;
+        } else if moved.abs() >= least {
+            turns += usize::from(way != 0);
+            way = moved.signum();
+            from = *value;
+        }
+    }
+    turns
+}
+
+#[test]
+fn a_short_drag_keeps_the_shared_bank_whole() {
+    for name in EVEN_PHOTOS {
+        for (w, h) in EVEN_SCREENS {
+            let lone = lone(name, w, h, (0.3, 0.42));
+            let near = placed(&lone, (lone.icon.x + 0.5 * lone.icon.h, lone.icon.y));
+            let made = states(lone.photo, &[&lone.with, &near]);
+            let area = desk::near(&lone.icon, 1.6 * lone.icon.h, w, h);
+            let frames: Vec<image::RgbaImage> = (0..=20).map(|k| scooch_core::frame_layers(&made[0], &made[1], k as f32 / 20.0).scenery).collect();
+            let (first, last) = (frames[0].as_raw(), frames[20].as_raw());
+            let width = w as usize;
+            let both: Vec<usize> = (area[1] as usize..area[3] as usize).flat_map(|y| (area[0] as usize..area[2] as usize).map(move |x| y * width + x)).filter(|p| first[p * 4 + 3] >= 250 && last[p * 4 + 3] >= 250).collect();
+            let (mut lowest, mut most, mut step) = (255i32, 0usize, 0i32);
+            for p in &both {
+                for c in 0..4 {
+                    let line: Vec<i32> = frames.iter().map(|frame| frame.as_raw()[p * 4 + c] as i32).collect();
+                    most = most.max(turns(&line, 8));
+                    step = step.max(line.windows(2).map(|pair| (pair[1] - pair[0]).abs()).max().unwrap_or(0));
+                    if c == 3 {
+                        lowest = lowest.min(line.iter().copied().min().unwrap_or(0));
+                    }
+                }
+            }
+            println!("{name} {w}x{h}: {} px inside both banks, lowest cover {lowest} of 255, most turns of a colour by 8 or more {most}, largest change in a twentieth of the glide {step} of 255", both.len());
+            assert!(both.len() > 400, "{name} {w}x{h}: the two banks share only {} px", both.len());
+            assert!(lowest >= 250, "{name} {w}x{h}: a pixel inside both banks dipped to a cover of {lowest}");
+            assert!(most <= 1, "{name} {w}x{h}: a pixel inside both banks flickered, its colour turned back {most} times");
+        }
     }
 }

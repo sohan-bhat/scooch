@@ -9,10 +9,11 @@
 //! |---|---|---|---|---|
 //! | `canvas` | `canvas_width` x `canvas_height`, long side at most twice the output's and at most 8192 | RGBA8 sRGB with mipmaps, alpha 1 | linear, mipmap linear | clamp to edge |
 //! | `map_a`, `map_b` | `max(width, height)` x 2, row 0 `xmap`, row 1 `ymap`, padded with the last value | R32F, canvas coordinate from 0 to 1 | none, read with texel fetch | clamp to edge |
+//! | `follows` | `max(width, height)` x 4, the rows of [`follow_row`] for the x and y of state a and then of state b, padded with the last value; WGSL only, the GLSL frame solves the same places per pixel | R32F, a place in output pixels | none, read with texel fetch | clamp to edge |
 //! | `field_a`, `field_b` | `grid_width` x `grid_height`, a quarter of the output | R16F, distance to the scenery's edge in icon units, negative inside; past an island it is stretched so the shallows end at 1.1 | linear | clamp to edge |
 //! | `look_a`, `look_b` | `grid_width` x `grid_height` | RGBA8 unorm: kind (1 cloud, 0 island, and on mist the strength of the soft edge), mark (on clouds the piled puff arcs, on islands the foam strength), broad light, facing with 0.5 for none | linear | clamp to edge |
 //! | `pad_a`, `pad_b` | `grid_width` x `grid_height` | RGBA8 sRGB: calm color, alpha is the pad weight | linear | clamp to edge |
-//! | `paints_a`, `paints_b` | `paint_width` x `paint_height` x 8 layers, a sixteenth of the output | RGBA8 sRGB array: shallows gain over 4 (alpha land opacity), foam, dry sand (alpha land opacity), wet sand, cloud shade (alpha cloud opacity), cloud light, cloud underside, each holding the mist tone where mist belongs, and in the last layer the mist share in red, which makes mist shrink and swell in a glide like land, the opening under each icon in green, read where the pixel is on screen, and the subject guard in alpha, read where each state showed the picture now on screen | linear | clamp to edge |
+//! | `paints_a`, `paints_b` | `paint_width` x `paint_height` x 8 layers, a sixteenth of the output | RGBA8 sRGB array: shallows gain over 4 (alpha land opacity), foam, dry sand (alpha land opacity), wet sand, cloud shade (alpha cloud opacity), cloud light, cloud underside, each holding the mist tone where mist belongs, and in the last layer the mist share in red, which makes mist shrink and swell in a glide like land, the opening under each icon in green, read where the pixel is on screen, the depth of the deepest scenery within 2 units in blue, where 1 stands for 2 units, and the subject guard in alpha, read where each state showed the picture now on screen | linear | clamp to edge |
 //! | `ramps_a`, `ramps_b` | 512 x 2 | RGBA8 unorm: row 0 shallows, foam line, sand, wet sand; row 1 cloud body, lit band, underside, unused | linear | clamp to edge |
 //!
 //! | Uniform | Meaning |
@@ -26,11 +27,13 @@
 //! | `grain` (`grain_amount` in GLSL) | strength of the sand grain, a hash of the pixel |
 //! | `core_lift`, `core_drop` | span and floor of the cloud mark: a cloud's tone is scaled by `1 + mark * core_lift - core_drop` |
 //! | `volume_lit`, `volume_dark` | how far broad light lifts a cloud toward its light tone, and how far the underside darkens it |
-//! | `grain_scale` | how far a glide shrinks what only bundle A covers and grows what only bundle B covers, in units |
+//! | `grain_scale` | the power of `s` that paces scenery standing alone in a glide, so a bank gains and loses its area evenly |
 //! | `grain_floor` | the field range over which a glide hands the look from A to B |
-//! | `shadow` (`shadow_at` in GLSL) | how deep an overlap of the two bundles a glide eats mid way, in units, and the change between them, the largest at the pixel and at four points 0.3 units away on the diagonals, below which it eats nothing |
-//! | `spare` | 0 dissolves sky scenery, which never passes both end states, and shrinks and grows land, which passes them by at most `shadow` and only near a change, 1 dissolves all of it, kept for comparison |
-//! | `rim`, `belly`, `grain_lod` | unused, kept so the block keeps its layout |
+//! | `shadow` (`shadow_at` in GLSL) | how far past its own depth a glide lifts scenery that only one bundle holds, in units, and the room between the scenery of the two bundles, in units, over which the pace goes from `s` to its power |
+//! | `spare` | 0 dissolves sky scenery and shrinks and grows land and mist, which stay inside the two end states, 1 dissolves all of it, kept for comparison |
+//! | `rise` | the two numbers of [`change`], both 0 for a glide that moves scenery |
+//! | `rim`, `belly` | the four numbers of [`paces`] for this frame's `s`; a still of one state may leave them at 0 |
+//! | `grain_lod` | unused, kept so the block keeps its layout |
 
 mod analysis;
 mod area;
@@ -234,6 +237,30 @@ pub fn belonging_map(image: &RgbImage, analysis: &Analysis, placement: &Placemen
 #[doc(hidden)]
 pub fn frame_through(a: &Bundle, b: &Bundle, s: f32) -> RgbImage {
     bundle::frame_through(a, b, s)
+}
+
+#[doc(hidden)]
+pub use bundle::Banks;
+
+/// One row of the `follows` table of a glide frame at eased progress `s`. `own` is this state's x map or y map as 32 bit numbers and `other` the other state's. Entry `i` is the place in this state's own frame, in pixels with centres at half steps, that shows the picture point which pixel `i` shows in the glide frame, so the subject guard is read where the subject lies. A host that glides fills the four rows for every frame, state a's x and y with `s` and then state b's with `1 - s`, each padded to the longer side, so no pixel inverts a map. For two states with the same maps every entry is `i + 0.5`.
+pub fn follow_row(own: &[f32], other: &[f32], s: f32) -> Vec<f32> {
+    bundle::follow_row(own, other, s)
+}
+
+/// The `rim` and `belly` uniforms of a glide frame at eased progress `s`, with `rise` the `grain_scale` constant. `rim` is `1 - s` and `s` to the power `rise`, the pace of a bank that stands alone, and `belly` the same two to the power 0.7, the pace of new scenery beside a neighbour. A host that glides sets the four numbers for every frame, so no pixel takes a power.
+pub fn paces(s: f32, rise: f32) -> [f32; 4] {
+    bundle::paces(s, rise)
+}
+
+/// The `rise` uniform for a glide from the field `a` to the field `b`. The first number is the depth in units of the deepest new scenery when the glide only gains scenery, such as a new icon, and the second the depth of the deepest scenery that leaves when the glide only loses scenery, such as a deleted icon. Both are 0 for every other glide. In a glide that only gains scenery the old scenery stands still and the new scenery rises from its deepest place, whether or not it joins a neighbour, and a glide that only loses scenery runs the other way.
+pub fn change(a: &[f32], b: &[f32]) -> [f32; 2] {
+    bundle::change(a, b)
+}
+
+/// How far the banks inside the pixel box `x0, y0, x1, y1` have come at each eased time in `steps` of a glide from `a` to `b`. Every frame's scenery is laid over the picture as `b` shows it, so a picture that moves in the glide does not count. `came` counts the pixels that solid scenery covers in `b` and less than half covers in `a`, where the colour differs by at least 24 of 255, and `there` is the share of them whose colour has moved at least half way to its last colour. `went` and `left` say the same of the pixels that lose their solid scenery, as the share that has not yet moved half way.
+#[doc(hidden)]
+pub fn banks(a: &Bundle, b: &Bundle, area: [u32; 4], steps: &[f32]) -> Banks {
+    bundle::banks(a, b, area, steps)
 }
 
 pub fn frame_dissolve(a: &Bundle, b: &Bundle, s: f32) -> RgbImage {

@@ -106,6 +106,7 @@ pub(crate) fn pipes(device: &wgpu::Device) -> Result<Pipes, String> {
     entries.push(texture_entry(12, true, wgpu::TextureViewDimension::D2Array));
     entries.push(texture_entry(13, true, flat));
     entries.push(texture_entry(14, true, flat));
+    entries.push(texture_entry(15, false, flat));
     let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("frame"), entries: &entries });
     let frame = pipeline(device, "frame", FRAME, "cover", "draw", &frame_layout);
     let still_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("still"), entries: &[texture_entry(0, false, flat)] });
@@ -147,11 +148,16 @@ pub struct Still {
     pub height: u32,
 }
 
+type Maps = Arc<[Vec<f32>; 4]>;
+
 #[derive(Clone)]
 struct Pair {
     bind: wgpu::BindGroup,
     uniform: wgpu::Buffer,
     values: [f32; 28],
+    follow: wgpu::Texture,
+    maps: Option<Maps>,
+    long: u32,
 }
 
 #[derive(Clone)]
@@ -170,6 +176,7 @@ struct Shape {
     canvas_width: u32,
     xmap: Vec<f64>,
     ymap: Vec<f64>,
+    field: Arc<Vec<f32>>,
     constants: Constants,
 }
 
@@ -183,6 +190,7 @@ impl Shape {
             canvas_width: bundle.canvas_width,
             xmap: bundle.xmap.clone(),
             ymap: bundle.ymap.clone(),
+            field: Arc::new(bundle.field.clone()),
             constants: bundle.constants,
         }
     }
@@ -228,6 +236,10 @@ pub fn step(scale: f32, frames: u32, slow: u32, frame: Duration, period: Duratio
     } else {
         SCALES[index]
     }
+}
+
+fn narrow(map: &[f64]) -> Vec<f32> {
+    map.iter().map(|value| *value as f32).collect()
 }
 
 fn resample(map: &[f64], from: u32, to: u32) -> Vec<f64> {
@@ -562,7 +574,8 @@ impl Gpu {
         }
     }
 
-    fn pair(&self, pipes: &Pipes, picture: &Picture, first: (&Shape, &Tables), second: &Tables, size: (u32, u32)) -> Pair {
+    fn pair(&self, pipes: &Pipes, picture: &Picture, first: (&Shape, &Tables), second: &Tables, size: (u32, u32), moves: ([f32; 2], Option<Maps>)) -> Pair {
+        let (rise, maps) = moves;
         let (shape, a) = first;
         let b = second;
         let c = shape.constants;
@@ -595,17 +608,22 @@ impl Gpu {
             c.rim[1],
             c.belly[0],
             c.belly[1],
-            0.0,
-            0.0,
+            rise[0],
+            rise[1],
         ];
         let uniform = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("frame"), size: 112, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let views = [&picture.view, &a.map, &b.map, &a.field, &b.field, &a.look, &b.look, &a.pad, &b.pad, &a.paints, &b.paints, &a.ramps, &b.ramps];
+        let long = size.0.max(size.1).max(1);
+        let follow = self.texture("follow", (long, 4, 1), wgpu::TextureFormat::R32Float, 1);
+        let still: Vec<u8> = (0..4).flat_map(|_| (0..long).map(|i| i as f32 + 0.5)).flat_map(f32::to_le_bytes).collect();
+        self.write(&follow, 0, (long, 4, 1), 4, &still);
+        let followed = Self::view(&follow, wgpu::TextureViewDimension::D2);
+        let views = [&picture.view, &a.map, &b.map, &a.field, &b.field, &a.look, &b.look, &a.pad, &b.pad, &a.paints, &b.paints, &a.ramps, &b.ramps, &followed];
         let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&pipes.sampler) }];
         for (index, view) in views.iter().enumerate() {
             entries.push(wgpu::BindGroupEntry { binding: index as u32 + 2, resource: wgpu::BindingResource::TextureView(view) });
         }
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("frame"), layout: &pipes.frame_layout, entries: &entries });
-        Pair { bind, uniform, values }
+        Pair { bind, uniform, values, follow, maps, long }
     }
 
     pub fn side(&self, bundle: &Bundle) -> Result<Side, String> {
@@ -630,10 +648,12 @@ impl Gpu {
             return Err("the two tables are for screens of different sizes".into());
         }
         let size = (a.shape.width, a.shape.height);
+        let rise = scooch_core::change(&a.shape.field, &b.shape.field);
+        let maps = (a.shape.xmap != b.shape.xmap || a.shape.ymap != b.shape.ymap).then(|| Arc::new([&a.shape.xmap, &a.shape.ymap, &b.shape.xmap, &b.shape.ymap].map(|map| narrow(map))));
         let full = Set {
-            ab: self.pair(pipes, picture, (&a.shape, &a.tables), &b.tables, size),
-            aa: self.pair(pipes, picture, (&a.shape, &a.tables), &a.tables, size),
-            bb: self.pair(pipes, picture, (&b.shape, &b.tables), &b.tables, size),
+            ab: self.pair(pipes, picture, (&a.shape, &a.tables), &b.tables, size, (rise, maps)),
+            aa: self.pair(pipes, picture, (&a.shape, &a.tables), &a.tables, size, ([0.0; 2], None)),
+            bb: self.pair(pipes, picture, (&b.shape, &b.tables), &b.tables, size, ([0.0; 2], None)),
         };
         Ok(Glide { compatible: a.mirrored == b.mirrored, full, picture: picture.clone(), tables: (a.tables.clone(), b.tables.clone()), shapes: (a.shape.clone(), b.shape.clone()), scaled: Mutex::new(Vec::new()), width: size.0, height: size.1 })
     }
@@ -647,15 +667,16 @@ impl Gpu {
             return found;
         }
         let size = scaled_size(glide.width, glide.height, scale);
-        let shrink = |shape: &Shape, tables: &Tables| -> Tables {
-            let map = self.map(&resample(&shape.xmap, shape.width, size.0), &resample(&shape.ymap, shape.height, size.1), size.0, size.1);
-            Tables { map, ..tables.clone() }
-        };
-        let (first, second) = (shrink(&glide.shapes.0, &glide.tables.0), shrink(&glide.shapes.1, &glide.tables.1));
+        let small = |shape: &Shape| (resample(&shape.xmap, shape.width, size.0), resample(&shape.ymap, shape.height, size.1));
+        let ((ax, ay), (bx, by)) = (small(&glide.shapes.0), small(&glide.shapes.1));
+        let first = Tables { map: self.map(&ax, &ay, size.0, size.1), ..glide.tables.0.clone() };
+        let second = Tables { map: self.map(&bx, &by, size.0, size.1), ..glide.tables.1.clone() };
+        let rise = scooch_core::change(&glide.shapes.0.field, &glide.shapes.1.field);
+        let maps = (ax != bx || ay != by).then(|| Arc::new([&ax, &ay, &bx, &by].map(|map| narrow(map))));
         let set = Set {
-            ab: self.pair(pipes, &glide.picture, (&glide.shapes.0, &first), &second, size),
-            aa: self.pair(pipes, &glide.picture, (&glide.shapes.0, &first), &first, size),
-            bb: self.pair(pipes, &glide.picture, (&glide.shapes.1, &second), &second, size),
+            ab: self.pair(pipes, &glide.picture, (&glide.shapes.0, &first), &second, size, (rise, maps)),
+            aa: self.pair(pipes, &glide.picture, (&glide.shapes.0, &first), &first, size, ([0.0; 2], None)),
+            bb: self.pair(pipes, &glide.picture, (&glide.shapes.1, &second), &second, size, ([0.0; 2], None)),
         };
         if let Ok(mut scaled) = glide.scaled.lock() {
             scaled.push((key, set.clone()));
@@ -714,8 +735,19 @@ impl Gpu {
     fn draw_pair(&self, pass: &mut wgpu::RenderPass<'_>, pipes: &Pipes, pair: &Pair, s: f32, k: f32) {
         let mut values = pair.values;
         values[6] = s;
+        let paces = scooch_core::paces(s, values[12]);
+        values[22..26].copy_from_slice(&paces);
         let bytes: Vec<u8> = values.iter().flat_map(|value| value.to_le_bytes()).collect();
         self.queue.write_buffer(&pair.uniform, 0, &bytes);
+        if let Some(maps) = pair.maps.as_deref() {
+            let rows = [scooch_core::follow_row(&maps[0], &maps[2], s), scooch_core::follow_row(&maps[1], &maps[3], s), scooch_core::follow_row(&maps[2], &maps[0], 1.0 - s), scooch_core::follow_row(&maps[3], &maps[1], 1.0 - s)];
+            let mut follows = Vec::with_capacity(pair.long as usize * 16);
+            for row in &rows {
+                let last = row.last().copied().unwrap_or(0.5);
+                follows.extend((0..pair.long as usize).flat_map(|i| row.get(i).copied().unwrap_or(last).to_le_bytes()));
+            }
+            self.write(&pair.follow, 0, (pair.long, 4, 1), 4, &follows);
+        }
         let k = f64::from(k.clamp(0.0, 1.0));
         pass.set_pipeline(&pipes.frame);
         pass.set_blend_constant(wgpu::Color { r: k, g: k, b: k, a: k });

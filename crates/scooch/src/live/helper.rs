@@ -256,14 +256,21 @@ mod running {
             }
         }
 
-        fn finish(self, gpu: &Gpu) -> Result<(Arc<Still>, &'static str), String> {
+        fn finish(self, gpu: &Gpu, lap: &dyn Fn(&'static str)) -> Result<(Arc<Still>, &'static str), String> {
             let fetched = match self {
                 Source::Kept(still) => return Ok((still, "kept")),
                 Source::Missing => return Err("open needs the still the system shows now".into()),
-                Source::Loading(handle) => handle.join().unwrap_or_else(|_| Err("the still could not be read".into())),
-                Source::Here(stills, decode) => fetch(&stills, decode),
+                Source::Loading(handle) => {
+                    lap("decode");
+                    handle.join().unwrap_or_else(|_| Err("the still could not be read".into()))
+                }
+                Source::Here(stills, decode) => {
+                    lap("decode");
+                    fetch(&stills, decode)
+                }
             };
             let (image, from) = fetched?;
+            lap("upload");
             let still = match image {
                 Image::Rgb(image) => gpu.still(&image)?,
                 Image::Rgba(raw) => gpu.still_rgba(raw.width, raw.height, raw.rgba())?,
@@ -274,7 +281,7 @@ mod running {
 
     enum Job {
         Glide { a: PathBuf, b: PathBuf, ms: u32, loaded: Vec<Loaded>, asked: Instant, scale: f32 },
-        Settle { still: PathBuf, ms: u32 },
+        Settle { still: PathBuf, ms: u32, mark: Option<u32> },
         Stop,
     }
 
@@ -286,8 +293,9 @@ mod running {
         Timed { timed: Option<Duration> },
         Presented { id: u32, result: Result<(), String>, first: u64, still: &'static str },
         Glided { id: u32, frames: u32, slow: u32, first: u64, scale: f32, timed: Option<Duration> },
-        Settled { id: u32 },
+        Settled { id: u32, mark: Option<u32> },
         Drew { id: u32, frames: String },
+        Lap { id: u32, name: &'static str, at: Instant },
         Broke { id: u32, why: String },
         Stopped { id: u32 },
         Kept { path: PathBuf, still: Arc<Still> },
@@ -320,10 +328,19 @@ mod running {
         told: Option<String>,
         primed: Option<Primed>,
         drawn: Option<(u64, &'static str)>,
+        laps: Vec<(&'static str, Instant)>,
+        lapped: usize,
     }
 
     fn spent(since: Instant) -> u64 {
         since.elapsed().as_millis() as u64
+    }
+
+    fn apart(from: Instant, at: Instant) -> i64 {
+        match at.checked_duration_since(from) {
+            Some(after) => after.as_millis() as i64,
+            None => -(from.duration_since(at).as_millis() as i64),
+        }
     }
 
     enum Win<P: Platform> {
@@ -342,11 +359,12 @@ mod running {
         make: u64,
         present: u64,
         asked: Instant,
+        laps: Vec<(&'static str, Instant)>,
     }
 
     impl<P: Platform> Pane<P> {
         fn new(screen: Screen, hints: Hints, stills: Stills) -> Self {
-            Self { screen, hints, stills, win: Some(Win::Making(None)), steps: Vec::new(), make: 0, present: 0, asked: Instant::now() }
+            Self { screen, hints, stills, win: Some(Win::Making(None)), steps: Vec::new(), make: 0, present: 0, asked: Instant::now(), laps: Vec::new() }
         }
 
         fn fits(&self, screen: &Screen, hints: &Hints) -> bool {
@@ -374,6 +392,15 @@ mod running {
             }
         }
 
+        fn lap(&self, present: bool) -> Option<&'static str> {
+            match &self.win {
+                Some(Win::Making(_)) => Some("window"),
+                Some(Win::Made(_)) if present => Some("order"),
+                Some(Win::Presenting(..)) => Some("visible"),
+                _ => None,
+            }
+        }
+
         fn into_layer(self) -> Option<P::Layer> {
             match self.win {
                 Some(Win::Made(layer) | Win::Presenting(layer, _) | Win::Shown(layer)) => Some(layer),
@@ -383,6 +410,9 @@ mod running {
 
         fn step(&mut self, platform: &mut P, present: bool) -> Result<bool> {
             let started = Instant::now();
+            if let Some(lap) = self.lap(present).filter(|lap| self.laps.last().map(|(last, _)| *last) != Some(*lap)) {
+                self.laps.push((lap, started));
+            }
             let (win, worked) = match self.win.take() {
                 Some(Win::Making(making)) => {
                     let made = platform.make(&self.screen, &self.hints, making)?;
@@ -441,6 +471,7 @@ mod running {
         pane: Pane<P>,
         found: bool,
         window: Option<u64>,
+        lapped: usize,
     }
 
     struct Helper<P: Platform> {
@@ -735,6 +766,8 @@ mod running {
     }
 
     fn render<P: Platform>(start: Start, jobs: Receiver<Job>, events: Sender<Event>, waker: Waker) {
+        #[cfg(target_os = "macos")]
+        crate::platform::macos::hurry();
         let tell = |event: Event| {
             let _ = events.send(event);
             waker();
@@ -742,7 +775,11 @@ mod running {
         let Start { id, gpu, surface, source, stills, size, period, commit, mut ticks } = start;
         let begun = Instant::now();
         let interval = period;
-        let made = source.finish(&gpu).and_then(|(first, from)| gpu.screen(surface.0, size.0, size.1).map(|screen| (first, from, screen)));
+        let lap = |name: &'static str| tell(Event::Lap { id, name, at: Instant::now() });
+        let made = source.finish(&gpu, &lap).and_then(|(first, from)| {
+            lap("surface");
+            gpu.screen(surface.0, size.0, size.1).map(|screen| (first, from, screen))
+        });
         let (first, from, mut screen) = match made {
             Ok(made) => made,
             Err(why) => {
@@ -756,6 +793,7 @@ mod running {
         }
         let mut reel = Reel::new(first);
         let head = layer_head(&screen, interval, ticks.is_some());
+        lap("present");
         let started = Instant::now();
         let mut began = Some(started);
         let result = P::frame(|| screen.show(&looks(&reel.shown)));
@@ -769,6 +807,7 @@ mod running {
         let mut prepared: Option<Prepared> = stills.tables.as_deref().filter(|_| ok).and_then(|path| side_of(&gpu, path).ok().map(|(key, side)| (path.to_path_buf(), key, side)));
         let slow_after = period.mul_f32(1.5);
         let mut decoding: Option<(Receiver<Result<RgbImage, String>>, PathBuf)> = None;
+        let mut marked: Option<u32> = None;
         let mut stop = !ok;
         while !stop {
             let job = if reel.animating() {
@@ -786,6 +825,7 @@ mod running {
                     let before = std::mem::replace(&mut screen.scale, scale);
                     match build_glide(&gpu, (&a, &b), &loaded, prepared.take()) {
                         Ok(glide) => {
+                            marked = None;
                             if let Some(ended) = reel.glide(glide, ms, asked, Instant::now()) {
                                 tell(Event::Drew { id, frames: headed(&head, std::mem::take(&mut drew)) });
                                 tell(Event::Glided { id, frames: ended.frames, slow: ended.slow, first: ended.first, scale: before, timed: None });
@@ -794,7 +834,7 @@ mod running {
                         Err(why) => tell(Event::Broke { id, why }),
                     }
                 }
-                Some(Job::Settle { still, ms }) => {
+                Some(Job::Settle { still, ms, mark }) => {
                     let (sender, incoming) = mpsc::channel();
                     let path = still.clone();
                     let spawned = std::thread::Builder::new().name("scooch-live-decode".into()).spawn(move || {
@@ -804,6 +844,7 @@ mod running {
                         Ok(_) => {
                             decoding = Some((incoming, path));
                             reel.settle(ms);
+                            marked = mark;
                         }
                         Err(error) => tell(Event::Broke { id, why: format!("could not start the decode thread {error}") }),
                     }
@@ -874,7 +915,7 @@ mod running {
                     P::composed();
                     reel.presented(layers, step, now, slow_after);
                     tell(Event::Drew { id, frames: headed(&head, std::mem::take(&mut drew)) });
-                    tell(Event::Settled { id });
+                    tell(Event::Settled { id, mark: marked.take() });
                 }
                 Step::Moving | Step::Fading => {
                     reel.presented(layers, step, now, slow_after);
@@ -1186,7 +1227,7 @@ mod running {
                 }
             };
             let found = pane.made() || pane.shown();
-            self.pending.push(Pending { id, stills, asked: Instant::now(), pane, found, window: None });
+            self.pending.push(Pending { id, stills, asked: Instant::now(), pane, found, window: None, lapped: 0 });
             if self.gpu.is_none() && self.running.is_none() {
                 let hints = self.hints.clone();
                 self.warm(hints, (None, None, 0), None, None, false);
@@ -1202,6 +1243,7 @@ mod running {
             live.touched = live.asked;
             let drawn = live.drawn;
             self.layers.insert(id, live);
+            self.tell_laps(id);
             if let Some((first, still)) = drawn {
                 self.reveal(id, Ok(()), first, still);
             }
@@ -1237,16 +1279,22 @@ mod running {
                     index += 1;
                     continue;
                 }
-                match pending.pane.step(&mut self.platform, true) {
+                let stepped = pending.pane.step(&mut self.platform, true);
+                let (id, asked) = (pending.id, pending.asked);
+                let fresh: Vec<(&'static str, i64)> = pending.pane.laps[pending.lapped..].iter().map(|(name, at)| (*name, apart(asked, *at))).collect();
+                pending.lapped = pending.pane.laps.len();
+                if pending.window.is_none() && pending.pane.shown() {
+                    pending.window = Some(spent(asked));
+                }
+                for (name, at) in fresh {
+                    self.tell(Reply::Lap { id, name: name.to_string(), at });
+                }
+                match stepped {
                     Ok(did) => {
                         worked |= did;
-                        if pending.window.is_none() && pending.pane.shown() {
-                            pending.window = Some(spent(pending.asked));
-                        }
                         index += 1;
                     }
                     Err(error) => {
-                        let id = pending.id;
                         self.pending.remove(index);
                         self.fail(Some(id), format!("{error:#}"));
                     }
@@ -1280,7 +1328,7 @@ mod running {
                     let id = self.next_primed;
                     self.next_primed = self.next_primed.wrapping_add(1).max(PRIMED);
                     let primed = Primed { screen: early.screen.clone(), hints: early.hints.clone(), still: early.stills.still.clone() };
-                    let pending = Pending { id, stills: early.stills.clone(), asked: early.asked, window: Some(spent(early.asked)), found: true, pane: early };
+                    let pending = Pending { id, stills: early.stills.clone(), asked: early.asked, window: Some(spent(early.asked)), found: true, pane: early, lapped: 0 };
                     self.launch(pending, gpu, Some(primed));
                     if self.layers.contains_key(&id) {
                         self.primed = Some(id);
@@ -1290,7 +1338,8 @@ mod running {
         }
 
         fn launch(&mut self, pending: Pending<P>, gpu: Gpu, primed: Option<Primed>) {
-            let Pending { id, stills, asked, mut pane, found, window } = pending;
+            let Pending { id, stills, asked, mut pane, found, window, lapped } = pending;
+            let laps = std::mem::take(&mut pane.laps);
             let split = Split { window: window.unwrap_or_else(|| spent(asked)), make: pane.make, present: pane.present, found, steps: std::mem::take(&mut pane.steps) };
             let Some(layer) = pane.into_layer() else {
                 if primed.is_none() {
@@ -1311,7 +1360,20 @@ mod running {
                 return;
             }
             let now = Instant::now();
-            self.layers.insert(id, Live { layer: Some(layer), jobs, split, asked, touched: now, shown: false, stopped: false, closing: None, told: None, primed, drawn: None });
+            self.layers.insert(id, Live { layer: Some(layer), jobs, split, asked, touched: now, shown: false, stopped: false, closing: None, told: None, primed, drawn: None, laps, lapped });
+        }
+
+        fn tell_laps(&mut self, id: u32) {
+            let Some(live) = self.layers.get_mut(&id) else { return };
+            if live.primed.is_some() || live.closing.is_some() {
+                return;
+            }
+            let asked = live.asked;
+            let fresh: Vec<(&'static str, i64)> = live.laps[live.lapped..].iter().map(|(name, at)| (*name, apart(asked, *at))).collect();
+            live.lapped = live.laps.len();
+            for (name, at) in fresh {
+                self.tell(Reply::Lap { id, name: name.to_string(), at });
+            }
         }
 
         fn begin_close(&mut self, id: u32, answer: bool) {
@@ -1403,9 +1465,9 @@ mod running {
                     let job = Job::Glide { a, b, ms, loaded, asked: Instant::now(), scale: self.scale };
                     self.send_job(id, job, Duration::from_millis(u64::from(ms.min(LONGEST))));
                 }
-                Command::Settle { id, still, ms } => {
+                Command::Settle { id, still, ms, mark } => {
                     let ms = ms.unwrap_or(SETTLE);
-                    self.send_job(id, Job::Settle { still, ms }, Duration::from_millis(u64::from(ms.min(LONGEST))));
+                    self.send_job(id, Job::Settle { still, ms, mark }, Duration::from_millis(u64::from(ms.min(LONGEST))));
                 }
                 Command::Close { id } => self.begin_close(id, true),
                 Command::Unprime { screen } => self.unprime(screen),
@@ -1478,6 +1540,10 @@ mod running {
 
         fn reveal(&mut self, id: u32, result: Result<(), String>, first: u64, still: &'static str) {
             let revealing = Instant::now();
+            if let Some(live) = self.layers.get_mut(&id) {
+                live.laps.push(("reveal", revealing));
+            }
+            self.tell_laps(id);
             let shown = match (result, self.layers.get(&id).and_then(|live| live.layer.as_ref())) {
                 (Ok(()), Some(layer)) => self.platform.show(layer).map_err(|error| format!("{error:#}")),
                 (Ok(()), None) => Err("the layer window is gone".to_string()),
@@ -1570,12 +1636,19 @@ mod running {
                     let id = self.aliases.get(&id).copied().unwrap_or(id);
                     self.tell(Reply::Drew { id, frames });
                 }
-                Event::Settled { id } => {
+                Event::Lap { id, name, at } => {
+                    let id = self.aliases.get(&id).copied().unwrap_or(id);
+                    if let Some(live) = self.layers.get_mut(&id) {
+                        live.laps.push((name, at));
+                    }
+                    self.tell_laps(id);
+                }
+                Event::Settled { id, mark } => {
                     let id = self.aliases.get(&id).copied().unwrap_or(id);
                     if let Some(live) = self.layers.get_mut(&id) {
                         live.touched = Instant::now();
                     }
-                    self.tell(Reply::Settled { id });
+                    self.tell(Reply::Settled { id, mark });
                 }
                 Event::Broke { id, why } => {
                     let id = self.aliases.get(&id).copied().unwrap_or(id);
@@ -2022,6 +2095,10 @@ mod running {
             }
             let replies = pump(&mut helper, &inbox, &out, |replies| replies.iter().filter(|reply| matches!(reply, Reply::Glided { .. })).count() >= 2);
             assert!(!replies.iter().any(|reply| matches!(reply, Reply::Failed { .. })), "{replies:?}");
+            helper.event(Event::Command(Command::Settle { id: 1, still: first.still.clone(), ms: Some(20), mark: Some(41) }));
+            helper.event(Event::Command(Command::Settle { id: 2, still: second.still.clone(), ms: None, mark: None }));
+            let replies = pump(&mut helper, &inbox, &out, |replies| replies.iter().filter(|reply| matches!(reply, Reply::Settled { .. })).count() >= 2);
+            assert!(replies.contains(&Reply::Settled { id: 1, mark: Some(41) }) && replies.contains(&Reply::Settled { id: 2, mark: None }), "a settle answer did not carry the mark of its own settle {replies:?}");
             for id in [1, 2] {
                 helper.event(Event::Command(Command::Close { id }));
             }
@@ -2123,7 +2200,7 @@ mod running {
             let Ok(Build::Whole(layer, _)) = helper.platform.make(&screen, &Hints::default(), None) else { panic!("the fake made no layer") };
             let (jobs, _receiver) = mpsc::channel();
             let idle = Instant::now().checked_sub(LAYER_IDLE + Duration::from_millis(50)).unwrap_or_else(Instant::now);
-            helper.layers.insert(7, Live { layer: Some(layer), jobs, split: Split::default(), asked: idle, touched: idle, shown: true, stopped: true, closing: None, told: None, primed: None, drawn: None });
+            helper.layers.insert(7, Live { layer: Some(layer), jobs, split: Split::default(), asked: idle, touched: idle, shown: true, stopped: true, closing: None, told: None, primed: None, drawn: None, laps: Vec::new(), lapped: 0 });
             helper.sweep();
             let replies = out.replies();
             assert_eq!(helper.platform.closed, 1, "{replies:?}");
@@ -2138,7 +2215,7 @@ mod running {
             let screen = Screen { id: "stuck".into(), frame: Rect { x: 0.0, y: 0.0, w: 64.0, h: 48.0 }, scale: 1.0 };
             let Ok(Build::Whole(layer, _)) = helper.platform.make(&screen, &Hints::default(), None) else { panic!("the fake made no layer") };
             let (jobs, _receiver) = mpsc::channel();
-            helper.layers.insert(1, Live { layer: Some(layer), jobs, split: Split::default(), asked: Instant::now(), touched: Instant::now(), shown: true, stopped, closing: None, told: None, primed: None, drawn: None });
+            helper.layers.insert(1, Live { layer: Some(layer), jobs, split: Split::default(), asked: Instant::now(), touched: Instant::now(), shown: true, stopped, closing: None, told: None, primed: None, drawn: None, laps: Vec::new(), lapped: 0 });
             helper.begin_close(1, true);
             if let Some(live) = helper.layers.get_mut(&1) {
                 live.closing = Instant::now().checked_sub(STOP_WAIT + Duration::from_millis(50)).map(|since| (since, true));
@@ -2606,6 +2683,88 @@ mod running {
             }
             assert!(jump > 0.0, "the two pictures do not differ, so the check proves nothing");
             assert!(worst <= calm.max(jump / 8.0) * 1.5 + 0.25, "a step after the handover changed {worst:.2} on average, a step of the first glide at most {calm:.2}, and a jump to the first glide's end would change {jump:.2}");
+        }
+
+        #[test]
+        fn a_glide_sent_around_the_end_of_another_starts_and_moves_on_without_a_jump() {
+            let _device = DEVICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let gpu = match Gpu::new(false) {
+                Ok(gpu) => gpu,
+                Err(why) => {
+                    assert!(std::env::var_os("SCOOCH_NEED_ADAPTER").is_none(), "no adapter, and this runner must have one");
+                    println!("skipped: no adapter {why}");
+                    return;
+                }
+            };
+            let pair = pair();
+            let [width, height] = REEL;
+            let picture = gpu.picture(&scooch_core::canvas(&pair.image, width, height));
+            let stills: Vec<Arc<Still>> = pair.stills.iter().map(|image| Arc::new(gpu.still(image).expect("still"))).collect();
+            let shot = |layers: &[(Shown, f32)]| gpu.snapshot_at(width, height, &looks(layers), 1.0).expect("snapshot");
+            let length = crate::glide::GLIDE_MS;
+            let (end, tick, asked_after) = (u64::from(length), 16u64, 320u64);
+            let cases: [(&str, Option<u64>, u64); 5] = [
+                ("100 ms before the end of the first glide", Some(end - 100), 0),
+                ("10 ms before the end of the first glide", Some(end - 10), 0),
+                ("at the end of the first glide", Some(end), 0),
+                ("inside the settle fade", Some(end + tick + u64::from(SETTLE) / 2), 0),
+                ("50 ms after the settle closed", None, 50),
+            ];
+            for (name, fixed, after_settled) in cases {
+                let start = Instant::now();
+                let mut reel = Reel::new(stills[0].clone());
+                assert!(reel.glide(gpu.glide(&picture, &pair.a, &pair.b).expect("glide"), length, start, start).is_none());
+                let (mut calm, mut worst, mut jump) = (0.0f32, 0.0f32, 0.0f32);
+                let mut last: Option<RgbImage> = None;
+                let (mut sent, mut settled, mut asked) = (None::<u64>, None::<u64>, false);
+                let mut steps = Vec::new();
+                let mut at = 0u64;
+                while at < 3 * end && sent.is_none_or(|sent| at <= sent + end + 400) {
+                    let now = start + Duration::from_millis(at);
+                    if at == asked_after {
+                        reel.settle(SETTLE);
+                        reel.ready(stills[1].clone());
+                    }
+                    let due = match fixed {
+                        Some(when) => at >= when,
+                        None => settled.is_some_and(|settled| at >= settled + after_settled),
+                    };
+                    if sent.is_none() && due {
+                        jump = last.as_ref().map_or(0.0, |frame| mean_gap(frame, &pair.stills[1]));
+                        reel.glide(gpu.glide(&picture, &pair.b, &pair.a).expect("glide"), length, now, now);
+                        sent = Some(at);
+                    }
+                    if !asked && sent.is_some_and(|sent| at >= sent + asked_after) {
+                        reel.settle(SETTLE);
+                        reel.ready(stills[0].clone());
+                        asked = true;
+                    }
+                    if let Some((layers, step)) = reel.next(now) {
+                        let frame = shot(&layers);
+                        if let Some(before) = last.as_ref() {
+                            let gap = mean_gap(before, &frame);
+                            if sent.is_some() {
+                                worst = worst.max(gap);
+                            } else {
+                                calm = calm.max(gap);
+                            }
+                        }
+                        last = Some(frame);
+                        if step == Step::Settled && sent.is_none() {
+                            settled = settled.or(Some(at));
+                        }
+                        steps.push(step);
+                        reel.presented(layers, step, now, Duration::from_millis(25));
+                    }
+                    at += tick;
+                }
+                let landed = last.as_ref().map_or(f32::MAX, |frame| mean_gap(frame, &pair.stills[0]));
+                println!("{name}: sent {sent:?} ms after the first glide began, the first glide settled at {settled:?} ms, largest step before {calm:.2}, after {worst:.2}, a jump to the first glide's end would change {jump:.2}, the last frame is {landed:.2} from the second still");
+                assert!(sent.is_some() && calm > 0.0, "{name}: the second glide was never sent or the first glide never moved");
+                assert_eq!(steps.last(), Some(&Step::Settled), "{name}: the second glide never settled");
+                assert!(landed <= 1.0, "{name}: the second glide ended {landed:.2} from its still");
+                assert!(worst <= calm.max(jump / 8.0) * 1.5 + 0.25, "{name}: a step after the second glide was sent changed {worst:.2} on average, a step of the first glide at most {calm:.2}, and a jump to the first glide's end would change {jump:.2}");
+            }
         }
 
         #[test]

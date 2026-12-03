@@ -258,7 +258,7 @@ fn pressed_down(press: u64, traced: bool) {
 
 fn drag_started(from: (f32, f32), after: Duration, traced: bool) {
     let front = super::on_main(|_| finder_in_front());
-    let started = front && DRAG.get().is_some_and(|hooks| (hooks.start)(from));
+    let started = DRAG.get().is_some_and(|hooks| (hooks.start)(from));
     if traced {
         eprintln!("{} drag start at {:.0},{:.0} found {} ms after the down, Finder in front {front}, an icon drag {started}", crate::daemon::stamp(), from.0, from.1, after.as_millis());
     }
