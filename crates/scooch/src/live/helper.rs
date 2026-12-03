@@ -46,7 +46,7 @@ pub use running::{begin, hello_lag, serve, Build, Platform, Served, Ticks};
 #[cfg(any(windows, target_os = "macos"))]
 mod running {
     use super::{read, say, Commit, Out, Waker, IDLE_EXIT, LAYER_IDLE};
-    use crate::live::{warm_failed, Command, Hints, Reply, Stills, VERSION};
+    use crate::live::{ease, warm_failed, Command, Hints, Reply, Stills, HANDOVER_MS, VERSION};
     use crate::platform::Screen;
     use anyhow::Result;
     use scooch_core::{Bundle, RgbImage};
@@ -63,7 +63,7 @@ mod running {
     const STOP_WAIT: Duration = Duration::from_secs(2);
     const LONGEST: u32 = 10_000;
     const LEAD_IN: Duration = Duration::from_millis(80);
-    const HANDOVER: Duration = Duration::from_millis(450);
+    const HANDOVER: Duration = Duration::from_millis(HANDOVER_MS as u64);
     const SETTLE: u32 = 100;
     const FLUSH: usize = 2;
     const COMPOSE_WAIT: Duration = Duration::from_secs(1);
@@ -143,15 +143,6 @@ mod running {
         fn prepare(&mut self) {}
         fn rest(&mut self) {}
         fn begin(&mut self) {}
-    }
-
-    pub fn ease(t: f32) -> f32 {
-        let t = t.clamp(0.0, 1.0);
-        if t < 0.5 {
-            2.0 * t * t
-        } else {
-            1.0 - (2.0 - 2.0 * t).powi(2) / 2.0
-        }
     }
 
     pub trait Ticks: Send {
