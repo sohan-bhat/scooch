@@ -51,12 +51,14 @@ shot() {
   fi
 }
 
+app_pid() { pgrep -f "MacOS/scooch-app" | head -1; }
+
 press() {
-  limited 90 osascript - "$1" <<'APPLESCRIPT' 2>&1
+  limited 90 osascript - "$1" "$(app_pid)" <<'APPLESCRIPT' 2>&1
 on run argv
   set wanted to item 1 of argv
   tell application "System Events"
-    set scoochApp to first process whose bundle identifier is "me.sohanbhat.scooch.window"
+    set scoochApp to first process whose unix id is (item 2 of argv as integer)
     set frontmost of scoochApp to true
     set everything to entire contents of window 1 of scoochApp
     set best to missing value
@@ -459,9 +461,10 @@ open_from_image() {
   sleep 4
 }
 window_texts() {
-  limited 90 osascript <<'APPLESCRIPT' 2>&1
+  limited 90 osascript - "$(app_pid)" <<'APPLESCRIPT' 2>&1
+on run argv
 tell application "System Events"
-  set scoochApp to first process whose bundle identifier is "me.sohanbhat.scooch.window"
+  set scoochApp to first process whose unix id is (item 1 of argv as integer)
   set texts to {}
   repeat with element in (entire contents of window 1 of scoochApp)
     try
@@ -484,6 +487,7 @@ tell application "System Events"
 end tell
 set AppleScript's text item delimiters to linefeed
 return texts as text
+end run
 APPLESCRIPT
 }
 press_move() {
@@ -590,7 +594,7 @@ daemon="$HOME/Applications/Scooch.app/Contents/Helpers/Scooch.app/Contents/MacOS
 stand_in "Turn on from ~/Applications with no selection, through turn_on"
 wait_for 40 rendered >/dev/null
 sleep 5
-limited 30 osascript -e 'tell application "System Events" to tell (first process whose bundle identifier is "me.sohanbhat.scooch.window") to click (first button of window 1 whose subrole is "AXCloseButton")' >/dev/null 2>&1
+limited 30 osascript -e "tell application \"System Events\" to tell (first process whose unix id is $(app_pid)) to click (first button of window 1 whose subrole is \"AXCloseButton\")" >/dev/null 2>&1
 sleep 3
 line "- Trash through Finder $(limited 30 osascript -e "tell application \"Finder\" to delete POSIX file \"$HOME/Applications/Scooch.app\"" 2>&1)"
 if took=$(wait_for 25 cleared); then
