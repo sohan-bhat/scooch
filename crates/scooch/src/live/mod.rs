@@ -83,7 +83,6 @@ pub const HELPER: &str = "--live-helper";
 pub const VERSION: u32 = 7;
 pub const SLOW_HELLO: &str = "SCOOCH_HELPER_SLOW_HELLO_MS";
 pub const READ_LAG: &str = "SCOOCH_READ_LAG_MS";
-pub const LATE_PRIME: &str = "SCOOCH_PRIME_AT_THE_WAKE";
 pub const SPIN: &str = "SCOOCH_HELPER_SPIN";
 const QUIT_WAIT: Duration = Duration::from_millis(500);
 

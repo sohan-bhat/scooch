@@ -251,25 +251,16 @@ fn pressed_down(press: u64, traced: bool) {
             (PRESSED.load(Ordering::SeqCst) == press).then(|| (super::button_held(), super::pointer_now()))
         });
         if let Some(after) = found {
-            drag_started(from, after, press, traced);
+            drag_started(from, after, traced);
         }
     });
 }
 
-fn drag_started(from: (f32, f32), after: Duration, press: u64, traced: bool) {
-    let front = || super::on_main(|_| finder_in_front());
-    let late = if front() {
-        Some(Duration::ZERO)
-    } else {
-        crate::platform::fronted(|gap| {
-            std::thread::sleep(gap);
-            (PRESSED.load(Ordering::SeqCst) == press && super::button_held()).then(front)
-        })
-    };
-    let started = late.is_some() && std::env::var_os(crate::live::LATE_PRIME).is_none() && DRAG.get().is_some_and(|hooks| (hooks.start)(from));
+fn drag_started(from: (f32, f32), after: Duration, traced: bool) {
+    let front = super::on_main(|_| finder_in_front());
+    let started = DRAG.get().is_some_and(|hooks| (hooks.start)(from));
     if traced {
-        let came = late.filter(|late| !late.is_zero()).map(|late| format!(", Finder came to the front {} ms after that", late.as_millis())).unwrap_or_default();
-        eprintln!("{} drag start at {:.0},{:.0} found {} ms after the down, Finder in front {}, an icon drag {started}{came}", crate::daemon::stamp(), from.0, from.1, after.as_millis(), late.is_some());
+        eprintln!("{} drag start at {:.0},{:.0} found {} ms after the down, Finder in front {front}, an icon drag {started}", crate::daemon::stamp(), from.0, from.1, after.as_millis());
     }
 }
 
