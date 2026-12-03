@@ -58,28 +58,12 @@ float alone(float room) {
     return clamp(room / max(shadow_at.y, 0.0001), 0.0, 1.0);
 }
 
-float pace(float t, float room) {
-    return mix(t, pow(t, grain_scale), alone(room));
+float pace(float t, float power, float room) {
+    return mix(t, power, alone(room));
 }
 
-float swell(float t, float room) {
-    return mix(pow(t, 0.7), pow(t, grain_scale), alone(room));
-}
-
-float deep(int which, vec2 p) {
-    return which == 0 ? textureLod(field_a, quarter(p), 0.0).r : textureLod(field_b, quarter(p), 0.0).r;
-}
-
-float puff(int which, vec2 p, float own, float turn) {
-    if (turn <= 0.01 || own > 0.2) {
-        return own;
-    }
-    float reach = 0.22 * unit;
-    float east = deep(which, p + vec2(reach, 0.0));
-    float west = deep(which, p - vec2(reach, 0.0));
-    float south = deep(which, p + vec2(0.0, reach));
-    float north = deep(which, p - vec2(0.0, reach));
-    return mix(own, (east + west + south + north) / 4.0, turn);
+float puff(float soft, float own, float turn) {
+    return turn <= 0.01 || own > 0.2 ? own : mix(own, soft, turn);
 }
 
 vec2 coarse(vec2 p) {
@@ -150,16 +134,19 @@ struct Parts {
 Parts parts(int which, vec2 p, float d, float own, vec3 picture, float grain) {
     vec4 here = which == 0 ? textureLod(look_a, quarter(p), 0.0) : textureLod(look_b, quarter(p), 0.0);
     float kind = here.r;
-    float mark = here.g;
-    float broad = here.b;
-    float facing = here.a * 2.0 - 1.0;
-    vec4 first = ramp(which, 0.0, d);
-    vec4 second = ramp(which, 1.0, d);
     vec4 gain = layer(which, p, 0);
     vec4 sand = layer(which, p, 2);
     float keep = sand.a * (1.0 - kind);
     vec4 shallow = vec4(0.0);
     shallow = over(shallow, min(picture * gain.rgb * 4.0, vec3(1.0)), ramp(which, 0.0, own).r * gain.a);
+    if (d * unit > max(0.12 * unit, 1.0)) {
+        return Parts(shallow * keep, vec4(0.0));
+    }
+    float mark = here.g;
+    float broad = here.b;
+    float facing = here.a * 2.0 - 1.0;
+    vec4 first = ramp(which, 0.0, d);
+    vec4 second = ramp(which, 1.0, d);
     vec4 land = vec4(0.0);
     land = over(land, layer(which, p, 1).rgb, first.g * mark);
     vec3 body = mix(sand.rgb, layer(which, p, 3).rgb, first.a) * grain;
@@ -214,14 +201,20 @@ void main() {
     if (weight > 0.0) {
         picture = mix(picture, (calm_a.rgb * weight_a + calm_b.rgb * weight_b) / weight, weight);
     }
-    float d_a = textureLod(field_a, quarter(p), 0.0).r;
-    float d_b = textureLod(field_b, quarter(p), 0.0).r;
+    vec4 seen_a = textureLod(field_a, quarter(p), 0.0);
+    vec4 seen_b = textureLod(field_b, quarter(p), 0.0);
+    float d_a = seen_a.r;
+    float d_b = seen_b.r;
     if (min(d_a, d_b) > reach) {
         color = vec4(picture, 1.0);
         return;
     }
     vec4 here_a = layer(0, p, 7);
     vec4 here_b = layer(1, p, 7);
+    if (min(d_a, d_b) > 0.25 && here_a.r >= 1.0 && here_b.r >= 1.0) {
+        color = vec4(picture, 1.0);
+        return;
+    }
     float kept_a = layer(0, follow(0, pixel, from_a, uv, p), 7).a * min(4.0 * (1.0 - s), 1.0);
     float kept_b = layer(1, follow(1, pixel, from_b, uv, p), 7).a * min(4.0 * s, 1.0);
     float guard_a = max(kept_a, kept_b) * (1.0 - here_a.g);
@@ -245,23 +238,23 @@ void main() {
         float core_b = d_b + here_b.b * 2.0;
         bool gains = rise.x > 0.0;
         bool loses = rise.y > 0.0;
-        float stay = pace(1.0 - s, d_b - core_a - shadow_at.x);
-        float come = pace(s, d_a - core_b - shadow_at.x);
-        float round_a = puff(0, p, d_a, here_a.r * alone(d_b - core_a - shadow_at.x) * (1.0 - stay) * (1.0 - stay) * clamp(core_a / 0.25, 0.0, 1.0));
-        float round_b = puff(1, p, d_b, here_b.r * alone(d_a - core_b - shadow_at.x) * (1.0 - come) * (1.0 - come) * clamp(core_b / 0.25, 0.0, 1.0));
+        float stay = pace(1.0 - s, rim_at.x, d_b - core_a - shadow_at.x);
+        float come = pace(s, rim_at.y, d_a - core_b - shadow_at.x);
+        float round_a = puff(seen_a.g, d_a, here_a.r * alone(d_b - core_a - shadow_at.x) * (1.0 - stay) * (1.0 - stay) * clamp(core_a / 0.25, 0.0, 1.0));
+        float round_b = puff(seen_b.g, d_b, here_b.r * alone(d_a - core_b - shadow_at.x) * (1.0 - come) * (1.0 - come) * clamp(core_b / 0.25, 0.0, 1.0));
         float lift_a = round_a + core_a - d_a;
         float lift_b = round_b + core_b - d_b;
         float d = min(mix(min(d_b, lift_a + shadow_at.x), round_a, stay), mix(min(d_a, lift_b + shadow_at.x), round_b, come));
         float own = min(mix(min(d_b, lift_a + ramp_high), round_a, stay), mix(min(d_a, lift_b + ramp_high), round_b, come));
         if (gains) {
             float held_b = d_a <= 0.0 ? d_a - round_b : 0.0;
-            float risen = swell(s, d_a - core_b - shadow_at.x);
+            float risen = mix(belly_at.y, rim_at.y, alone(d_a - core_b - shadow_at.x));
             d = mix(d, min(d_a, mix(round_b + max(rise.x + shadow_at.x, held_b), round_b, risen)), here_b.r);
             own = mix(own, min(d_a, mix(round_b + max(rise.x + ramp_high, held_b), round_b, risen)), here_b.r);
         }
         if (loses) {
             float held_a = d_b <= 0.0 ? d_b - round_a : 0.0;
-            float sunk = swell(1.0 - s, d_b - core_a - shadow_at.x);
+            float sunk = mix(belly_at.x, rim_at.x, alone(d_b - core_a - shadow_at.x));
             d = mix(d, min(d_b, mix(round_a + max(rise.y + shadow_at.x, held_a), round_a, sunk)), here_a.r);
             own = mix(own, min(d_b, mix(round_a + max(rise.y + ramp_high, held_a), round_a, sunk)), here_a.r);
         }
