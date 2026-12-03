@@ -3,7 +3,7 @@ use crate::paint::LAYERS;
 use crate::{Analysis, Rect};
 
 const MAGIC: [u8; 4] = *b"SCBT";
-pub const TABLES_VERSION: u32 = 4;
+pub const TABLES_VERSION: u32 = 5;
 const GRID: u32 = 4;
 const PAINT: u32 = 16;
 
@@ -332,7 +332,7 @@ mod tests {
             constants,
         };
         let bytes = bundle.tables_to_bytes();
-        assert_eq!(&bytes[..8], b"SCBT\x04\x00\x00\x00");
+        assert_eq!(&bytes[..8], b"SCBT\x05\x00\x00\x00");
         assert_eq!(Bundle::tables_from_bytes(&bytes, canvas.clone()), Ok(bundle));
         for version in 1..TABLES_VERSION {
             let mut old = bytes[..bytes.len() - 8].to_vec();

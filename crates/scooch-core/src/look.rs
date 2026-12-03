@@ -6,7 +6,7 @@ use crate::{blur, color, math, scenery, Analysis, Options, Scene, Scenery};
 use rayon::prelude::*;
 use std::collections::VecDeque;
 
-pub use crate::surface::{live, relive, Live};
+pub use crate::surface::{live, relive, Live, Relived};
 
 pub const P: usize = 16;
 pub const HOLD: (f32, f32) = (-1.7, 1.15);
@@ -45,6 +45,8 @@ pub(crate) const MIST_TUCK: f32 = 0.25;
 pub(crate) const MIST_CALM: (f32, f32) = (0.1, 0.35);
 pub(crate) const MIST_HOLD: f32 = 0.25;
 pub(crate) const MIST_SKY: (f32, f32) = (0.1, 0.3);
+pub(crate) const BANK_NEAR: f32 = 2.0;
+pub const BANK_DEEP: f32 = 2.0;
 pub(crate) const SKY_HUE: (f32, f32) = (200.0, 290.0);
 pub(crate) const SKY_SEED: (f32, f32) = (215.0, 0.02);
 pub(crate) const SKY_HORIZON: f32 = 0.08;
