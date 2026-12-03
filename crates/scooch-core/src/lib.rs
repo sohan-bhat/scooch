@@ -12,7 +12,7 @@
 //! | `field_a`, `field_b` | `grid_width` x `grid_height`, a quarter of the output | R16F, distance to the scenery's edge in icon units, negative inside; past an island it is stretched so the shallows end at 1.1 | linear | clamp to edge |
 //! | `look_a`, `look_b` | `grid_width` x `grid_height` | RGBA8 unorm: kind (1 cloud, 0 island, and on mist the strength of the soft edge), mark (on clouds the piled puff arcs, on islands the foam strength), broad light, facing with 0.5 for none | linear | clamp to edge |
 //! | `pad_a`, `pad_b` | `grid_width` x `grid_height` | RGBA8 sRGB: calm color, alpha is the pad weight | linear | clamp to edge |
-//! | `paints_a`, `paints_b` | `paint_width` x `paint_height` x 8 layers, a sixteenth of the output | RGBA8 sRGB array: shallows gain over 4 (alpha land opacity), foam, dry sand (alpha land opacity), wet sand, cloud shade (alpha cloud opacity), cloud light, cloud underside, each holding the mist tone where mist belongs, and in the last layer the mist share in red, which makes mist shrink and swell in a glide like land, the opening under each icon in green, read where the pixel is on screen, and the subject guard in alpha, read where each state showed the picture now on screen | linear | clamp to edge |
+//! | `paints_a`, `paints_b` | `paint_width` x `paint_height` x 8 layers, a sixteenth of the output | RGBA8 sRGB array: shallows gain over 4 (alpha land opacity), foam, dry sand (alpha land opacity), wet sand, cloud shade (alpha cloud opacity), cloud light, cloud underside, each holding the mist tone where mist belongs, and in the last layer the mist share in red, which makes mist shrink and swell in a glide like land, the opening under each icon in green, read where the pixel is on screen, the depth of the deepest scenery within 2 units in blue, where 1 stands for 2 units, and the subject guard in alpha, read where each state showed the picture now on screen | linear | clamp to edge |
 //! | `ramps_a`, `ramps_b` | 512 x 2 | RGBA8 unorm: row 0 shallows, foam line, sand, wet sand; row 1 cloud body, lit band, underside, unused | linear | clamp to edge |
 //!
 //! | Uniform | Meaning |
@@ -26,10 +26,10 @@
 //! | `grain` (`grain_amount` in GLSL) | strength of the sand grain, a hash of the pixel |
 //! | `core_lift`, `core_drop` | span and floor of the cloud mark: a cloud's tone is scaled by `1 + mark * core_lift - core_drop` |
 //! | `volume_lit`, `volume_dark` | how far broad light lifts a cloud toward its light tone, and how far the underside darkens it |
-//! | `grain_scale` | how far a glide shrinks what only bundle A covers and grows what only bundle B covers, in units |
+//! | `grain_scale` | the power of `s` that paces scenery standing alone in a glide, so a bank gains and loses its area evenly |
 //! | `grain_floor` | the field range over which a glide hands the look from A to B |
-//! | `shadow` (`shadow_at` in GLSL) | how deep an overlap of the two bundles a glide eats mid way, in units, and the change between them, the largest at the pixel and at four points 0.3 units away on the diagonals, below which it eats nothing |
-//! | `spare` | 0 dissolves sky scenery, which never passes both end states, and shrinks and grows land, which passes them by at most `shadow` and only near a change, 1 dissolves all of it, kept for comparison |
+//! | `shadow` (`shadow_at` in GLSL) | how far past its own depth a glide lifts scenery that only one bundle holds, in units, and the room between the scenery of the two bundles, in units, over which the pace goes from `s` to its power |
+//! | `spare` | 0 dissolves sky scenery and shrinks and grows land and mist, which stay inside the two end states, 1 dissolves all of it, kept for comparison |
 //! | `rim`, `belly`, `grain_lod` | unused, kept so the block keeps its layout |
 
 mod analysis;
@@ -234,6 +234,15 @@ pub fn belonging_map(image: &RgbImage, analysis: &Analysis, placement: &Placemen
 #[doc(hidden)]
 pub fn frame_through(a: &Bundle, b: &Bundle, s: f32) -> RgbImage {
     bundle::frame_through(a, b, s)
+}
+
+#[doc(hidden)]
+pub use bundle::Banks;
+
+/// How far the banks inside the pixel box `x0, y0, x1, y1` have come at each eased time in `steps` of a glide from `a` to `b`. Every frame's scenery is laid over the picture as `b` shows it, so a picture that moves in the glide does not count. `came` counts the pixels that solid scenery covers in `b` and less than half covers in `a`, where the colour differs by at least 24 of 255, and `there` is the share of them whose colour has moved at least half way to its last colour. `went` and `left` say the same of the pixels that lose their solid scenery, as the share that has not yet moved half way.
+#[doc(hidden)]
+pub fn banks(a: &Bundle, b: &Bundle, area: [u32; 4], steps: &[f32]) -> Banks {
+    bundle::banks(a, b, area, steps)
 }
 
 pub fn frame_dissolve(a: &Bundle, b: &Bundle, s: f32) -> RgbImage {

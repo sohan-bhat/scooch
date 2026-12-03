@@ -25,18 +25,22 @@ const UNDER_MIX: f32 = 0.9;
 const GRAIN_DOUBLE: f32 = 0.6;
 const GRAIN_MIX: [u32; 3] = [0x8da6_b343, 0xd816_3841, 0x5bd1_e995];
 const GRAIN_SHIFT: [u32; 3] = [13, 15, 8];
-const GLIDE_REACH: f32 = 1.8;
-const GLIDE_MIST: f32 = 1.0;
+const GLIDE_RISE: f32 = 0.6;
+const GLIDE_PAST: f32 = 0.08;
+const GLIDE_LONE: f32 = 0.3;
+const GLIDE_ROOM: f32 = 0.0001;
+const GLIDE_OWNED: (f32, f32) = (1.6, 0.8);
+const GLIDE_NEAR: (f32, f32) = (0.6, 1.2);
 const LABEL_DEEPEN: f32 = 0.0;
 const LABEL_CAP: f32 = 0.373;
 const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 const GLIDE_BLEND: f32 = 0.1;
 const GLIDE_EDGE: f32 = 4.0;
-const GLIDE_KEEP: f32 = 0.3;
-const GLIDE_GATE: f32 = 0.2;
-const GLIDE_SPAN: f32 = 0.3;
-const GLIDE_FELT: (f32, f32) = (-0.4, 0.06);
+const GLIDE_RIM: f32 = 40.0;
 const FOLLOW_STEPS: usize = 2;
+const BANK_COVER: i32 = 128;
+const BANK_SOLID: i32 = 250;
+const BANK_TOLD: i32 = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Constants {
@@ -313,11 +317,11 @@ pub fn constants(materials: &Materials, unit: f32) -> Constants {
         ramp_low: RAMP_RANGE.0,
         ramp_high: RAMP_RANGE.1,
         reach: look::REACH,
-        shadow: [GLIDE_KEEP, GLIDE_GATE],
+        shadow: [GLIDE_PAST, GLIDE_LONE],
         rim: [0.0; 2],
         belly: [0.0; 2],
         grain: materials.grain,
-        grain_scale: GLIDE_REACH,
+        grain_scale: GLIDE_RISE,
         grain_floor: GLIDE_BLEND,
         core_lift: look::LIFT + look::DIM,
         core_drop: look::DIM,
@@ -608,24 +612,6 @@ struct Lines {
     tints: Vec<Vec<Vec<[f32; 4]>>>,
 }
 
-fn field_at(field: &[f32], grid: &Grid, x: f32, y: f32) -> f32 {
-    let probe = |v: f32, n: usize| {
-        let g = (v / Q as f32 - 0.5).clamp(0.0, (n - 1) as f32);
-        let a = g as usize;
-        (a, (a + 1).min(n - 1), g - a as f32)
-    };
-    let ((xa, xb, tx), (ya, yb, ty)) = (probe(x, grid.w), probe(y, grid.h));
-    let top = field[ya * grid.w + xa] + (field[ya * grid.w + xb] - field[ya * grid.w + xa]) * tx;
-    let bottom = field[yb * grid.w + xa] + (field[yb * grid.w + xb] - field[yb * grid.w + xa]) * tx;
-    top + (bottom - top) * ty
-}
-
-fn gap(a: &[f32], b: &[f32], grid: &Grid, (x, y): (f32, f32), here: f32, reach: f32) -> f32 {
-    let change = |dx: f32, dy: f32| (field_at(a, grid, x + dx, y + dy) - field_at(b, grid, x + dx, y + dy)).abs();
-    let side = reach * std::f32::consts::FRAC_1_SQRT_2;
-    here.max(change(side, side)).max(change(side, -side)).max(change(-side, side)).max(change(-side, -side))
-}
-
 struct Plane {
     look: Vec<[f32; 4]>,
     pad: Vec<[f32; 4]>,
@@ -795,6 +781,45 @@ pub fn layers(a: &Bundle, b: &Bundle, s: f32) -> (RgbImage, RgbaImage) {
 
 pub fn layers_with(a: &Bundle, b: &Bundle, s: f32, glide: Glide) -> (RgbImage, RgbaImage) {
     draw_with(a, b, s, &a.canvas, glide)
+}
+
+pub struct Banks {
+    pub came: usize,
+    pub there: Vec<f32>,
+    pub went: usize,
+    pub left: Vec<f32>,
+}
+
+pub fn banks(a: &Bundle, b: &Bundle, [x0, y0, x1, y1]: [u32; 4], steps: &[f32]) -> Banks {
+    let (ground, last) = layers(b, b, 0.0);
+    let (w, h) = ground.dimensions();
+    let spots: Vec<(u32, u32)> = (y0.min(h)..y1.min(h)).flat_map(|y| (x0.min(w)..x1.min(w)).map(move |x| (x, y))).collect();
+    let seen = |layer: &RgbaImage| -> Vec<[i32; 4]> {
+        spots
+            .iter()
+            .map(|(x, y)| {
+                let (mut under, over) = (ground.get_pixel(*x, *y).0, layer.get_pixel(*x, *y).0);
+                paint::blend(&mut under, &over);
+                [under[0] as i32, under[1] as i32, under[2] as i32, over[3] as i32]
+            })
+            .collect()
+    };
+    let (start, end) = (seen(&layers(a, a, 0.0).1), seen(&last));
+    let span = |p: usize, c: usize| end[p][c] - start[p][c];
+    let told = |p: &usize| (0..3).any(|c| span(*p, c).abs() >= BANK_TOLD);
+    let came: Vec<usize> = (0..spots.len()).filter(|p| end[*p][3] >= BANK_SOLID && start[*p][3] < BANK_COVER && told(p)).collect();
+    let went: Vec<usize> = (0..spots.len()).filter(|p| start[*p][3] >= BANK_SOLID && end[*p][3] < BANK_COVER && told(p)).collect();
+    let (mut there, mut left) = (Vec::new(), Vec::new());
+    for s in steps {
+        let now = seen(&layers(a, b, *s).1);
+        let passed = |pixels: &[usize]| {
+            let half = |p: &&usize| 2 * (0..3).map(|c| (now[**p][c] - start[**p][c]) * span(**p, c)).sum::<i32>() >= (0..3).map(|c| span(**p, c).pow(2)).sum::<i32>();
+            pixels.iter().filter(half).count() as f32 / pixels.len().max(1) as f32
+        };
+        there.push(passed(&came));
+        left.push(1.0 - passed(&went));
+    }
+    Banks { came: came.len(), there, went: went.len(), left }
 }
 
 fn dilate(cells: &[bool], grid: &Grid) -> Vec<bool> {
@@ -1018,53 +1043,56 @@ fn finish_with(a: &Bundle, b: &Bundle, s: f32, mut picture: RgbImage, scope: Opt
             };
             let guard_layer = |k: usize| lerp4(&tint_lines[k][GUARD], tint_column);
             let mist = |k: usize| guard_layer(k)[0];
-            let faded = || {
+            let kept = |k: usize| match &held {
+                Some(held) => guarded(&planes[k].paints[GUARD], paint_grid.w, &held[k].0[x], &held[k].1[y]),
+                None => guard_layer(k)[3],
+            };
+            let faded = |guards: [f32; 2]| {
                 let mut sum = Paint::default();
                 for (k, (share, _)) in shares.iter().enumerate() {
                     if ds[k] <= c.reach {
-                        sum = sum.plus(under(part(k, ds[k], ds[k])).scaled(*share));
+                        sum = sum.plus(under(part(k, ds[k], ds[k])).scaled(*share * (1.0 - guards[k])));
                     }
                 }
                 sum
             };
-            let moved = || {
+            let moved = |guards: [f32; 2]| {
                 let (da, db) = (ds[0], ds[1]);
-                let rise = 1.0 + GLIDE_MIST * mist(0).max(mist(1));
-                let lift = |t: f32| if rise > 1.0 { c.grain_scale * math::powf(t, rise) } else { t * c.grain_scale };
-                let (ta, tb) = (da + lift(s), db + lift(1.0 - s));
-                let bump = 4.0 * s * (1.0 - s);
-                let (shared, near, most) = (da.max(db), ta.min(tb), c.shadow[0] * bump * bump);
-                let felt = near > shared && near.min(shared + most) > GLIDE_FELT.0 && shared < GLIDE_FELT.1;
-                let change = if felt { gap(fields[0], fields[1], &grid, (x as f32 + 0.5, y as f32 + 0.5), (da - db).abs(), GLIDE_SPAN * c.unit) } else { 0.0 };
-                let kept = shared + most * smoothstep(0.0, c.shadow[1], change);
-                let d = kept.min(ta.min(tb));
-                let mut w = smoothstep(-c.grain_floor, c.grain_floor, ta - tb);
-                w *= (GLIDE_EDGE * s).min(1.0);
-                w = 1.0 - (1.0 - w) * (GLIDE_EDGE * (1.0 - s)).min(1.0);
-                let ((sa, ra), (sb, rb)) = (part(0, d, da), part(1, d, db));
-                under((sa.scaled(1.0 - s).plus(sb.scaled(s)), ra.scaled(1.0 - w).plus(rb.scaled(w))))
+                let (deep_a, deep_b) = (guard_layer(0)[2] * look::BANK_DEEP, guard_layer(1)[2] * look::BANK_DEEP);
+                let pace = |t: f32, near: f32, core: f32| t + (math::powf(t, c.grain_scale) - t) * ((near - core - c.shadow[0]) / c.shadow[1].max(GLIDE_ROOM)).clamp(0.0, 1.0);
+                let (stay, come) = (pace(1.0 - s, db, da + deep_a), pace(s, da, db + deep_b));
+                let lifted = |past: f32| {
+                    let ta = stay * da + (1.0 - stay) * db.min(da + deep_a + past);
+                    let tb = come * db + (1.0 - come) * da.min(db + deep_b + past);
+                    ta.min(tb)
+                };
+                let (d, own) = (lifted(c.shadow[0]), lifted(c.ramp_high));
+                let owns = |v: f32| 1.0 - smoothstep(-GLIDE_OWNED.0 * c.grain_floor, -GLIDE_OWNED.1 * c.grain_floor, v);
+                let near = |v: f32| 1.0 - smoothstep(GLIDE_NEAR.0 * c.grain_floor, GLIDE_NEAR.1 * c.grain_floor, v);
+                let (in_a, in_b) = (owns(da), owns(db));
+                let mut w = in_b * (1.0 - in_a * (1.0 - s)) + (1.0 - in_a) * (1.0 - in_b) * smoothstep(-c.grain_floor, c.grain_floor, da - db);
+                w *= 1.0 - near(da) * (1.0 - (GLIDE_RIM * s).min(1.0));
+                w = 1.0 - (1.0 - w) * (1.0 - near(db) * (1.0 - (GLIDE_RIM * (1.0 - s)).min(1.0)));
+                let ((sa, ra), (sb, rb)) = (part(0, d, own), part(1, d, own));
+                let (shallow, rest) = (sa.toward(sb, s), ra.toward(rb, w));
+                let (over_rest, over_shallow) = (guards[0] + (guards[1] - guards[0]) * w, guards[0] + (guards[1] - guards[0]) * s);
+                rest.scaled(1.0 - over_rest).plus(shallow.scaled((1.0 - rest.a) * (1.0 - over_shallow)))
             };
             let sky = |k: usize| lerp4(&look_lines[k], column)[0] * (1.0 - smoothstep(0.5 * c.reach, c.reach, ds[k])) * (1.0 - mist(k));
             let tide = if planes.len() == 1 || glide == Glide::Dissolve { 0.0 } else { 1.0 - sky(0).max(sky(1)) };
             let total = if planes.len() == 1 {
-                under(part(0, ds[0], ds[0]))
-            } else if tide <= 0.0 {
-                faded()
-            } else if tide >= 1.0 {
-                moved()
+                under(part(0, ds[0], ds[0])).scaled(1.0 - kept(0) * (1.0 - guard_layer(0)[1]))
             } else {
-                faded().toward(moved(), tide)
+                let solid = (kept(0) * (GLIDE_EDGE * (1.0 - s)).min(1.0)).max(kept(1) * (GLIDE_EDGE * s).min(1.0));
+                let guards = [solid * (1.0 - guard_layer(0)[1]), solid * (1.0 - guard_layer(1)[1])];
+                if tide <= 0.0 {
+                    faded(guards)
+                } else if tide >= 1.0 {
+                    moved(guards)
+                } else {
+                    faded(guards).toward(moved(guards), tide)
+                }
             };
-            let guard = |k: usize| {
-                let open = guard_layer(k);
-                let kept = match &held {
-                    Some(held) => guarded(&planes[k].paints[GUARD], paint_grid.w, &held[k].0[x], &held[k].1[y]),
-                    None => open[3],
-                };
-                kept * (1.0 - open[1])
-            };
-            let block = if planes.len() == 1 { guard(0) } else { (guard(0) * (GLIDE_EDGE * (1.0 - s)).min(1.0)).max(guard(1) * (GLIDE_EDGE * s).min(1.0)) };
-            let total = total.scaled(1.0 - block);
             if total.a <= 1e-4 {
                 continue;
             }
@@ -1085,9 +1113,7 @@ mod tests {
     #[test]
     fn the_shaders_hold_the_numbers_the_cpu_frame_uses() {
         let (wgsl, glsl) = (include_str!("../shaders/frame.wgsl"), include_str!("../shaders/frame.glsl"));
-        let side = std::f32::consts::FRAC_1_SQRT_2;
         let both = [
-            (format!("> {:?} && both < {:?}", GLIDE_FELT.0, GLIDE_FELT.1), 1),
             (format!("{:?} * (grain_hash(", GRAIN_DOUBLE), 1),
             ("* grain;".to_string(), 1),
             (format!("1.0 - broad * max({LABEL_DEEPEN:?}, 1.0 - {LABEL_CAP:?} / max(dot(body, "), 1),
@@ -1102,22 +1128,31 @@ mod tests {
             assert_eq!(wgsl.matches(text.as_str()).count(), *count, "wgsl {text}");
             assert_eq!(glsl.matches(text.as_str()).count(), *count, "glsl {text}");
         }
-        let edge = format!("min({:?} * ", GLIDE_EDGE);
-        assert_eq!((wgsl.matches(edge.as_str()).count(), glsl.matches(edge.as_str()).count()), (4, 4), "{edge}");
+        for edge in [format!("min({GLIDE_EDGE:?} * "), format!("min({GLIDE_RIM:?} * ")] {
+            assert_eq!((wgsl.matches(edge.as_str()).count(), glsl.matches(edge.as_str()).count()), (2, 2), "{edge}");
+        }
         let guard = format!(", {GUARD})");
         assert_eq!((wgsl.matches(guard.as_str()).count(), glsl.matches(guard.as_str()).count()), (4, 4), "{guard}");
         for (k, w, g) in [("a", "paints_a", 0), ("b", "paints_b", 1)] {
             let (shaded, flat) = (format!("let here_{k} = layer({w}, p, {GUARD});"), format!("vec4 here_{k} = layer({g}, p, {GUARD});"));
             assert_eq!((wgsl.matches(shaded.as_str()).count(), glsl.matches(flat.as_str()).count()), (1, 1), "{shaded} {flat}");
         }
-        let rise = format!("rise = 1.0 + {GLIDE_MIST:?} * max(here_a.r, here_b.r);");
-        assert_eq!((wgsl.matches(rise.as_str()).count(), glsl.matches(rise.as_str()).count()), (1, 1), "{rise}");
+        let deep = look::BANK_DEEP;
         let guards = [
-            (format!("let guard_a = layer(paints_a, follow(map_a, pixel, from_a, uv, p), {GUARD}).a * (1.0 - here_a.g);"), format!("float guard_a = layer(0, follow(0, pixel, from_a, uv, p), {GUARD}).a * (1.0 - here_a.g);")),
-            (format!("let guard_b = layer(paints_b, follow(map_b, pixel, from_b, uv, p), {GUARD}).a * (1.0 - here_b.g);"), format!("float guard_b = layer(1, follow(1, pixel, from_b, uv, p), {GUARD}).a * (1.0 - here_b.g);")),
+            (format!("let kept_a = layer(paints_a, follow(map_a, pixel, from_a, uv, p), {GUARD}).a * min({GLIDE_EDGE:?} * (1.0 - frame.s), 1.0);"), format!("float kept_a = layer(0, follow(0, pixel, from_a, uv, p), {GUARD}).a * min({GLIDE_EDGE:?} * (1.0 - s), 1.0);")),
+            (format!("let kept_b = layer(paints_b, follow(map_b, pixel, from_b, uv, p), {GUARD}).a * min({GLIDE_EDGE:?} * frame.s, 1.0);"), format!("float kept_b = layer(1, follow(1, pixel, from_b, uv, p), {GUARD}).a * min({GLIDE_EDGE:?} * s, 1.0);")),
+            ("let guard_a = max(kept_a, kept_b) * (1.0 - here_a.g);".to_string(), "float guard_a = max(kept_a, kept_b) * (1.0 - here_a.g);".to_string()),
+            ("let guard_b = max(kept_a, kept_b) * (1.0 - here_b.g);".to_string(), "float guard_b = max(kept_a, kept_b) * (1.0 - here_b.g);".to_string()),
+            (format!("return mix(t, pow(t, frame.grain_scale), clamp(lone / max(frame.shadow.y, {GLIDE_ROOM:?}), 0.0, 1.0));"), format!("return mix(t, pow(t, grain_scale), clamp(lone / max(shadow_at.y, {GLIDE_ROOM:?}), 0.0, 1.0));")),
+            (format!("let core_a = d_a + here_a.b * {deep:?};"), format!("float core_a = d_a + here_a.b * {deep:?};")),
+            (format!("let core_b = d_b + here_b.b * {deep:?};"), format!("float core_b = d_b + here_b.b * {deep:?};")),
             (
-                format!("let block = max(guard_a * min({GLIDE_EDGE:?} * (1.0 - frame.s), 1.0), guard_b * min({GLIDE_EDGE:?} * frame.s, 1.0));"),
-                format!("float block = max(guard_a * min({GLIDE_EDGE:?} * (1.0 - s), 1.0), guard_b * min({GLIDE_EDGE:?} * s, 1.0));"),
+                format!("return 1.0 - smoothstep(-{:?} * frame.grain_floor, -{:?} * frame.grain_floor, d);", GLIDE_OWNED.0, GLIDE_OWNED.1),
+                format!("return 1.0 - smoothstep(-{:?} * grain_floor, -{:?} * grain_floor, d);", GLIDE_OWNED.0, GLIDE_OWNED.1),
+            ),
+            (
+                format!("return 1.0 - smoothstep({:?} * frame.grain_floor, {:?} * frame.grain_floor, d);", GLIDE_NEAR.0, GLIDE_NEAR.1),
+                format!("return 1.0 - smoothstep({:?} * grain_floor, {:?} * grain_floor, d);", GLIDE_NEAR.0, GLIDE_NEAR.1),
             ),
         ];
         for (w, g) in &guards {
@@ -1126,22 +1161,19 @@ mod tests {
         }
         assert_eq!(wgsl.matches(&format!("for (var k = 0; k < {FOLLOW_STEPS}; k = k + 1)")).count(), 1);
         assert_eq!(glsl.matches(&format!("for (int k = 0; k < {FOLLOW_STEPS}; k++)")).count(), 1);
-        assert_eq!(wgsl.matches(&format!("let side = {:?} * frame.unit * {side:?};", GLIDE_SPAN)).count(), 1);
-        assert_eq!(glsl.matches(&format!("float side = {:?} * unit * {side:?};", GLIDE_SPAN)).count(), 1);
     }
 
     #[test]
-    fn the_glide_gate_is_skipped_only_where_the_ramps_are_flat() {
+    fn a_bank_lifted_past_its_depth_paints_nothing_solid() {
         for u in [shape::UNIT_FLOOR, 24.0, 60.0, 110.0, 240.0] {
             let table = ramps(u);
-            let entry = |k: usize| [table[k * 4 + 1], table[k * 4 + 2], table[k * 4 + 3], table[(RAMP + k) * 4], table[(RAMP + k) * 4 + 1], table[(RAMP + k) * 4 + 2]];
+            let solid = |k: usize| [table[k * 4 + 1], table[k * 4 + 2], table[(RAMP + k) * 4]];
             let at = |k: usize| RAMP_RANGE.0 + (RAMP_RANGE.1 - RAMP_RANGE.0) * k as f32 / (RAMP - 1) as f32;
             let step = (RAMP_RANGE.1 - RAMP_RANGE.0) / (RAMP - 1) as f32;
-            let low: Vec<usize> = (0..RAMP).filter(|k| at(*k) <= GLIDE_FELT.0 + step).collect();
-            let high: Vec<usize> = (0..RAMP).filter(|k| at(*k) >= GLIDE_FELT.1 - step).collect();
-            assert!(low.iter().all(|k| entry(*k) == entry(0)), "u {u} the ramps still change below {}", GLIDE_FELT.0);
-            assert!(high.iter().all(|k| entry(*k) == entry(RAMP - 1)), "u {u} the ramps still change above {}", GLIDE_FELT.1);
+            assert!((0..RAMP).filter(|k| at(*k) >= GLIDE_PAST - step).all(|k| solid(k) == [0; 3]), "u {u} foam, sand or cloud is still painted {GLIDE_PAST} past the edge");
+            assert!(table[(RAMP - 1) * 4] == 0 && RAMP_RANGE.1 >= look::REACH, "u {u} the shallows are still painted at the top of the ramp");
         }
+        assert!(look::BANK_DEEP >= -look::HOLD.0, "the depth channel is too small for the deepest bank");
     }
 
     #[test]

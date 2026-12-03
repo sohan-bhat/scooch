@@ -45,15 +45,16 @@ vec2 quarter(vec2 p) {
     return p / 4.0 / grid;
 }
 
-float change(vec2 p) {
-    return abs(textureLod(field_a, quarter(p), 0.0).r - textureLod(field_b, quarter(p), 0.0).r);
+float owns(float d) {
+    return 1.0 - smoothstep(-1.6 * grain_floor, -0.8 * grain_floor, d);
 }
 
-float gap(vec2 p, float here) {
-    float side = 0.3 * unit * 0.70710677;
-    float ahead = max(change(p + vec2(side, side)), change(p + vec2(side, -side)));
-    float behind = max(change(p - vec2(side, side)), change(p - vec2(side, -side)));
-    return max(here, max(ahead, behind));
+float near(float d) {
+    return 1.0 - smoothstep(0.6 * grain_floor, 1.2 * grain_floor, d);
+}
+
+float pace(float t, float lone) {
+    return mix(t, pow(t, grain_scale), clamp(lone / max(shadow_at.y, 0.0001), 0.0, 1.0));
 }
 
 vec2 coarse(vec2 p) {
@@ -196,49 +197,42 @@ void main() {
     }
     vec4 here_a = layer(0, p, 7);
     vec4 here_b = layer(1, p, 7);
+    float kept_a = layer(0, follow(0, pixel, from_a, uv, p), 7).a * min(4.0 * (1.0 - s), 1.0);
+    float kept_b = layer(1, follow(1, pixel, from_b, uv, p), 7).a * min(4.0 * s, 1.0);
+    float guard_a = max(kept_a, kept_b) * (1.0 - here_a.g);
+    float guard_b = max(kept_a, kept_b) * (1.0 - here_b.g);
     float grain = sand_grain(uvec2(p));
-    vec4 land = vec4(0.0);
-    if (spare > 0.5) {
-        Parts a = parts(0, p, d_a, d_a, picture, grain);
-        Parts b = parts(1, p, d_b, d_b, picture, grain);
-        land = mix(under(a.shallow, a.rest), under(b.shallow, b.rest), s);
-    } else {
+    float tide = 0.0;
+    if (spare <= 0.5) {
         float sky_a = textureLod(look_a, quarter(p), 0.0).r * (1.0 - smoothstep(0.5 * reach, reach, d_a)) * (1.0 - here_a.r);
         float sky_b = textureLod(look_b, quarter(p), 0.0).r * (1.0 - smoothstep(0.5 * reach, reach, d_b)) * (1.0 - here_b.r);
-        float tide = 1.0 - max(sky_a, sky_b);
-        vec4 faded = vec4(0.0);
-        if (tide < 1.0) {
-            Parts a = parts(0, p, d_a, d_a, picture, grain);
-            Parts b = parts(1, p, d_b, d_b, picture, grain);
-            faded = mix(under(a.shallow, a.rest), under(b.shallow, b.rest), s);
-        }
-        vec4 moved = vec4(0.0);
-        if (tide > 0.0) {
-            float rise = 1.0 + 1.0 * max(here_a.r, here_b.r);
-            float ta = d_a + grain_scale * pow(s, rise);
-            float tb = d_b + grain_scale * pow(1.0 - s, rise);
-            float bump = 4.0 * s * (1.0 - s);
-            float both = max(d_a, d_b);
-            float near = min(ta, tb);
-            float most = shadow_at.x * bump * bump;
-            float differ = 0.0;
-            if (near > both && min(near, both + most) > -0.4 && both < 0.06) {
-                differ = gap(p, abs(d_a - d_b));
-            }
-            float kept = both + most * smoothstep(0.0, shadow_at.y, differ);
-            float d = min(kept, min(ta, tb));
-            float w = smoothstep(-grain_floor, grain_floor, ta - tb);
-            w = w * min(4.0 * s, 1.0);
-            w = 1.0 - (1.0 - w) * min(4.0 * (1.0 - s), 1.0);
-            Parts a = parts(0, p, d, d_a, picture, grain);
-            Parts b = parts(1, p, d, d_b, picture, grain);
-            moved = under(mix(a.shallow, b.shallow, s), mix(a.rest, b.rest, w));
-        }
-        land = mix(faded, moved, clamp(tide, 0.0, 1.0));
+        tide = clamp(1.0 - max(sky_a, sky_b), 0.0, 1.0);
     }
-    float guard_a = layer(0, follow(0, pixel, from_a, uv, p), 7).a * (1.0 - here_a.g);
-    float guard_b = layer(1, follow(1, pixel, from_b, uv, p), 7).a * (1.0 - here_b.g);
-    float block = max(guard_a * min(4.0 * (1.0 - s), 1.0), guard_b * min(4.0 * s, 1.0));
-    land = land * (1.0 - block);
+    vec4 faded = vec4(0.0);
+    if (tide < 1.0) {
+        Parts a = parts(0, p, d_a, d_a, picture, grain);
+        Parts b = parts(1, p, d_b, d_b, picture, grain);
+        faded = mix(under(a.shallow, a.rest) * (1.0 - guard_a), under(b.shallow, b.rest) * (1.0 - guard_b), s);
+    }
+    vec4 moved = vec4(0.0);
+    if (tide > 0.0) {
+        float core_a = d_a + here_a.b * 2.0;
+        float core_b = d_b + here_b.b * 2.0;
+        float stay = pace(1.0 - s, d_b - core_a - shadow_at.x);
+        float come = pace(s, d_a - core_b - shadow_at.x);
+        float d = min(mix(min(d_b, core_a + shadow_at.x), d_a, stay), mix(min(d_a, core_b + shadow_at.x), d_b, come));
+        float own = min(mix(min(d_b, core_a + ramp_high), d_a, stay), mix(min(d_a, core_b + ramp_high), d_b, come));
+        float in_a = owns(d_a);
+        float in_b = owns(d_b);
+        float w = in_b * (1.0 - in_a * (1.0 - s)) + (1.0 - in_a) * (1.0 - in_b) * smoothstep(-grain_floor, grain_floor, d_a - d_b);
+        w = w * (1.0 - near(d_a) * (1.0 - min(40.0 * s, 1.0)));
+        w = 1.0 - (1.0 - w) * (1.0 - near(d_b) * (1.0 - min(40.0 * (1.0 - s), 1.0)));
+        Parts a = parts(0, p, d, own, picture, grain);
+        Parts b = parts(1, p, d, own, picture, grain);
+        vec4 rest = mix(a.rest, b.rest, w);
+        vec4 shallow = mix(a.shallow, b.shallow, s);
+        moved = rest * (1.0 - mix(guard_a, guard_b, w)) + shallow * ((1.0 - rest.a) * (1.0 - mix(guard_a, guard_b, s)));
+    }
+    vec4 land = mix(faded, moved, tide);
     color = vec4(over_picture(picture, land), 1.0);
 }

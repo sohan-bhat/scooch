@@ -42,15 +42,16 @@ fn quarter(p: vec2<f32>) -> vec2<f32> {
     return p / 4.0 / frame.grid;
 }
 
-fn change(p: vec2<f32>) -> f32 {
-    return abs(textureSampleLevel(field_a, smooth_filter, quarter(p), 0.0).r - textureSampleLevel(field_b, smooth_filter, quarter(p), 0.0).r);
+fn owns(d: f32) -> f32 {
+    return 1.0 - smoothstep(-1.6 * frame.grain_floor, -0.8 * frame.grain_floor, d);
 }
 
-fn gap(p: vec2<f32>, here: f32) -> f32 {
-    let side = 0.3 * frame.unit * 0.70710677;
-    let ahead = max(change(p + vec2<f32>(side, side)), change(p + vec2<f32>(side, -side)));
-    let behind = max(change(p - vec2<f32>(side, side)), change(p - vec2<f32>(side, -side)));
-    return max(here, max(ahead, behind));
+fn near(d: f32) -> f32 {
+    return 1.0 - smoothstep(0.6 * frame.grain_floor, 1.2 * frame.grain_floor, d);
+}
+
+fn pace(t: f32, lone: f32) -> f32 {
+    return mix(t, pow(t, frame.grain_scale), clamp(lone / max(frame.shadow.y, 0.0001), 0.0, 1.0));
 }
 
 fn coarse(p: vec2<f32>) -> vec2<f32> {
@@ -193,49 +194,42 @@ fn draw(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     }
     let here_a = layer(paints_a, p, 7);
     let here_b = layer(paints_b, p, 7);
+    let kept_a = layer(paints_a, follow(map_a, pixel, from_a, uv, p), 7).a * min(4.0 * (1.0 - frame.s), 1.0);
+    let kept_b = layer(paints_b, follow(map_b, pixel, from_b, uv, p), 7).a * min(4.0 * frame.s, 1.0);
+    let guard_a = max(kept_a, kept_b) * (1.0 - here_a.g);
+    let guard_b = max(kept_a, kept_b) * (1.0 - here_b.g);
     let grain = sand_grain(vec2<u32>(p));
-    var land = vec4<f32>(0.0);
-    if (frame.spare > 0.5) {
-        let a = parts(look_a, paints_a, ramps_a, p, d_a, d_a, picture, grain);
-        let b = parts(look_b, paints_b, ramps_b, p, d_b, d_b, picture, grain);
-        land = mix(under(a.shallow, a.rest), under(b.shallow, b.rest), frame.s);
-    } else {
+    var tide = 0.0;
+    if (frame.spare <= 0.5) {
         let sky_a = textureSampleLevel(look_a, smooth_filter, quarter(p), 0.0).r * (1.0 - smoothstep(0.5 * frame.reach, frame.reach, d_a)) * (1.0 - here_a.r);
         let sky_b = textureSampleLevel(look_b, smooth_filter, quarter(p), 0.0).r * (1.0 - smoothstep(0.5 * frame.reach, frame.reach, d_b)) * (1.0 - here_b.r);
-        let tide = 1.0 - max(sky_a, sky_b);
-        var faded = vec4<f32>(0.0);
-        if (tide < 1.0) {
-            let a = parts(look_a, paints_a, ramps_a, p, d_a, d_a, picture, grain);
-            let b = parts(look_b, paints_b, ramps_b, p, d_b, d_b, picture, grain);
-            faded = mix(under(a.shallow, a.rest), under(b.shallow, b.rest), frame.s);
-        }
-        var moved = vec4<f32>(0.0);
-        if (tide > 0.0) {
-            let rise = 1.0 + 1.0 * max(here_a.r, here_b.r);
-            let ta = d_a + frame.grain_scale * pow(frame.s, rise);
-            let tb = d_b + frame.grain_scale * pow(1.0 - frame.s, rise);
-            let bump = 4.0 * frame.s * (1.0 - frame.s);
-            let both = max(d_a, d_b);
-            let near = min(ta, tb);
-            let most = frame.shadow.x * bump * bump;
-            var differ = 0.0;
-            if (near > both && min(near, both + most) > -0.4 && both < 0.06) {
-                differ = gap(p, abs(d_a - d_b));
-            }
-            let kept = both + most * smoothstep(0.0, frame.shadow.y, differ);
-            let d = min(kept, min(ta, tb));
-            var w = smoothstep(-frame.grain_floor, frame.grain_floor, ta - tb);
-            w = w * min(4.0 * frame.s, 1.0);
-            w = 1.0 - (1.0 - w) * min(4.0 * (1.0 - frame.s), 1.0);
-            let a = parts(look_a, paints_a, ramps_a, p, d, d_a, picture, grain);
-            let b = parts(look_b, paints_b, ramps_b, p, d, d_b, picture, grain);
-            moved = under(mix(a.shallow, b.shallow, frame.s), mix(a.rest, b.rest, w));
-        }
-        land = mix(faded, moved, clamp(tide, 0.0, 1.0));
+        tide = clamp(1.0 - max(sky_a, sky_b), 0.0, 1.0);
     }
-    let guard_a = layer(paints_a, follow(map_a, pixel, from_a, uv, p), 7).a * (1.0 - here_a.g);
-    let guard_b = layer(paints_b, follow(map_b, pixel, from_b, uv, p), 7).a * (1.0 - here_b.g);
-    let block = max(guard_a * min(4.0 * (1.0 - frame.s), 1.0), guard_b * min(4.0 * frame.s, 1.0));
-    land = land * (1.0 - block);
+    var faded = vec4<f32>(0.0);
+    if (tide < 1.0) {
+        let a = parts(look_a, paints_a, ramps_a, p, d_a, d_a, picture, grain);
+        let b = parts(look_b, paints_b, ramps_b, p, d_b, d_b, picture, grain);
+        faded = mix(under(a.shallow, a.rest) * (1.0 - guard_a), under(b.shallow, b.rest) * (1.0 - guard_b), frame.s);
+    }
+    var moved = vec4<f32>(0.0);
+    if (tide > 0.0) {
+        let core_a = d_a + here_a.b * 2.0;
+        let core_b = d_b + here_b.b * 2.0;
+        let stay = pace(1.0 - frame.s, d_b - core_a - frame.shadow.x);
+        let come = pace(frame.s, d_a - core_b - frame.shadow.x);
+        let d = min(mix(min(d_b, core_a + frame.shadow.x), d_a, stay), mix(min(d_a, core_b + frame.shadow.x), d_b, come));
+        let own = min(mix(min(d_b, core_a + frame.ramp_high), d_a, stay), mix(min(d_a, core_b + frame.ramp_high), d_b, come));
+        let in_a = owns(d_a);
+        let in_b = owns(d_b);
+        var w = in_b * (1.0 - in_a * (1.0 - frame.s)) + (1.0 - in_a) * (1.0 - in_b) * smoothstep(-frame.grain_floor, frame.grain_floor, d_a - d_b);
+        w = w * (1.0 - near(d_a) * (1.0 - min(40.0 * frame.s, 1.0)));
+        w = 1.0 - (1.0 - w) * (1.0 - near(d_b) * (1.0 - min(40.0 * (1.0 - frame.s), 1.0)));
+        let a = parts(look_a, paints_a, ramps_a, p, d, own, picture, grain);
+        let b = parts(look_b, paints_b, ramps_b, p, d, own, picture, grain);
+        let rest = mix(a.rest, b.rest, w);
+        let shallow = mix(a.shallow, b.shallow, frame.s);
+        moved = rest * (1.0 - mix(guard_a, guard_b, w)) + shallow * ((1.0 - rest.a) * (1.0 - mix(guard_a, guard_b, frame.s)));
+    }
+    let land = mix(faded, moved, tide);
     return vec4<f32>(over_picture(picture, land), 1.0);
 }
