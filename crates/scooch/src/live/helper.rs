@@ -766,6 +766,8 @@ mod running {
     }
 
     fn render<P: Platform>(start: Start, jobs: Receiver<Job>, events: Sender<Event>, waker: Waker) {
+        #[cfg(target_os = "macos")]
+        crate::platform::macos::hurry();
         let tell = |event: Event| {
             let _ = events.send(event);
             waker();
