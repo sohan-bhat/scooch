@@ -6351,7 +6351,18 @@ mod probe {
         seen.iter().filter(|window| window.pid != daemon && (0..20).contains(&window.layer) && window.alpha >= 1.0 && over(window)).map(|window| format!("{} `{}` level {} at {} pid {}{}", window.owner, window.name, window.layer, show(&window.bounds), window.pid, if window.pid == i64::from(std::process::id()) { " which is the probe" } else { "" })).collect()
     }
 
+    fn glide_over(p: &Probe, limit: Duration) -> bool {
+        wait_until(limit, || {
+            let text = daemon_log(p);
+            let gliding = text.lines().rev().position(|line| line.contains("shown and gliding"));
+            let ticked = text.lines().rev().position(|line| line.contains(" tick "));
+            gliding.is_none_or(|gliding| ticked.is_some_and(|ticked| ticked < gliding))
+        })
+        .is_some()
+    }
+
     fn path_try(p: &mut Probe, screen: &Screen, label: &str, act: impl FnOnce(&mut Probe) -> bool) -> (bool, bool, Option<u128>, Option<bool>) {
+        let rested = glide_over(p, Duration::from_millis(glide_ms() + 4000));
         quiet_log(p, Duration::from_millis(800), Duration::from_secs(10));
         let desktop = platform::current().ok();
         let shown = || desktop.as_ref().and_then(|desktop| desktop.wallpaper(screen).ok().flatten());
@@ -6387,7 +6398,7 @@ mod probe {
         let said = move_line(&log).map(|line| line.split(" glide ").nth(1).unwrap_or(&line).split(", times from the").next().unwrap_or(&line).chars().take(160).collect::<String>());
         stop.store(true, Ordering::SeqCst);
         let (looks, covered, windows) = looking.ok().and_then(|looking| looking.join().ok()).unwrap_or_default();
-        p.line(format!("- {label}: done {acted}, Finder moved icons {moved}, wakes {wakes:?}, new wallpaper after {changed:?} ms, after a longer wait {late:?} ms, the daemon said {said:?}"));
+        p.line(format!("- {label}: begun with no glide left on screen {rested}, done {acted}, Finder moved icons {moved}, wakes {wakes:?}, new wallpaper after {changed:?} ms, after a longer wait {late:?} ms, the daemon said {said:?}"));
         p.line(format!("  - windows of other apps covered the whole desktop in {covered} of {looks} looks 25 ms apart, those windows {windows:?}"));
         poke(p);
         let slid = said.as_deref().map(|said| said.starts_with("slid"));
