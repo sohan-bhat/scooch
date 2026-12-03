@@ -5866,6 +5866,29 @@ mod probe {
         Ok(Some((screen, display)))
     }
 
+    #[derive(Clone, Copy)]
+    enum Second {
+        After(u64),
+        End(i64),
+    }
+
+    const MEET_ENDS: [i64; 5] = [-100, -10, 0, 60, 220];
+    const QUICK_DRAG: f64 = 0.46;
+
+    fn glide_began(log: &Path, from: usize, limit: Duration) -> Option<f64> {
+        let started = Instant::now();
+        loop {
+            let text = fs::read_to_string(log).unwrap_or_default();
+            if let Some(at) = text.lines().skip(from).find(|line| line.contains("shown and gliding")).and_then(stamp_of) {
+                return Some(at);
+            }
+            if started.elapsed() >= limit {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
     fn meeting_check(p: &mut Probe) -> Result<()> {
         let Some((screen, display)) = glide_setup(p, "the glides that meet")? else { return Ok(()) };
         let desktop = platform::current()?;
@@ -5873,8 +5896,10 @@ mod probe {
         let at = |x: f32, y: f32| (screen.frame.x + screen.frame.w * x, screen.frame.y + screen.frame.h * y);
         let lanes = [(at(0.18, 0.3), at(0.18, 0.72)), (at(0.78, 0.3), at(0.78, 0.72))];
         let kept: Vec<Option<(f32, f32)>> = [first, second].iter().map(|name| position(p, name)).collect();
-        let (mut handed, mut faults, mut firsts) = (0, Vec::new(), Vec::new());
-        for (round, delay) in MEET_DELAYS.iter().copied().enumerate() {
+        let (mut handed, mut faults, mut firsts, mut lags) = (0, Vec::new(), Vec::new(), Vec::<f64>::new());
+        let plans: Vec<Second> = MEET_DELAYS.iter().map(|delay| Second::After(*delay)).chain(MEET_ENDS.iter().map(|offset| Second::End(*offset))).collect();
+        let length = glide_ms() as f64 / 1000.0;
+        for (round, plan) in plans.iter().copied().enumerate() {
             let back = round % 2 == 1;
             let lane = |index: usize| if back { (lanes[index].1, lanes[index].0) } else { lanes[index] };
             let ((a_from, a_to), (b_from, b_to)) = (lane(0), lane(1));
@@ -5892,11 +5917,22 @@ mod probe {
             let a_still = still_of(old.as_deref());
             let second_drop = Arc::new(Mutex::new(None::<f64>));
             let dropped = second_drop.clone();
+            let (watch_log, seen_lines) = (p.home.join("watch.log"), daemon_log(p).lines().count());
+            let mut sorted = lags.clone();
+            sorted.sort_by(f64::total_cmp);
+            let lag = sorted.get(sorted.len() / 2).copied().unwrap_or(0.25).clamp(0.05, 0.6);
             let (first_drop, watched) = watch_moves(p, display, 2, |_| {
                 drag(a_from, a_to);
                 let at = epoch();
                 let _ = std::thread::Builder::new().name("probe-second-drag".into()).spawn(move || {
-                    std::thread::sleep(Duration::from_millis(delay));
+                    match plan {
+                        Second::After(delay) => std::thread::sleep(Duration::from_millis(delay)),
+                        Second::End(offset) => {
+                            let end = glide_began(&watch_log, seen_lines, Duration::from_secs(3)).unwrap_or(at + 0.25) + length;
+                            let aim = end + offset as f64 / 1000.0 - lag - QUICK_DRAG;
+                            std::thread::sleep(Duration::from_secs_f64((aim - epoch()).clamp(0.0, 6.0)));
+                        }
+                    }
                     quick_drag(b_from, b_to);
                     if let Ok(mut slot) = dropped.lock() {
                         *slot = Some(epoch());
@@ -5908,10 +5944,24 @@ mod probe {
             let new = desktop.wallpaper(&screen).ok().flatten();
             let lines: Vec<&String> = watched.log.iter().filter(|line| line.contains(" glide slid") || line.contains(" glide skipped, ")).collect();
             let on = watched.log.iter().find(|line| line.contains(&format!(" glide slid, {}", scooch::live::ON_SCREEN)));
-            handed += usize::from(on.is_some());
+            let glides: Vec<f64> = watched.log.iter().filter(|line| line.contains("shown and gliding")).filter_map(|line| stamp_of(line)).collect();
             let first_move = on.and_then(|line| number_after(line, ", first moving frame "));
-            firsts.extend(first_move);
-            p.line(format!("- round {}: the second drop {:?} ms after the first, the second move {}, its first moving frame {first_move:?} ms after its drop, lines {:?}", round + 1, second_at.map(|at| ((at - first_drop) * 1000.0).round()), if on.is_some() { "glided on from the frame on screen" } else { "did not glide on from the frame on screen" }, lines.iter().map(|line| line.chars().take(160).collect::<String>()).collect::<Vec<_>>()));
+            let ended = glides.first().map(|began| began + length);
+            let ms = |value: Option<f64>| value.map(|value| (value * 1000.0).round());
+            match plan {
+                Second::After(_) => {
+                    handed += usize::from(on.is_some());
+                    firsts.extend(first_move);
+                    lags.extend(glides.get(1).zip(second_at).map(|(sent, drop)| sent - drop).filter(|lag| *lag > 0.0));
+                    p.line(format!("- round {}: the second drop {:?} ms after the first, the second move {}, its first moving frame {first_move:?} ms after its drop, lines {:?}", round + 1, ms(second_at.map(|at| at - first_drop)), if on.is_some() { "glided on from the frame on screen" } else { "did not glide on from the frame on screen" }, lines.iter().map(|line| line.chars().take(160).collect::<String>()).collect::<Vec<_>>()));
+                }
+                Second::End(offset) => {
+                    p.line(format!("- round {}, the second glide aimed {offset} ms from the end of the first with {:.0} ms allowed from a drop to its glide: the second drop came {:?} ms from the end of the first glide and its glide was sent {:?} ms from that end, the second move {}, lines {:?}", round + 1, lag * 1000.0, ms(second_at.zip(ended).map(|(drop, end)| drop - end)), ms(glides.get(1).zip(ended).map(|(sent, end)| sent - end)), if on.is_some() { "glided on from the frame on screen" } else { "glided in a layer of its own or did not glide" }, lines.iter().map(|line| line.chars().take(160).collect::<String>()).collect::<Vec<_>>()));
+                    if lines.iter().filter(|line| line.contains(" glide slid")).count() < 2 {
+                        faults.push(format!("round {} a drop near the end of a glide did not glide, lines {:?}", round + 1, lines.iter().map(|line| line.chars().take(160).collect::<String>()).collect::<Vec<_>>()));
+                    }
+                }
+            }
             let (Some(a_still), Some(c_still)) = (a_still, still_of(new.as_deref())) else {
                 faults.push(format!("round {} could not read its stills, before {old:?}, after {new:?}", round + 1));
                 continue;
@@ -5926,7 +5976,8 @@ mod probe {
             if first_rise.apart > 2.0 && (!first_rise.steady || first_rise.step > 0.45) {
                 faults.push(format!("round {} the first icon's banks jumped or went back when the second drop came, {}", round + 1, rose(&first_rise)));
             }
-            if second_rise.apart > 2.0 && (!second_rise.steady || second_rise.between < 2) {
+            let jumped = matches!(plan, Second::End(_)) && second_rise.step > 0.45;
+            if second_rise.apart > 2.0 && (!second_rise.steady || second_rise.between < 2 || jumped) {
                 faults.push(format!("round {} the second icon's banks did not glide steadily from the frame on screen, {}", round + 1, rose(&second_rise)));
             }
         }
