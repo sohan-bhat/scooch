@@ -10,7 +10,7 @@
 //! | `canvas` | `canvas_width` x `canvas_height`, long side at most twice the output's and at most 8192 | RGBA8 sRGB with mipmaps, alpha 1 | linear, mipmap linear | clamp to edge |
 //! | `map_a`, `map_b` | `max(width, height)` x 2, row 0 `xmap`, row 1 `ymap`, padded with the last value | R32F, canvas coordinate from 0 to 1 | none, read with texel fetch | clamp to edge |
 //! | `follows` | `max(width, height)` x 4, the rows of [`follow_row`] for the x and y of state a and then of state b, padded with the last value; WGSL only, the GLSL frame solves the same places per pixel | R32F, a place in output pixels | none, read with texel fetch | clamp to edge |
-//! | `field_a`, `field_b` | `grid_width` x `grid_height`, a quarter of the output | R16F, distance to the scenery's edge in icon units, negative inside; past an island it is stretched so the shallows end at 1.1; a host that glides uploads RG16F with [`field_round`] in the second channel | linear | clamp to edge |
+//! | `field_a`, `field_b` | `grid_width` x `grid_height`, a quarter of the output | R16F, distance to the scenery's edge in icon units, negative inside; past an island it is stretched so the shallows end at 1.1 | linear | clamp to edge |
 //! | `look_a`, `look_b` | `grid_width` x `grid_height` | RGBA8 unorm: kind (1 cloud, 0 island, and on mist the strength of the soft edge), mark (on clouds the piled puff arcs, on islands the foam strength), broad light, facing with 0.5 for none | linear | clamp to edge |
 //! | `pad_a`, `pad_b` | `grid_width` x `grid_height` | RGBA8 sRGB: calm color, alpha is the pad weight | linear | clamp to edge |
 //! | `paints_a`, `paints_b` | `paint_width` x `paint_height` x 8 layers, a sixteenth of the output | RGBA8 sRGB array: shallows gain over 4 (alpha land opacity), foam, dry sand (alpha land opacity), wet sand, cloud shade (alpha cloud opacity), cloud light, cloud underside, each holding the mist tone where mist belongs, and in the last layer the mist share in red, which makes mist shrink and swell in a glide like land, the opening under each icon in green, read where the pixel is on screen, the depth of the deepest scenery within 2 units in blue, where 1 stands for 2 units, and the subject guard in alpha, read where each state showed the picture now on screen | linear | clamp to edge |
@@ -242,13 +242,8 @@ pub fn frame_through(a: &Bundle, b: &Bundle, s: f32) -> RgbImage {
 #[doc(hidden)]
 pub use bundle::Banks;
 
-/// The second channel of a field table as a glide reads it. Each cell holds the mean of the field 0.22 icon heights to the left, to the right, above and below, which a glide mixes into a lone mist bank so the bank's last piece stays round. A host that glides uploads the field as two channels, the field itself and these values.
-pub fn field_round(field: &[f32], width: usize, height: usize, unit: f32) -> Vec<f32> {
-    bundle::field_round(field, width, height, unit)
-}
-
-/// One row of the `follows` table of a glide frame at eased progress `s`. `own` is this state's x map or y map and `other` the other state's. Entry `i` is the place in this state's own frame, in pixels with centres at half steps, that shows the picture point which pixel `i` shows in the glide frame, so the subject guard is read where the subject lies. A host that glides fills the four rows for every frame, state a's x and y with `s` and then state b's with `1 - s`, each padded to the longer side, so no pixel inverts a map. For two states with the same maps every entry is `i + 0.5`.
-pub fn follow_row(own: &[f64], other: &[f64], s: f32) -> Vec<f32> {
+/// One row of the `follows` table of a glide frame at eased progress `s`. `own` is this state's x map or y map as 32 bit numbers and `other` the other state's. Entry `i` is the place in this state's own frame, in pixels with centres at half steps, that shows the picture point which pixel `i` shows in the glide frame, so the subject guard is read where the subject lies. A host that glides fills the four rows for every frame, state a's x and y with `s` and then state b's with `1 - s`, each padded to the longer side, so no pixel inverts a map. For two states with the same maps every entry is `i + 0.5`.
+pub fn follow_row(own: &[f32], other: &[f32], s: f32) -> Vec<f32> {
     bundle::follow_row(own, other, s)
 }
 

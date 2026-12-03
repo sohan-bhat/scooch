@@ -545,12 +545,11 @@ fn probe_at(at: f32, cell: usize, cells: usize) -> Probe {
 }
 
 fn followed(own: &[f64], other: &[f64], s: f32, cell: usize, cells: usize) -> Vec<Probe> {
-    follow_row(own, other, s).into_iter().map(|at| probe_at(at, cell, cells)).collect()
+    let narrow = |map: &[f64]| -> Vec<f32> { map.iter().map(|v| *v as f32).collect() };
+    follow_row(&narrow(own), &narrow(other), s).into_iter().map(|at| probe_at(at, cell, cells)).collect()
 }
 
-pub fn follow_row(own: &[f64], other: &[f64], s: f32) -> Vec<f32> {
-    let own: Vec<f32> = own.iter().map(|v| *v as f32).collect();
-    let other: Vec<f32> = other.iter().map(|v| *v as f32).collect();
+pub fn follow_row(own: &[f32], other: &[f32], s: f32) -> Vec<f32> {
     let last = own.len().saturating_sub(1);
     let seek = |want: f32, start: f32| {
         let mut q = start;
@@ -650,29 +649,20 @@ pub fn change(a: &[f32], b: &[f32]) -> [f32; 2] {
     }
 }
 
-fn field_at(field: &[f32], (wide, tall): (usize, usize), x: f32, y: f32) -> f32 {
+fn field_at(field: &[f32], grid: &Grid, x: f32, y: f32) -> f32 {
     let probe = |v: f32, n: usize| {
         let g = (v / Q as f32 - 0.5).clamp(0.0, (n - 1) as f32);
         let a = g as usize;
         (a, (a + 1).min(n - 1), g - a as f32)
     };
-    let ((xa, xb, tx), (ya, yb, ty)) = (probe(x, wide), probe(y, tall));
-    let top = field[ya * wide + xa] + (field[ya * wide + xb] - field[ya * wide + xa]) * tx;
-    let bottom = field[yb * wide + xa] + (field[yb * wide + xb] - field[yb * wide + xa]) * tx;
+    let ((xa, xb, tx), (ya, yb, ty)) = (probe(x, grid.w), probe(y, grid.h));
+    let top = field[ya * grid.w + xa] + (field[ya * grid.w + xb] - field[ya * grid.w + xa]) * tx;
+    let bottom = field[yb * grid.w + xa] + (field[yb * grid.w + xb] - field[yb * grid.w + xa]) * tx;
     top + (bottom - top) * ty
 }
 
-pub fn field_round(field: &[f32], width: usize, height: usize, unit: f32) -> Vec<f32> {
-    let grid = (width.max(1), height.max(1));
-    let cells: Vec<f32> = (0..grid.0 * grid.1).map(|cell| field.get(cell).copied().unwrap_or(1.0)).collect();
-    let reach = GLIDE_ROUND.0 * unit;
-    (0..grid.0 * grid.1)
-        .into_par_iter()
-        .map(|cell| {
-            let (x, y) = (((cell % grid.0) * Q + Q / 2) as f32, ((cell / grid.0) * Q + Q / 2) as f32);
-            (field_at(&cells, grid, x + reach, y) + field_at(&cells, grid, x - reach, y) + field_at(&cells, grid, x, y + reach) + field_at(&cells, grid, x, y - reach)) / 4.0
-        })
-        .collect()
+fn rounded(field: &[f32], grid: &Grid, (x, y): (f32, f32), reach: f32) -> f32 {
+    (field_at(field, grid, x + reach, y) + field_at(field, grid, x - reach, y) + field_at(field, grid, x, y + reach) + field_at(field, grid, x, y - reach)) / 4.0
 }
 
 struct Plane {
@@ -1045,7 +1035,6 @@ fn finish_with(a: &Bundle, b: &Bundle, s: f32, mut picture: RgbImage, scope: Opt
     let (alone, beside) = ([alone_stay, alone_come], [beside_stay, beside_come]);
     let fields: Vec<&[f32]> = shares.iter().map(|(_, x)| &x.field[..]).collect();
     let rise = if fields.len() == 2 { change(fields[0], fields[1]) } else { [0.0; 2] };
-    let rounds: Vec<Vec<f32>> = if fields.len() == 2 { fields.iter().map(|field| field_round(field, grid.w, grid.h, a.constants.unit)).collect() } else { Vec::new() };
     let (gains, loses) = (rise[0] > 0.0, rise[1] > 0.0);
     let active = dilate(&(0..grid.w * grid.h).map(|cell| fields.iter().any(|f| f[cell] < c.reach)).collect::<Vec<bool>>(), &grid);
     if !active.iter().any(|a| *a) {
@@ -1142,7 +1131,7 @@ fn finish_with(a: &Bundle, b: &Bundle, s: f32, mut picture: RgbImage, scope: Opt
                     if turn <= GLIDE_ROUND.1 || own > GLIDE_ROUND.2 {
                         return own;
                     }
-                    own + (field_at(&rounds[k], (grid.w, grid.h), x as f32 + 0.5, y as f32 + 0.5) - own) * turn
+                    own + (rounded(fields[k], &grid, (x as f32 + 0.5, y as f32 + 0.5), GLIDE_ROUND.0 * c.unit) - own) * turn
                 };
                 let (round_a, round_b) = (puff(0, da, da + deep_a, lone_a, stay), puff(1, db, db + deep_b, lone_b, come));
                 let lifted = |past: f32| {
@@ -1252,14 +1241,15 @@ mod tests {
             ("let loses = frame.rise.y > 0.0;".to_string(), "bool loses = rise.y > 0.0;".to_string()),
             ("d = mix(d, min(d_a, mix(round_b + max(frame.rise.x + frame.shadow.x, held_b), round_b, risen)), here_b.r);".to_string(), "d = mix(d, min(d_a, mix(round_b + max(rise.x + shadow_at.x, held_b), round_b, risen)), here_b.r);".to_string()),
             ("d = mix(d, min(d_b, mix(round_a + max(frame.rise.y + frame.shadow.x, held_a), round_a, sunk)), here_a.r);".to_string(), "d = mix(d, min(d_b, mix(round_a + max(rise.y + shadow_at.x, held_a), round_a, sunk)), here_a.r);".to_string()),
-            (format!("return select(mix(own, soft, turn), own, turn <= {:?} || own > {:?});", GLIDE_ROUND.1, GLIDE_ROUND.2), format!("return turn <= {:?} || own > {:?} ? own : mix(own, soft, turn);", GLIDE_ROUND.1, GLIDE_ROUND.2)),
+            (format!("if (turn <= {:?} || own > {:?}) {{", GLIDE_ROUND.1, GLIDE_ROUND.2), format!("if (turn <= {:?} || own > {:?}) {{", GLIDE_ROUND.1, GLIDE_ROUND.2)),
+            (format!("let reach = {:?} * frame.unit;", GLIDE_ROUND.0), format!("float reach = {:?} * unit;", GLIDE_ROUND.0)),
             (
-                format!("let round_a = puff(seen_a.g, d_a, here_a.r * alone(d_b - core_a - frame.shadow.x) * (1.0 - stay) * (1.0 - stay) * clamp(core_a / {:?}, 0.0, 1.0));", GLIDE_ROUND.3),
-                format!("float round_a = puff(seen_a.g, d_a, here_a.r * alone(d_b - core_a - shadow_at.x) * (1.0 - stay) * (1.0 - stay) * clamp(core_a / {:?}, 0.0, 1.0));", GLIDE_ROUND.3),
+                format!("let round_a = puff(field_a, p, d_a, here_a.r * alone(d_b - core_a - frame.shadow.x) * (1.0 - stay) * (1.0 - stay) * clamp(core_a / {:?}, 0.0, 1.0));", GLIDE_ROUND.3),
+                format!("float round_a = puff(0, p, d_a, here_a.r * alone(d_b - core_a - shadow_at.x) * (1.0 - stay) * (1.0 - stay) * clamp(core_a / {:?}, 0.0, 1.0));", GLIDE_ROUND.3),
             ),
             (
-                format!("let round_b = puff(seen_b.g, d_b, here_b.r * alone(d_a - core_b - frame.shadow.x) * (1.0 - come) * (1.0 - come) * clamp(core_b / {:?}, 0.0, 1.0));", GLIDE_ROUND.3),
-                format!("float round_b = puff(seen_b.g, d_b, here_b.r * alone(d_a - core_b - shadow_at.x) * (1.0 - come) * (1.0 - come) * clamp(core_b / {:?}, 0.0, 1.0));", GLIDE_ROUND.3),
+                format!("let round_b = puff(field_b, p, d_b, here_b.r * alone(d_a - core_b - frame.shadow.x) * (1.0 - come) * (1.0 - come) * clamp(core_b / {:?}, 0.0, 1.0));", GLIDE_ROUND.3),
+                format!("float round_b = puff(1, p, d_b, here_b.r * alone(d_a - core_b - shadow_at.x) * (1.0 - come) * (1.0 - come) * clamp(core_b / {:?}, 0.0, 1.0));", GLIDE_ROUND.3),
             ),
             (format!("let core_a = d_a + here_a.b * {deep:?};"), format!("float core_a = d_a + here_a.b * {deep:?};")),
             (format!("let core_b = d_b + here_b.b * {deep:?};"), format!("float core_b = d_b + here_b.b * {deep:?};")),
@@ -1283,18 +1273,18 @@ mod tests {
     #[test]
     fn the_follow_row_finds_where_a_state_shows_the_glide_point() {
         let count = 400usize;
-        let at = |i: usize| (i as f64 + 0.5) / count as f64;
-        let own: Vec<f64> = (0..count).map(|i| at(i) + 0.04 * (at(i) * 6.0).sin() * at(i) * (1.0 - at(i))).collect();
-        let other: Vec<f64> = (0..count).map(|i| 0.1 + 0.8 * at(i)).collect();
+        let at = |i: usize| (i as f32 + 0.5) / count as f32;
+        let own: Vec<f32> = (0..count).map(|i| at(i) + 0.04 * (at(i) * 6.0).sin() * at(i) * (1.0 - at(i))).collect();
+        let other: Vec<f32> = (0..count).map(|i| 0.1 + 0.8 * at(i)).collect();
         for (i, place) in follow_row(&own, &own, 0.3).iter().enumerate() {
             assert!((place - (i as f32 + 0.5)).abs() < 1e-3, "pixel {i} of a state gliding to itself is followed to {place}");
         }
         for s in [0.25f32, 0.5, 0.9] {
             for (i, place) in follow_row(&own, &other, s).iter().enumerate() {
-                let want = own[i] as f32 + (other[i] - own[i]) as f32 * s;
+                let want = own[i] + (other[i] - own[i]) * s;
                 let g = (place - 0.5).clamp(0.0, (count - 1) as f32);
                 let k = (g as usize).min(count - 2);
-                let seen = own[k] as f32 + (own[k + 1] - own[k]) as f32 * (g - k as f32);
+                let seen = own[k] + (own[k + 1] - own[k]) * (g - k as f32);
                 assert!((seen - want).abs() < 2e-4, "at s {s} pixel {i} is followed to {place}, where the state shows {seen} and the glide shows {want}");
             }
         }

@@ -148,7 +148,7 @@ pub struct Still {
     pub height: u32,
 }
 
-type Maps = Arc<[Vec<f64>; 4]>;
+type Maps = Arc<[Vec<f32>; 4]>;
 
 #[derive(Clone)]
 struct Pair {
@@ -236,6 +236,10 @@ pub fn step(scale: f32, frames: u32, slow: u32, frame: Duration, period: Duratio
     } else {
         SCALES[index]
     }
+}
+
+fn narrow(map: &[f64]) -> Vec<f32> {
+    map.iter().map(|value| *value as f32).collect()
 }
 
 fn resample(map: &[f64], from: u32, to: u32) -> Vec<f64> {
@@ -542,10 +546,9 @@ impl Gpu {
         let map = self.map(&bundle.xmap, &bundle.ymap, bundle.width.max(1), bundle.height.max(1));
         let grid = (bundle.grid_width.max(1), bundle.grid_height.max(1), 1);
         let cells = (grid.0 * grid.1) as usize;
-        let round = scooch_core::field_round(&bundle.field, grid.0 as usize, grid.1 as usize, bundle.constants.unit);
-        let field_values: Vec<u8> = (0..cells).flat_map(|i| [half(bundle.field.get(i).copied().unwrap_or(1.0)).to_le_bytes(), half(round[i]).to_le_bytes()]).flatten().collect();
-        let field = self.texture("field", grid, wgpu::TextureFormat::Rg16Float, 1);
-        self.write(&field, 0, grid, 4, &field_values);
+        let field_values: Vec<u8> = (0..cells).flat_map(|i| half(bundle.field.get(i).copied().unwrap_or(1.0)).to_le_bytes()).collect();
+        let field = self.texture("field", grid, wgpu::TextureFormat::R16Float, 1);
+        self.write(&field, 0, grid, 2, &field_values);
         let sized = |bytes: &[u8], count: usize| -> Vec<u8> {
             let mut out = bytes.to_vec();
             out.resize(count, 0);
@@ -646,7 +649,7 @@ impl Gpu {
         }
         let size = (a.shape.width, a.shape.height);
         let rise = scooch_core::change(&a.shape.field, &b.shape.field);
-        let maps = (a.shape.xmap != b.shape.xmap || a.shape.ymap != b.shape.ymap).then(|| Arc::new([a.shape.xmap.clone(), a.shape.ymap.clone(), b.shape.xmap.clone(), b.shape.ymap.clone()]));
+        let maps = (a.shape.xmap != b.shape.xmap || a.shape.ymap != b.shape.ymap).then(|| Arc::new([&a.shape.xmap, &a.shape.ymap, &b.shape.xmap, &b.shape.ymap].map(|map| narrow(map))));
         let full = Set {
             ab: self.pair(pipes, picture, (&a.shape, &a.tables), &b.tables, size, (rise, maps)),
             aa: self.pair(pipes, picture, (&a.shape, &a.tables), &a.tables, size, ([0.0; 2], None)),
@@ -669,7 +672,7 @@ impl Gpu {
         let first = Tables { map: self.map(&ax, &ay, size.0, size.1), ..glide.tables.0.clone() };
         let second = Tables { map: self.map(&bx, &by, size.0, size.1), ..glide.tables.1.clone() };
         let rise = scooch_core::change(&glide.shapes.0.field, &glide.shapes.1.field);
-        let maps = (ax != bx || ay != by).then(|| Arc::new([ax, ay, bx, by]));
+        let maps = (ax != bx || ay != by).then(|| Arc::new([&ax, &ay, &bx, &by].map(|map| narrow(map))));
         let set = Set {
             ab: self.pair(pipes, &glide.picture, (&glide.shapes.0, &first), &second, size, (rise, maps)),
             aa: self.pair(pipes, &glide.picture, (&glide.shapes.0, &first), &first, size, ([0.0; 2], None)),
@@ -738,11 +741,11 @@ impl Gpu {
         self.queue.write_buffer(&pair.uniform, 0, &bytes);
         if let Some(maps) = pair.maps.as_deref() {
             let rows = [scooch_core::follow_row(&maps[0], &maps[2], s), scooch_core::follow_row(&maps[1], &maps[3], s), scooch_core::follow_row(&maps[2], &maps[0], 1.0 - s), scooch_core::follow_row(&maps[3], &maps[1], 1.0 - s)];
-            let padded = |row: &Vec<f32>| -> Vec<f32> {
+            let mut follows = Vec::with_capacity(pair.long as usize * 16);
+            for row in &rows {
                 let last = row.last().copied().unwrap_or(0.5);
-                (0..pair.long as usize).map(|i| row.get(i).copied().unwrap_or(last)).collect()
-            };
-            let follows: Vec<u8> = rows.iter().flat_map(padded).flat_map(f32::to_le_bytes).collect();
+                follows.extend((0..pair.long as usize).flat_map(|i| row.get(i).copied().unwrap_or(last).to_le_bytes()));
+            }
             self.write(&pair.follow, 0, (pair.long, 4, 1), 4, &follows);
         }
         let k = f64::from(k.clamp(0.0, 1.0));

@@ -91,7 +91,9 @@ mod timing {
         let (bundle, _) = table.time("first still with its tables", || session.still_shared(&image, &analysis, &a, &one, &options));
         let next = table.time("tables of a move", || session.tables_shared(&image, &analysis, &b, &two, &options));
         let (_, drawn) = table.time("still of a move", || session.still_shared(&image, &analysis, &b, &two, &options));
-        let rows = table.time("follow rows of one glide frame", || [(&bundle.xmap, &next.xmap), (&bundle.ymap, &next.ymap), (&next.xmap, &bundle.xmap), (&next.ymap, &bundle.ymap)].map(|(own, other)| scooch_core::follow_row(own, other, 0.5)));
+        let narrow = |map: &[f64]| -> Vec<f32> { map.iter().map(|value| *value as f32).collect() };
+        let maps = [&bundle.xmap, &bundle.ymap, &next.xmap, &next.ymap].map(|map| narrow(map));
+        let rows = table.time("follow rows of one glide frame", || [(0, 2), (1, 3), (2, 0), (3, 1)].map(|(own, other)| scooch_core::follow_row(&maps[own], &maps[other], 0.5)));
         let far = rows.iter().flat_map(|row| row.iter().enumerate().map(|(i, place)| f64::from((place - (i as f32 + 0.5)).abs()))).fold(0.0, f64::max);
         table.put("farthest place a follow row names from its own pixel, px", far);
         let profile = picture::profile();

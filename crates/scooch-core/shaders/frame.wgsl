@@ -59,8 +59,16 @@ fn pace(t: f32, power: f32, room: f32) -> f32 {
     return mix(t, power, alone(room));
 }
 
-fn puff(soft: f32, own: f32, turn: f32) -> f32 {
-    return select(mix(own, soft, turn), own, turn <= 0.01 || own > 0.2);
+fn puff(map: texture_2d<f32>, p: vec2<f32>, own: f32, turn: f32) -> f32 {
+    if (turn <= 0.01 || own > 0.2) {
+        return own;
+    }
+    let reach = 0.22 * frame.unit;
+    let east = textureSampleLevel(map, smooth_filter, quarter(p + vec2<f32>(reach, 0.0)), 0.0).r;
+    let west = textureSampleLevel(map, smooth_filter, quarter(p - vec2<f32>(reach, 0.0)), 0.0).r;
+    let south = textureSampleLevel(map, smooth_filter, quarter(p + vec2<f32>(0.0, reach)), 0.0).r;
+    let north = textureSampleLevel(map, smooth_filter, quarter(p - vec2<f32>(0.0, reach)), 0.0).r;
+    return mix(own, (east + west + south + north) / 4.0, turn);
 }
 
 fn coarse(p: vec2<f32>) -> vec2<f32> {
@@ -179,10 +187,8 @@ fn draw(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     if (weight > 0.0) {
         picture = mix(picture, (calm_a.rgb * weight_a + calm_b.rgb * weight_b) / weight, weight);
     }
-    let seen_a = textureSampleLevel(field_a, smooth_filter, quarter(p), 0.0);
-    let seen_b = textureSampleLevel(field_b, smooth_filter, quarter(p), 0.0);
-    let d_a = seen_a.r;
-    let d_b = seen_b.r;
+    let d_a = textureSampleLevel(field_a, smooth_filter, quarter(p), 0.0).r;
+    let d_b = textureSampleLevel(field_b, smooth_filter, quarter(p), 0.0).r;
     if (min(d_a, d_b) > frame.reach) {
         return vec4<f32>(picture, 1.0);
     }
@@ -216,8 +222,8 @@ fn draw(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         let loses = frame.rise.y > 0.0;
         let stay = pace(1.0 - frame.s, frame.rim.x, d_b - core_a - frame.shadow.x);
         let come = pace(frame.s, frame.rim.y, d_a - core_b - frame.shadow.x);
-        let round_a = puff(seen_a.g, d_a, here_a.r * alone(d_b - core_a - frame.shadow.x) * (1.0 - stay) * (1.0 - stay) * clamp(core_a / 0.25, 0.0, 1.0));
-        let round_b = puff(seen_b.g, d_b, here_b.r * alone(d_a - core_b - frame.shadow.x) * (1.0 - come) * (1.0 - come) * clamp(core_b / 0.25, 0.0, 1.0));
+        let round_a = puff(field_a, p, d_a, here_a.r * alone(d_b - core_a - frame.shadow.x) * (1.0 - stay) * (1.0 - stay) * clamp(core_a / 0.25, 0.0, 1.0));
+        let round_b = puff(field_b, p, d_b, here_b.r * alone(d_a - core_b - frame.shadow.x) * (1.0 - come) * (1.0 - come) * clamp(core_b / 0.25, 0.0, 1.0));
         let lift_a = round_a + core_a - d_a;
         let lift_b = round_b + core_b - d_b;
         var d = min(mix(min(d_b, lift_a + frame.shadow.x), round_a, stay), mix(min(d_a, lift_b + frame.shadow.x), round_b, come));
