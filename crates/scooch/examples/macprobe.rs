@@ -6008,7 +6008,7 @@ mod probe {
         End(i64),
     }
 
-    const MEET_ENDS: [i64; 5] = [-100, -10, 0, 60, 220];
+    const MEET_ENDS: [i64; 6] = [-100, -10, 0, 60, 220, 300];
     const QUICK_DRAG: f64 = 0.46;
 
     fn glide_began(log: &Path, from: usize, limit: Duration) -> Option<f64> {
@@ -6033,6 +6033,7 @@ mod probe {
         let lanes = [(at(0.18, 0.3), at(0.18, 0.72)), (at(0.78, 0.3), at(0.78, 0.72))];
         let kept: Vec<Option<(f32, f32)>> = [first, second].iter().map(|name| position(p, name)).collect();
         let (mut handed, mut faults, mut firsts, mut lags) = (0, Vec::new(), Vec::new(), Vec::<f64>::new());
+        let drags = Arc::new(Mutex::new(Vec::<f64>::new()));
         let plans: Vec<Second> = MEET_DELAYS.iter().map(|delay| Second::After(*delay)).chain(MEET_ENDS.iter().map(|offset| Second::End(*offset))).collect();
         let length = glide_ms() as f64 / 1000.0;
         for (round, plan) in plans.iter().copied().enumerate() {
@@ -6057,6 +6058,10 @@ mod probe {
             let mut sorted = lags.clone();
             sorted.sort_by(f64::total_cmp);
             let lag = sorted.get(sorted.len() / 2).copied().unwrap_or(0.25).clamp(0.05, 0.6);
+            let mut took = drags.lock().map(|took| took.clone()).unwrap_or_default();
+            took.sort_by(f64::total_cmp);
+            let quick = took.get(took.len() / 2).copied().unwrap_or(QUICK_DRAG).clamp(QUICK_DRAG, 2.0);
+            let timed = drags.clone();
             let (first_drop, watched) = watch_moves(p, display, 2, |_| {
                 drag(a_from, a_to);
                 let at = epoch();
@@ -6065,13 +6070,21 @@ mod probe {
                         Second::After(delay) => std::thread::sleep(Duration::from_millis(delay)),
                         Second::End(offset) => {
                             let end = glide_began(&watch_log, seen_lines, Duration::from_secs(3)).unwrap_or(at + 0.25) + length;
-                            let aim = end + offset as f64 / 1000.0 - lag - QUICK_DRAG;
-                            std::thread::sleep(Duration::from_secs_f64((aim - epoch()).clamp(0.0, 6.0)));
+                            let aim = end + offset as f64 / 1000.0 - lag - quick;
+                            std::thread::sleep(Duration::from_secs_f64((aim - 0.02 - epoch()).clamp(0.0, 6.0)));
+                            while epoch() < aim {
+                                std::hint::spin_loop();
+                            }
                         }
                     }
+                    let began = epoch();
                     quick_drag(b_from, b_to);
+                    let ended = epoch();
                     if let Ok(mut slot) = dropped.lock() {
-                        *slot = Some(epoch());
+                        *slot = Some(ended);
+                    }
+                    if let Ok(mut took) = timed.lock() {
+                        took.push(ended - began);
                     }
                 });
                 at
@@ -6092,7 +6105,7 @@ mod probe {
                     p.line(format!("- round {}: the second drop {:?} ms after the first, the second move {}, its first moving frame {first_move:?} ms after its drop, lines {:?}", round + 1, ms(second_at.map(|at| at - first_drop)), if on.is_some() { "glided on from the frame on screen" } else { "did not glide on from the frame on screen" }, lines.iter().map(|line| line.chars().take(160).collect::<String>()).collect::<Vec<_>>()));
                 }
                 Second::End(offset) => {
-                    p.line(format!("- round {}, the second glide aimed {offset} ms from the end of the first with {:.0} ms allowed from a drop to its glide: the second drop came {:?} ms from the end of the first glide and its glide was sent {:?} ms from that end, the second move {}, lines {:?}", round + 1, lag * 1000.0, ms(second_at.zip(ended).map(|(drop, end)| drop - end)), ms(glides.get(1).zip(ended).map(|(sent, end)| sent - end)), if on.is_some() { "glided on from the frame on screen" } else { "glided in a layer of its own or did not glide" }, lines.iter().map(|line| line.chars().take(160).collect::<String>()).collect::<Vec<_>>()));
+                    p.line(format!("- round {}, the second glide aimed {offset} ms from the end of the first with {:.0} ms allowed from a drop to its glide and {:.0} ms for the drag: the second drop came {:?} ms from the end of the first glide and its glide was sent {:?} ms from that end, the second move {}, lines {:?}", round + 1, lag * 1000.0, quick * 1000.0, ms(second_at.zip(ended).map(|(drop, end)| drop - end)), ms(glides.get(1).zip(ended).map(|(sent, end)| sent - end)), if on.is_some() { "glided on from the frame on screen" } else { "glided in a layer of its own or did not glide" }, lines.iter().map(|line| line.chars().take(160).collect::<String>()).collect::<Vec<_>>()));
                     if lines.iter().filter(|line| line.contains(" glide slid")).count() < 2 {
                         faults.push(format!("round {} a drop near the end of a glide did not glide, lines {:?}", round + 1, lines.iter().map(|line| line.chars().take(160).collect::<String>()).collect::<Vec<_>>()));
                     }
