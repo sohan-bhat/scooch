@@ -80,9 +80,10 @@ use std::time::{Duration, Instant};
 pub use crate::glide::{FADE_MS, GLIDE_MS, ON_SCREEN};
 
 pub const HELPER: &str = "--live-helper";
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 pub const SLOW_HELLO: &str = "SCOOCH_HELPER_SLOW_HELLO_MS";
 pub const READ_LAG: &str = "SCOOCH_READ_LAG_MS";
+pub const LATE_PRIME: &str = "SCOOCH_PRIME_AT_THE_WAKE";
 pub const SPIN: &str = "SCOOCH_HELPER_SPIN";
 const QUIT_WAIT: Duration = Duration::from_millis(500);
 
@@ -142,7 +143,14 @@ pub enum Command {
     Window { screen: String, rect: Rect, scale: f32, #[serde(default)] stills: Stills },
     Open { id: u32, screen: String, rect: Rect, #[serde(default = "one")] scale: f32, #[serde(default)] stills: Stills },
     Glide { id: u32, a: PathBuf, b: PathBuf, ms: u32 },
-    Settle { id: u32, still: PathBuf, #[serde(default)] ms: Option<u32> },
+    Settle {
+        id: u32,
+        still: PathBuf,
+        #[serde(default)]
+        ms: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mark: Option<u32>,
+    },
     Close { id: u32 },
     Unprime { screen: String },
     Quit,
@@ -207,8 +215,13 @@ pub enum Reply {
     Device { ms: u64 },
     Canvas { #[serde(default)] warm_id: Option<u32>, ms: u64 },
     Glided { id: u32, frames: u32, slow_frames: u32, first_frame_ms: u64, #[serde(default)] uploads: u32, #[serde(default = "one")] scale: f32 },
-    Settled { id: u32 },
+    Settled {
+        id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mark: Option<u32>,
+    },
     Drew { id: u32, frames: String },
+    Lap { id: u32, name: String, at: i64 },
     Closed { id: u32 },
     Unprimed { screen: String },
     Failed { #[serde(default)] id: Option<u32>, why: String },
@@ -525,12 +538,16 @@ impl Helper {
     }
 
     pub fn ask_settle(&mut self, id: u32, still: &Path, ms: Option<u32>) -> Result<()> {
-        self.send(&Command::Settle { id, still: still.to_path_buf(), ms })
+        self.ask_settle_marked(id, still, ms, None)
+    }
+
+    pub fn ask_settle_marked(&mut self, id: u32, still: &Path, ms: Option<u32>, mark: Option<u32>) -> Result<()> {
+        self.send(&Command::Settle { id, still: still.to_path_buf(), ms, mark })
     }
 
     pub fn settled(&mut self, id: u32, timeout: Duration) -> Result<()> {
         self.expect(timeout, |reply| match reply {
-            Reply::Settled { id: settled } if *settled == id => Some(Ok(())),
+            Reply::Settled { id: settled, .. } if *settled == id => Some(Ok(())),
             other => Self::failure(other, Some(id)).map(Err),
         })
     }
@@ -685,7 +702,8 @@ mod tests {
             Command::Window { screen: "one".into(), rect: Rect { x: 0.0, y: 0.0, w: 1024.0, h: 768.0 }, scale: 1.5, stills: Stills { still: Some(PathBuf::from("a.jpg")), raw: Some(PathBuf::from("a.jpg.still")), tables: Some(PathBuf::from("a.tables")) } },
             Command::Open { id: 3, screen: "one".into(), rect: Rect { x: 0.0, y: 0.0, w: 1024.0, h: 768.0 }, scale: 1.5, stills: Stills::of(Path::new("a.png")) },
             Command::Glide { id: 3, a: PathBuf::from("a.tables"), b: PathBuf::from("b.tables"), ms: 450 },
-            Command::Settle { id: 3, still: PathBuf::from("b.png"), ms: None },
+            Command::Settle { id: 3, still: PathBuf::from("b.png"), ms: None, mark: None },
+            Command::Settle { id: 3, still: PathBuf::from("b.png"), ms: Some(450), mark: Some(7) },
             Command::Close { id: 3 },
             Command::Quit,
         ];
@@ -699,8 +717,11 @@ mod tests {
             Reply::Drawn { id: 3, window: 12, first: 20, reveal: 34, make: 80, present: 10, found: true, steps: vec![("screen".into(), 2), ("window".into(), 78)], revealing: vec![("spin".into(), 34), ("unhide".into(), 2)], still: Some("raw".into()), screen_gpu: Some("gpu".into()) },
             Reply::Primed { screen: "one".into(), window: 20, first: 30, still: "kept".into() },
             Reply::Glided { id: 3, frames: 24, slow_frames: 1, first_frame_ms: 30, uploads: 1, scale: 0.75 },
-            Reply::Settled { id: 3 },
+            Reply::Settled { id: 3, mark: None },
+            Reply::Settled { id: 3, mark: Some(7) },
             Reply::Drew { id: 3, frames: "1795551562.312 move S@1 G0.01@0.20".into() },
+            Reply::Lap { id: 3, name: "decode".into(), at: 12 },
+            Reply::Lap { id: 3, name: "window".into(), at: -1480 },
             Reply::Closed { id: 3 },
             Reply::Failed { id: None, why: "no".into() },
         ];
@@ -709,9 +730,10 @@ mod tests {
         }
     }
 
-    const SPOKEN: [(u32, &str); 2] = [
+    const SPOKEN: [(u32, &str); 3] = [
         (5, "commands hello warm park window open glide settle close unprime quit, replies hello ready shown drawn primed device canvas glided settled closed unprimed failed"),
         (6, "commands hello warm park window open glide settle close unprime quit, replies hello ready shown drawn primed device canvas glided settled drew closed unprimed failed"),
+        (7, "commands hello warm park window open glide settle close unprime quit, replies hello ready shown drawn primed device canvas glided settled drew lap closed unprimed failed"),
     ];
 
     fn kind<T: Serialize>(message: &T) -> String {
@@ -727,7 +749,7 @@ mod tests {
             Command::Window { screen: "s".into(), rect, scale: 1.0, stills: Stills::default() },
             Command::Open { id: 1, screen: "s".into(), rect, scale: 1.0, stills: Stills::default() },
             Command::Glide { id: 1, a: PathBuf::from("a"), b: PathBuf::from("b"), ms: 1 },
-            Command::Settle { id: 1, still: PathBuf::from("s"), ms: None },
+            Command::Settle { id: 1, still: PathBuf::from("s"), ms: None, mark: None },
             Command::Close { id: 1 },
             Command::Unprime { screen: "s".into() },
             Command::Quit,
@@ -741,8 +763,9 @@ mod tests {
             Reply::Device { ms: 1 },
             Reply::Canvas { warm_id: None, ms: 1 },
             Reply::Glided { id: 1, frames: 1, slow_frames: 0, first_frame_ms: 1, uploads: 0, scale: 1.0 },
-            Reply::Settled { id: 1 },
+            Reply::Settled { id: 1, mark: None },
             Reply::Drew { id: 1, frames: String::new() },
+            Reply::Lap { id: 1, name: String::new(), at: 0 },
             Reply::Closed { id: 1 },
             Reply::Unprimed { screen: "s".into() },
             Reply::Failed { id: None, why: String::new() },
@@ -754,7 +777,7 @@ mod tests {
         }
         for reply in &replies {
             match reply {
-                Reply::Hello { .. } | Reply::Ready { .. } | Reply::Shown { .. } | Reply::Drawn { .. } | Reply::Primed { .. } | Reply::Device { .. } | Reply::Canvas { .. } | Reply::Glided { .. } | Reply::Settled { .. } | Reply::Drew { .. } | Reply::Closed { .. } | Reply::Unprimed { .. } | Reply::Failed { .. } => {}
+                Reply::Hello { .. } | Reply::Ready { .. } | Reply::Shown { .. } | Reply::Drawn { .. } | Reply::Primed { .. } | Reply::Device { .. } | Reply::Canvas { .. } | Reply::Glided { .. } | Reply::Settled { .. } | Reply::Drew { .. } | Reply::Lap { .. } | Reply::Closed { .. } | Reply::Unprimed { .. } | Reply::Failed { .. } => {}
             }
         }
         format!("commands {}, replies {}", commands.iter().map(kind).collect::<Vec<_>>().join(" "), replies.iter().map(kind).collect::<Vec<_>>().join(" "))
@@ -803,7 +826,7 @@ mod tests {
             use std::os::windows::ffi::OsStringExt;
             PathBuf::from(std::ffi::OsString::from_wide(&[0x73, 0xD800, 0x2E, 0x70]))
         };
-        let command = Command::Settle { id: 1, still: bad, ms: None };
+        let command = Command::Settle { id: 1, still: bad, ms: None, mark: None };
         assert!(line(&command).is_err());
         assert!(line(&Command::Quit).is_ok_and(|text| text.ends_with('\n')));
     }
@@ -824,6 +847,9 @@ mod tests {
         let warm: Command = serde_json::from_str(r#"{"kind":"warm"}"#).unwrap();
         assert_eq!(warm, Command::Warm { hints: Hints::default(), picture: None, size: None, warm_id: None, canvas: None, key: None, scales: BTreeMap::new() });
         let settle: Command = serde_json::from_str(r#"{"kind":"settle","id":2,"still":"b.png"}"#).unwrap();
-        assert_eq!(settle, Command::Settle { id: 2, still: PathBuf::from("b.png"), ms: None });
+        assert_eq!(settle, Command::Settle { id: 2, still: PathBuf::from("b.png"), ms: None, mark: None });
+        let settled: Reply = serde_json::from_str(r#"{"kind":"settled","id":2}"#).unwrap();
+        assert_eq!(settled, Reply::Settled { id: 2, mark: None });
+        assert_eq!(line(&settled).unwrap().trim(), r#"{"kind":"settled","id":2}"#, "an answer with no mark must read as it did before the mark came");
     }
 }

@@ -28,11 +28,12 @@ pub const NORMAL: [&str; 7] = ["hidden", "no room", "too large", "helper cold", 
 pub type Nudge = Arc<dyn Fn() + Send + Sync>;
 
 const PARK_WARM: u32 = 1;
+const LAPS_KEPT: usize = 64;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Heard {
     Glided { id: u32, frames: u32, slow: u32, scale: f32, first: u64 },
-    Settled(u32),
+    Settled(u32, Option<u32>),
     Failed(Option<u32>, String),
     Nothing,
 }
@@ -56,8 +57,9 @@ pub trait Link: Send {
     fn open(&mut self, id: u32, screen: &Screen, stills: &Stills) -> Result<()>;
     fn shown(&mut self, id: u32, timeout: Duration) -> Result<Instant>;
     fn drawn(&mut self, id: u32) -> Option<Split>;
+    fn laps(&mut self, id: u32) -> Vec<(String, i64)>;
     fn glide(&mut self, id: u32, a: &Path, b: &Path, ms: u32) -> Result<()>;
-    fn settle(&mut self, id: u32, still: &Path, ms: Option<u32>) -> Result<()>;
+    fn settle(&mut self, id: u32, still: &Path, ms: Option<u32>, mark: u32) -> Result<()>;
     fn hear(&mut self, timeout: Duration) -> Result<Heard>;
     fn close(&mut self, id: u32);
     fn unprime(&mut self, screen: &str, timeout: Duration) -> Result<()>;
@@ -176,12 +178,13 @@ struct Real {
     parked: Option<Adapter>,
     marks: Milestones,
     drawn: Vec<(u32, Split)>,
+    laps: Vec<(u32, String, i64)>,
 }
 
 impl Real {
     fn new(helper: Helper) -> Self {
         let marks = Milestones { launched: Some(helper.launched()), ..Milestones::default() };
-        Self { helper, unprimed: Vec::new(), shown: Vec::new(), gone: Vec::new(), failed: Vec::new(), heard: Vec::new(), readies: Vec::new(), warm_id: None, park_id: None, parked: None, marks, drawn: Vec::new() }
+        Self { helper, unprimed: Vec::new(), shown: Vec::new(), gone: Vec::new(), failed: Vec::new(), heard: Vec::new(), readies: Vec::new(), warm_id: None, park_id: None, parked: None, marks, drawn: Vec::new(), laps: Vec::new() }
     }
 
     fn pump(&mut self, timeout: Duration) -> Result<bool> {
@@ -211,7 +214,13 @@ impl Real {
                 let revealing = revealing.into_iter().map(|(name, took)| (name, part(took))).collect();
                 self.drawn.push((id, Split { window: part(window), first: part(first), reveal: part(reveal), make: part(make), present: part(present), found, steps, revealing, still, screen_gpu }));
             }
-            Reply::Settled { id } => self.heard.push(Heard::Settled(id)),
+            Reply::Settled { id, mark } => self.heard.push(Heard::Settled(id, mark)),
+            Reply::Lap { id, name, at } => {
+                if self.laps.len() >= LAPS_KEPT {
+                    self.laps.remove(0);
+                }
+                self.laps.push((id, name, at));
+            }
             Reply::Drew { id, frames } => {
                 if crate::daemon::trace() {
                     eprintln!("{} glide drew {id} {frames}", crate::daemon::stamp());
@@ -322,12 +331,17 @@ impl Link for Real {
         found(self)
     }
 
+    fn laps(&mut self, id: u32) -> Vec<(String, i64)> {
+        self.drain();
+        self.laps.iter().filter(|(lap, _, _)| *lap == id).map(|(_, name, at)| (name.clone(), *at)).collect()
+    }
+
     fn glide(&mut self, id: u32, a: &Path, b: &Path, ms: u32) -> Result<()> {
         self.helper.ask_glide(id, a, b, ms)
     }
 
-    fn settle(&mut self, id: u32, still: &Path, ms: Option<u32>) -> Result<()> {
-        self.helper.ask_settle(id, still, ms)
+    fn settle(&mut self, id: u32, still: &Path, ms: Option<u32>, mark: u32) -> Result<()> {
+        self.helper.ask_settle_marked(id, still, ms, Some(mark))
     }
 
     fn hear(&mut self, timeout: Duration) -> Result<Heard> {
@@ -419,6 +433,7 @@ struct Flight {
     heard: bool,
     set: Option<Instant>,
     asked: bool,
+    mark: Option<u32>,
     glided: bool,
     handed: bool,
     trail: Move,
@@ -426,7 +441,7 @@ struct Flight {
 
 impl Flight {
     fn new(id: u32, screen: String, size: [u32; 2], trail: Move) -> Flight {
-        Flight { id, screen, size, settled: false, heard: false, set: None, asked: false, glided: false, handed: false, trail }
+        Flight { id, screen, size, settled: false, heard: false, set: None, asked: false, mark: None, glided: false, handed: false, trail }
     }
 }
 
@@ -456,6 +471,7 @@ pub struct Move {
     pub waited: Option<Duration>,
     pub allowed: Option<Duration>,
     pub drawn: Option<Split>,
+    pub laps: Vec<(String, i64)>,
     pub helper_gpu: Option<String>,
     pub verdict: Option<(String, String)>,
 }
@@ -525,6 +541,10 @@ impl Move {
         parts.push(at("tables", self.tables));
         parts.push(at("opened", self.opened));
         parts.push(at("shown", self.shown));
+        if let Some((last, _)) = self.laps.last() {
+            let begun: Vec<String> = self.laps.iter().map(|(name, at)| format!("{name} {at} ms")).collect();
+            parts.push(format!("helper laps from the open {}{}", begun.join(" "), if self.shown.is_none() { format!(" and the wait ended in {last}") } else { String::new() }));
+        }
         parts.push(at("glide sent", self.glide));
         parts.push(at("first moving frame", self.first));
         parts.push(at("set", self.set));
@@ -636,6 +656,7 @@ pub struct Glider {
     doomed: bool,
     warmed: Option<(PathBuf, [u32; 2], u64)>,
     next: u32,
+    marks: u32,
     flights: Vec<Flight>,
     early: Vec<Early>,
     primes: Vec<(String, PathBuf, Instant, bool)>,
@@ -695,6 +716,7 @@ impl Glider {
             doomed: false,
             warmed: None,
             next: 0,
+            marks: 0,
             flights: Vec::new(),
             early: Vec::new(),
             primes: Vec::new(),
@@ -952,6 +974,11 @@ impl Glider {
         self.next
     }
 
+    fn fresh_mark(&mut self) -> u32 {
+        self.marks = self.marks.wrapping_add(1).max(1);
+        self.marks
+    }
+
     fn too_large(&self, screen: &str, size: [u32; 2]) -> bool {
         self.huge.get(screen) == Some(&size)
     }
@@ -1074,6 +1101,9 @@ impl Glider {
         }
         let result = self.decide(plan, id, started, trail);
         self.fill(trail, id);
+        if let Some(link) = self.link.as_mut() {
+            trail.laps = link.laps(id);
+        }
         trail.waited = Some(started.elapsed());
         match result {
             Ok(()) => {
@@ -1174,6 +1204,9 @@ impl Glider {
         })();
         trail.waited = Some(started.elapsed());
         self.fill(trail, id);
+        if let Some(link) = self.link.as_mut() {
+            trail.laps = link.laps(id);
+        }
         match result {
             Ok(shown) => {
                 trail.shown = Some(shown);
@@ -1191,13 +1224,15 @@ impl Glider {
 
     pub fn settle(&mut self, id: u32, still: &Path, set: Instant, ms: Option<u32>) {
         self.absorb();
+        let mark = self.fresh_mark();
         if let Some(flight) = self.flights.iter_mut().rev().find(|flight| flight.id == id && !flight.handed) {
             flight.set = Some(set);
             flight.trail.set = Some(set);
             flight.asked = true;
+            flight.mark = Some(mark);
         }
         let result = match self.link.as_mut() {
-            Some(link) => link.settle(id, still, ms),
+            Some(link) => link.settle(id, still, ms, mark),
             None => Err(anyhow!("the helper is gone")),
         };
         match result {
@@ -1208,12 +1243,14 @@ impl Glider {
 
     pub fn settle_back(&mut self, id: u32, still: &Path, why: &str) {
         self.absorb();
+        let mark = self.fresh_mark();
         if let Some(flight) = self.flights.iter_mut().rev().find(|flight| flight.id == id && !flight.handed) {
             flight.trail.slid(&format!("settled back on the picture on screen because {why}"));
             flight.asked = true;
+            flight.mark = Some(mark);
         }
         let result = match self.link.as_mut() {
-            Some(link) => link.settle(id, still, None),
+            Some(link) => link.settle(id, still, None, mark),
             None => Err(anyhow!("the helper is gone")),
         };
         match result {
@@ -1313,8 +1350,8 @@ impl Glider {
 
     fn apply(&mut self, heard: Heard) {
         match heard {
-            Heard::Settled(id) => {
-                for flight in self.flights.iter_mut().filter(|flight| flight.id == id && flight.asked) {
+            Heard::Settled(id, mark) => {
+                for flight in self.flights.iter_mut().filter(|flight| flight.id == id && flight.asked && (mark.is_none() || flight.mark == mark)) {
                     flight.settled = true;
                     flight.heard = true;
                 }
@@ -1507,7 +1544,7 @@ pub mod tests {
         let id = glider.prepare(&plan(&screen), &mut trail);
         assert!(id.is_some(), "{:?} {:?}", glider.said, trail.verdict);
         let line = trail.line();
-        for part in ["hello ", "device ", "canvas ", "still ", "ready ", "opened ", "shown ", "first moving frame ", "screen on Fake screen GPU", "drawn on Fake GPU", "helper parked"] {
+        for part in ["hello ", "device ", "canvas ", "still ", "ready ", "opened ", "shown ", "first moving frame ", "screen on Fake screen GPU", "drawn on Fake GPU", "helper parked", ", helper laps from the open window 0 ms decode 2 ms upload 15 ms present 30 ms, glide sent "] {
             assert!(line.contains(part), "{part} missing from {line}");
         }
     }
@@ -1546,6 +1583,7 @@ pub mod tests {
             let took = started.elapsed();
             assert!(took >= PATIENCE - Duration::from_millis(10) && took < PATIENCE + Duration::from_millis(900), "{took:?}");
             assert_eq!(trail.reason(), Some("helper budget"), "{:?}", trail.verdict);
+            assert!(trail.line().contains(", shown none, helper laps from the open window 0 ms decode 2 ms and the wait ended in decode, glide sent none"), "a missed open did not name the lap the helper was in {}", trail.line());
         }
         assert!(glider.parked() && glider.running(), "a late helper was dropped");
         assert_eq!(*spawned.lock().unwrap(), 1, "a late helper was replaced");
@@ -1725,6 +1763,21 @@ pub mod tests {
     }
 
     #[test]
+    fn a_settle_answer_with_no_mark_settles_the_layer_as_before() {
+        let spawner = FakeSpawner::new(Arc::new(Mutex::new(Vec::new())));
+        let (script, log) = (spawner.script.clone(), spawner.log.clone());
+        script.lock().unwrap().glided = Some((40, 0));
+        script.lock().unwrap().unmarked = true;
+        let mut glider = parked(spawner);
+        let id = flown(&mut glider, &lone_screen(), ("a.tables", "b.tables"), "one.png");
+        glider.land(Duration::ZERO, &|| false, &|| false);
+        let said = said(&log);
+        let at = |what: String| said.iter().position(|seen| *seen == what).unwrap_or_else(|| panic!("{what} missing in {said:?}"));
+        assert!(at(format!("settled {id}")) < at(format!("close {id}")), "{said:?}");
+        assert!(!glider.in_flight() && glider.said.iter().any(|line| line.starts_with("settled after ")), "an answer with no mark did not settle the layer {:?}", glider.said);
+    }
+
+    #[test]
     fn a_drop_right_after_the_settle_answer_glides_in_a_new_layer_once_the_old_one_is_closed() {
         let spawner = FakeSpawner::new(Arc::new(Mutex::new(Vec::new())));
         let (script, log) = (spawner.script.clone(), spawner.log.clone());
@@ -1766,6 +1819,7 @@ pub mod tests {
         pub slow_hello: Duration,
         pub shown_after: Duration,
         pub ready_after: Duration,
+        pub unmarked: bool,
     }
 
     pub type Waits = Arc<Mutex<Vec<(&'static str, Duration)>>>;
@@ -1776,7 +1830,7 @@ pub mod tests {
         log: Events,
         waits: Waits,
         script: Arc<Mutex<Script>>,
-        settles: Vec<(u32, Instant)>,
+        settles: Vec<(u32, Instant, u32)>,
         glides: Vec<(u32, Instant)>,
         opened: Vec<(u32, Instant)>,
         warmed: Option<Instant>,
@@ -1898,6 +1952,13 @@ pub mod tests {
             Some(Split { window: 1, first: 1, reveal: 1, still: Some("raw".into()), screen_gpu: Some("Fake screen GPU".into()), ..Split::default() })
         }
 
+        fn laps(&mut self, id: u32) -> Vec<(String, i64)> {
+            let Some((_, opened)) = self.opened.iter().find(|(opened, _)| *opened == id) else { return Vec::new() };
+            let waited = opened.elapsed();
+            let begun = [("window", Duration::ZERO), ("decode", Duration::from_millis(2)), ("upload", self.script().shown_after / 2), ("present", self.script().shown_after)];
+            begun.iter().filter(|(_, at)| *at <= waited).map(|(name, at)| (name.to_string(), at.as_millis() as i64)).collect()
+        }
+
         fn shown(&mut self, id: u32, timeout: Duration) -> Result<Instant> {
             self.living()?;
             self.waits.lock().unwrap().push(("shown", timeout));
@@ -1932,10 +1993,10 @@ pub mod tests {
             Ok(())
         }
 
-        fn settle(&mut self, id: u32, still: &Path, ms: Option<u32>) -> Result<()> {
+        fn settle(&mut self, id: u32, still: &Path, ms: Option<u32>, mark: u32) -> Result<()> {
             self.living()?;
             self.say(format!("settle {id} {}{}", still.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(), ms.map(|ms| format!(" over {ms} ms")).unwrap_or_default()));
-            self.settles.push((id, Instant::now() + self.script().settle_after));
+            self.settles.push((id, Instant::now() + self.script().settle_after, mark));
             Ok(())
         }
 
@@ -1954,10 +2015,10 @@ pub mod tests {
                 let (id, _) = self.glides.remove(index);
                 return Ok(Heard::Glided { id, frames, slow, scale: 1.0, first: 16 });
             }
-            if let Some(index) = self.settles.iter().position(|(_, at)| *at <= Instant::now()) {
-                let (id, _) = self.settles.remove(index);
+            if let Some(index) = self.settles.iter().position(|(_, at, _)| *at <= Instant::now()) {
+                let (id, _, mark) = self.settles.remove(index);
                 self.say(format!("settled {id}"));
-                return Ok(Heard::Settled(id));
+                return Ok(Heard::Settled(id, (!script.unmarked).then_some(mark)));
             }
             std::thread::sleep(timeout.min(Duration::from_millis(5)));
             Ok(Heard::Nothing)

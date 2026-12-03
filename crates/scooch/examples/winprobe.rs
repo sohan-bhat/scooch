@@ -2692,7 +2692,7 @@ mod probe {
                 let now = started.elapsed().as_millis();
                 match reply {
                     Reply::Glided { id: seen, frames, slow_frames, first_frame_ms, uploads, scale } if seen == id => glided = Some((now, frames, slow_frames, first_frame_ms, uploads, scale)),
-                    Reply::Settled { id: seen } if seen == id => settled = Some(now),
+                    Reply::Settled { id: seen, .. } if seen == id => settled = Some(now),
                     Reply::Failed { why, .. } => failed = Some((now, why)),
                     _ => {}
                 }
