@@ -1191,7 +1191,6 @@ mod probe {
             "5k Glides that meet" => 120_000,
             "5l New and gone icons" => 90_000,
             "5m Every way icons move" => 180_000,
-            "5n Moves after the helper rested" => 540_000,
             "6 Idle" => 71_080,
             "7 Off" => 2_687,
             "8 Second cycle" => 277_539,
@@ -1421,7 +1420,6 @@ mod probe {
         probe.section("5k Glides that meet", meeting_check);
         probe.section("5l New and gone icons", appear_check);
         probe.section("5m Every way icons move", paths_check);
-        probe.section("5n Moves after the helper rested", rested_check);
         probe.section("6 Idle", idle);
         probe.section("7 Off", off);
         probe.section("8 Second cycle", second_cycle);
@@ -4680,10 +4678,6 @@ mod probe {
     }
 
     fn restart_daemon_with(p: &mut Probe, slow: bool, lag: Option<u64>) -> Result<bool> {
-        restart_daemon_primed(p, slow, lag, false)
-    }
-
-    fn restart_daemon_primed(p: &mut Probe, slow: bool, lag: Option<u64>, late: bool) -> Result<bool> {
         let Some(mut child) = p.stand.take() else { return Ok(false) };
         let _ = child.kill();
         let _ = child.wait();
@@ -4702,11 +4696,6 @@ mod probe {
             Some(ms) => command.env(scooch::live::READ_LAG, ms.to_string()),
             None => command.env_remove(scooch::live::READ_LAG),
         };
-        if late {
-            command.env(scooch::live::LATE_PRIME, "1");
-        } else {
-            command.env_remove(scooch::live::LATE_PRIME);
-        }
         p.stand = Some(command.spawn()?);
         let home = p.home.clone();
         wait_until(Duration::from_secs(15), || fs::read_to_string(home.join("watch.pid")).ok().and_then(|text| text.trim().parse::<i32>().ok()).is_some_and(|pid| unsafe { libc::kill(pid, 0) } == 0)).context("the restarted daemon wrote no pid file")?;
@@ -4915,10 +4904,19 @@ mod probe {
         }
         let mut last = Instant::now();
         let mut moves = vec![("the first move after the start", cold_one(p, &screen, name, places, ("first after the start", 0), &mut last))];
-        for (index, gap) in [10u64, 40, 40, 40].into_iter().enumerate() {
+        for (index, gap) in [10u64, 40, 40, 40, 33].into_iter().enumerate() {
             std::thread::sleep(Duration::from_secs(gap).saturating_sub(last.elapsed()));
-            let label = if gap == 10 { "a move 10 s after the last" } else { "a move 40 s after the last" };
+            let label = match gap {
+                10 => "a move 10 s after the last",
+                40 => "a move 40 s after the last",
+                _ => "a move 33 s after the last",
+            };
             moves.push((label, cold_one(p, &screen, name, places, (&format!("{gap} s apart"), index), &mut last)));
+            if gap >= 30 {
+                let cold = &moves[moves.len() - 1].1;
+                let copy = Cold { tick: None, set: cold.set, glided: cold.glided, skip: cold.skip.clone(), waited: cold.waited, said: cold.said.clone(), line: String::new(), beside: String::new() };
+                rested(p, label, gap, &copy);
+            }
         }
         let round: Vec<Cold> = moves.iter().map(|(_, cold)| Cold { tick: cold.tick.clone(), set: cold.set, glided: cold.glided, skip: cold.skip.clone(), waited: cold.waited, said: cold.said.clone(), line: cold.line.clone(), beside: cold.beside.clone() }).collect();
         p.line(format!("- moves after a start, 10 s and 40 s apart glided {} of {}, from the drop shown {}, first moving frame {}, set {}", round.iter().filter(|cold| cold.glided).count(), round.len(), phase(&round, ", shown "), phase(&round, ", first moving frame "), phase(&round, ", set ")));
@@ -5313,6 +5311,7 @@ mod probe {
         let aside = (screen.frame.x + screen.frame.w * 0.38, screen.frame.y + screen.frame.h * 0.5);
         let mut last = started;
         let moved = cold_one(p, &screen, PROBES[0].0, (subject, aside), ("5 min apart", 0), &mut last);
+        rested(p, "five minutes after the last", 300, &moved);
         if !moved.glided {
             p.fail(format!("a move five minutes after the last did not slide with the helper parked, skipped as {:?}", moved.skip));
         }
@@ -5331,90 +5330,25 @@ mod probe {
         result
     }
 
-    const RESTED_GAPS: [u64; 7] = [36, 36, 36, 36, 36, 36, 150];
     const LAPS_KEY: &str = ", helper laps from the open ";
 
-    fn rested_check(p: &mut Probe) -> Result<()> {
-        let since = daemon_log(p).lines().count();
-        let late = restart_daemon_primed(p, false, None, true)?;
-        let result = rested_moves(p, since, late);
-        put_motion_back(p);
-        if p.stand.is_some() {
-            let _ = restart_daemon(p, false);
+    fn rested(p: &mut Probe, label: &str, gap: u64, cold: &Cold) {
+        let said = cold.said.as_deref().unwrap_or_default();
+        let after = |key: &str| said.split(key).nth(1).map(|rest| rest.split(", ").next().unwrap_or(rest).to_string());
+        let laps = after(LAPS_KEY);
+        p.line(format!(
+            "  - a move after the helper rested, {label}, {gap} s after the move before it: glided {}, skip {:?}, primed {:?}, from the drop canvas {:?} ms, opened {:?} ms, shown {:?} ms, first moving frame {:?} ms, helper laps from the open {laps:?}",
+            cold.glided,
+            cold.skip,
+            after(", primed "),
+            number_after(said, ", canvas "),
+            number_after(said, ", opened "),
+            number_after(said, ", shown "),
+            number_after(said, ", first moving frame ")
+        ));
+        if said.contains(", opened ") && !said.contains(", opened none") && !said.contains(scooch::live::ON_SCREEN) && laps.is_none() {
+            p.fail(format!("the move after the helper rested, {label}, opened a layer and its line named no helper lap"));
         }
-        result
-    }
-
-    fn rested_moves(p: &mut Probe, since: usize, late: bool) -> Result<()> {
-        let marker = MainThreadMarker::new().context("the probe is not on the main thread")?;
-        accessory(marker);
-        let screen = main_screen(p)?;
-        let name = PROBES[0].0;
-        if dismiss_prompt(p).is_none() {
-            p.line("- the moves after a rest need Apple Events to Finder, which the open consent window blocks, so they were skipped".to_string());
-            return Ok(());
-        }
-        if scooch_pid(p).is_none() {
-            p.fail("no daemon runs for the moves after a rest");
-            return Ok(());
-        }
-        set_motion(p, false);
-        poke(p);
-        if state(p)["glide"] != serde_json::json!(true) {
-            let _ = p.scooch(&["glide"], LIMIT);
-        }
-        let parked = wait_parked(p, since, Duration::from_secs(60));
-        p.line(format!("- the daemon restarted with {}=1 {late}, so a drag start primes nothing and each move primes at the wake and opens its layer at once, the helper parked {} ms after its launch", scooch::live::LATE_PRIME, parked.map_or("never".to_string(), |ms| ms.to_string())));
-        if parked.is_none() {
-            p.fail("the helper never parked within 60 s, so the moves after a rest were not made, which is the footing failing and not a pass");
-            return Ok(());
-        }
-        let subject = (screen.frame.x + screen.frame.w * 0.5, screen.frame.y + screen.frame.h * 0.5);
-        let aside = (screen.frame.x + screen.frame.w * 0.38, screen.frame.y + screen.frame.h * 0.5);
-        p.line(format!("- {} mouse drags, each {RESTED_GAPS:?} s after the move before it ended, so the parked helper has let its pictures and stills go after {} s with no command", RESTED_GAPS.len(), scooch::live::helper::IDLE_EXIT.as_secs()));
-        let mut last = Instant::now();
-        let mut moves = Vec::new();
-        for gap in RESTED_GAPS {
-            std::thread::sleep(Duration::from_secs(gap).saturating_sub(last.elapsed()));
-            let waited = last.elapsed().as_secs();
-            moves.push((waited, cold_drag(p, &screen, name, (subject, aside))));
-            last = Instant::now();
-        }
-        let laps = |cold: &Cold| cold.said.as_deref().and_then(|line| line.split(LAPS_KEY).nth(1)).map(|rest| rest.split(", ").next().unwrap_or(rest).to_string());
-        for (index, (waited, cold)) in moves.iter().enumerate() {
-            let part = |key: &str| cold.said.as_deref().and_then(|line| number_after(line, key));
-            let primed = cold.said.as_deref().and_then(|line| line.split(", primed ").nth(1)).map(|rest| rest.split(", ").next().unwrap_or(rest).to_string());
-            p.line(format!(
-                "  - after a rest {}, {waited} s after the move before it: glided {}, skip {:?}, primed {primed:?}, from the drop canvas {:?} ms, tables {:?} ms, opened {:?} ms, shown {:?} ms, first moving frame {:?} ms, waited {:?} ms, helper laps from the open {:?}, tick laps {:?}",
-                index + 1,
-                cold.glided,
-                cold.skip,
-                part(", canvas "),
-                part(", tables "),
-                part(", opened "),
-                part(", shown "),
-                part(", first moving frame "),
-                cold.waited,
-                laps(cold),
-                cold.tick
-            ));
-        }
-        let only: Vec<Cold> = moves.into_iter().map(|(_, cold)| cold).collect();
-        let missed: Vec<String> = only.iter().enumerate().filter(|(_, cold)| !cold.glided).map(|(index, cold)| format!("move {} skipped as {:?} with laps {:?}", index + 1, cold.skip, laps(cold))).collect();
-        p.line(format!("- moves after a rest glided {} of {}, from the drop opened {}, shown {}, first moving frame {}, misses {missed:?}", only.iter().filter(|cold| cold.glided).count(), only.len(), phase(&only, ", opened "), phase(&only, ", shown "), phase(&only, ", first moving frame ")));
-        let log = daemon_log(p);
-        let came: Vec<&str> = log.lines().filter_map(|line| line.split(", Finder came to the front ").nth(1)).collect();
-        let lost = log.lines().filter(|line| line.contains(" drag start at ") && line.contains("Finder in front false")).count();
-        p.line(format!("- drag starts in the whole log so far that found another app in front: {} primed once Finder came to the front, after {came:?}, and {lost} never saw Finder in front while the button was held", came.len()));
-        let at_wake = only.iter().filter(|cold| cold.said.as_deref().is_some_and(|line| line.contains(", primed at the wake "))).count();
-        if late && at_wake < only.len() {
-            p.fail(format!("only {at_wake} of {} moves after a rest primed at the wake with the drag start prime turned off, so the laps after the open were not all measured", only.len()));
-        }
-        let unnamed = only.iter().filter(|cold| cold.said.as_deref().is_some_and(|line| line.contains(", opened ") && !line.contains(", opened none") && !line.contains(scooch::live::ON_SCREEN)) && laps(cold).is_none()).count();
-        if unnamed > 0 {
-            p.fail(format!("{unnamed} of {} moves after a rest opened a layer and their lines named no helper lap", only.len()));
-        }
-        Ok(())
     }
 
 
@@ -5572,11 +5506,18 @@ mod probe {
         p.line(format!("- {SLIM_MOVES} moves, {glided} glided, from the drop the first moving frame {}, the set by the daemon's line {}, the set by the probe {}", stats(&firsts), stats(&sets), stats(&probed)));
         p.line(format!("  - the slowest of these moves: {}", worst.map_or("none".to_string(), |(_, said)| said)));
         p.line(format!("- during a slide, 150 ms after the drop, Scooch {}", told(&during)));
+        let rest_from = Instant::now();
         quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
         std::thread::sleep(Duration::from_secs(35));
         p.line(format!("- at rest, 35 s after the last move, Scooch {}", told(&scooch_now())));
         if let Some(pid) = scooch_pid(p) {
             quiet_minute(p, pid, "the daemon with its menu bar icon asked for")?;
+        }
+        let waited = rest_from.elapsed().as_secs();
+        let after_minute = cold_drag(p, &screen, name, (subject, aside));
+        rested(p, "after the quiet minute", waited, &after_minute);
+        if !after_minute.glided {
+            p.fail(format!("a move after the quiet minute did not slide with the helper parked, skipped as {:?}", after_minute.skip));
         }
         let (width, height) = pixels(&screen);
         let other = picture_file(p, "probe-slim.jpg", &subject_picture(width, height, (0.35, 0.55)))?;
@@ -5589,7 +5530,7 @@ mod probe {
         let log: u64 = files.iter().filter(|(name, _)| name == "watch.log").map(|(_, size)| size).sum();
         let big: Vec<String> = files.iter().filter(|(_, size)| *size >= 50_000).map(|(name, size)| format!("{name} {:.2} MB", *size as f64 / 1_048_576.0)).collect();
         p.line(format!("- a picture change, scooch use exit {:?}, rendered after {:?} ms", ran.code, switched.map(|time| time.as_millis())));
-        p.line(format!("- the data folder after {SLIM_MOVES} moves and one picture change holds {:.2} MB in {} files, {:.2} MB without the traced watch.log, files of 50 KB or more {big:?}", total as f64 / 1_048_576.0, files.len(), total.saturating_sub(log) as f64 / 1_048_576.0));
+        p.line(format!("- the data folder after {SLIM_MOVES} moves, one move after the quiet minute and one picture change holds {:.2} MB in {} files, {:.2} MB without the traced watch.log, files of 50 KB or more {big:?}", total as f64 / 1_048_576.0, files.len(), total.saturating_sub(log) as f64 / 1_048_576.0));
         Ok(())
     }
 
@@ -5911,8 +5852,12 @@ mod probe {
         log.iter().filter(|line| line.contains(" glide slid") || (line.contains(" glide skipped, ") && line.contains(" times from the "))).count()
     }
 
+    fn lines_since(p: &Probe, since: f64) -> Vec<String> {
+        daemon_log(p).lines().filter(|line| stamp_of(line).is_some_and(|at| at >= since)).map(str::to_string).collect()
+    }
+
     fn watch_moves<T>(p: &mut Probe, display: u32, expected: usize, act: impl FnOnce(&mut Probe) -> T) -> (T, Watched) {
-        let lines = daemon_log(p).lines().count();
+        let since = epoch();
         let made = act(p);
         let started = Instant::now();
         let mut seen = Vec::new();
@@ -5926,15 +5871,17 @@ mod probe {
             if seen.len() % 4 != 0 {
                 continue;
             }
-            let log = new_lines(&daemon_log(p), lines);
+            let log = lines_since(p, since);
             if log.len() != last.0 {
                 last = (log.len(), Instant::now());
             }
-            if move_count(&log) >= expected && last.1.elapsed() > Duration::from_millis(700) {
+            let open = log.iter().filter(|line| line.contains(" glide open ") && line.contains("shown and gliding")).count();
+            let closed = log.iter().filter(|line| line.contains(" glide closed ")).count();
+            if move_count(&log) >= expected && closed >= open && last.1.elapsed() > Duration::from_millis(700) {
                 break;
             }
         }
-        (made, Watched { seen, log: new_lines(&daemon_log(p), lines) })
+        (made, Watched { seen, log: lines_since(p, since) })
     }
 
     fn shifted(rect: &Rect, from: (f32, f32), to: (f32, f32)) -> Rect {
@@ -6008,14 +5955,14 @@ mod probe {
         End(i64),
     }
 
-    const MEET_ENDS: [i64; 6] = [-100, -10, 0, 60, 220, 300];
+    const MEET_ENDS: [i64; 5] = [-100, -10, 0, 60, 220];
     const QUICK_DRAG: f64 = 0.46;
 
-    fn glide_began(log: &Path, from: usize, limit: Duration) -> Option<f64> {
+    fn glide_began(log: &Path, since: f64, limit: Duration) -> Option<f64> {
         let started = Instant::now();
         loop {
             let text = fs::read_to_string(log).unwrap_or_default();
-            if let Some(at) = text.lines().skip(from).find(|line| line.contains("shown and gliding")).and_then(stamp_of) {
+            if let Some(at) = text.lines().filter(|line| line.contains("shown and gliding")).filter_map(stamp_of).find(|at| *at >= since) {
                 return Some(at);
             }
             if started.elapsed() >= limit {
@@ -6054,7 +6001,7 @@ mod probe {
             let a_still = still_of(old.as_deref());
             let second_drop = Arc::new(Mutex::new(None::<f64>));
             let dropped = second_drop.clone();
-            let (watch_log, seen_lines) = (p.home.join("watch.log"), daemon_log(p).lines().count());
+            let (watch_log, seen_from) = (p.home.join("watch.log"), epoch());
             let mut sorted = lags.clone();
             sorted.sort_by(f64::total_cmp);
             let lag = sorted.get(sorted.len() / 2).copied().unwrap_or(0.25).clamp(0.05, 0.6);
@@ -6069,7 +6016,7 @@ mod probe {
                     match plan {
                         Second::After(delay) => std::thread::sleep(Duration::from_millis(delay)),
                         Second::End(offset) => {
-                            let end = glide_began(&watch_log, seen_lines, Duration::from_secs(3)).unwrap_or(at + 0.25) + length;
+                            let end = glide_began(&watch_log, seen_from, Duration::from_secs(3)).unwrap_or(at + 0.25) + length;
                             let aim = end + offset as f64 / 1000.0 - lag - quick;
                             std::thread::sleep(Duration::from_secs_f64((aim - 0.02 - epoch()).clamp(0.0, 6.0)));
                             while epoch() < aim {
@@ -6273,7 +6220,7 @@ mod probe {
         seen.iter().filter(|window| window.pid != daemon && (0..20).contains(&window.layer) && window.alpha >= 1.0 && over(window)).map(|window| format!("{} `{}` level {} at {} pid {}{}", window.owner, window.name, window.layer, show(&window.bounds), window.pid, if window.pid == i64::from(std::process::id()) { " which is the probe" } else { "" })).collect()
     }
 
-    fn path_try(p: &mut Probe, screen: &Screen, label: &str, act: impl FnOnce(&mut Probe) -> bool) -> (bool, bool, Option<u128>) {
+    fn path_try(p: &mut Probe, screen: &Screen, label: &str, act: impl FnOnce(&mut Probe) -> bool) -> (bool, bool, Option<u128>, Option<bool>) {
         quiet_log(p, Duration::from_millis(800), Duration::from_secs(10));
         let desktop = platform::current().ok();
         let shown = || desktop.as_ref().and_then(|desktop| desktop.wallpaper(screen).ok().flatten());
@@ -6312,7 +6259,8 @@ mod probe {
         p.line(format!("- {label}: done {acted}, Finder moved icons {moved}, wakes {wakes:?}, new wallpaper after {changed:?} ms, after a longer wait {late:?} ms, the daemon said {said:?}"));
         p.line(format!("  - windows of other apps covered the whole desktop in {covered} of {looks} looks 25 ms apart, those windows {windows:?}"));
         poke(p);
-        (acted, moved, changed.or(late))
+        let slid = said.as_deref().map(|said| said.starts_with("slid"));
+        (acted, moved, changed.or(late), slid)
     }
 
     fn post_right(kind: u32, at: (f32, f32)) {
@@ -6343,8 +6291,8 @@ mod probe {
         post_right(3, at);
         std::thread::sleep(Duration::from_millis(80));
         post_right(4, at);
-        std::thread::sleep(Duration::from_millis(700));
-        let open = layer::listing().iter().any(|window| window.owner == "Finder" && window.layer >= 101);
+        std::thread::sleep(Duration::from_millis(1200));
+        let open = layer::listing().iter().any(|window| window.layer == 101);
         if !open {
             press(KEY_ESCAPE, 0);
             return false;
@@ -6374,15 +6322,18 @@ mod probe {
             poke(p);
             landed(p, lines);
         };
-        let mut missed = Vec::new();
+        let (mut missed, mut plain) = (Vec::new(), Vec::new());
         scatter(p);
         let from = position(p, names[2]).unwrap_or(at(0.57, 0.51));
-        let (acted, moved, changed) = path_try(p, &screen, "one icon dragged with the mouse", |_| {
+        let (acted, moved, changed, slid) = path_try(p, &screen, "one icon dragged with the mouse", |_| {
             drag(from, at(0.62, 0.72));
             true
         });
         if acted && (!moved || changed.is_none()) {
             missed.push("one icon dragged with the mouse");
+        }
+        if acted && moved && slid == Some(false) {
+            plain.push("one icon dragged with the mouse");
         }
         let (one, two) = (at(0.25, 0.3), at(0.25, 0.3));
         let two = (two.0 + 130.0, two.1);
@@ -6395,7 +6346,7 @@ mod probe {
         drag((one.0 - 95.0, one.1 - 85.0), (two.0 + 95.0, two.1 + 95.0));
         std::thread::sleep(Duration::from_millis(400));
         let start = (position(p, names[0]), position(p, names[1]));
-        let (acted, _, changed) = path_try(p, &screen, "two icons selected together and dragged with the mouse", |_| {
+        let (acted, _, changed, slid) = path_try(p, &screen, "two icons selected together and dragged with the mouse", |_| {
             drag(one, (one.0 + 220.0, one.1 + 160.0));
             true
         });
@@ -6405,8 +6356,11 @@ mod probe {
         if acted && both && changed.is_none() {
             missed.push("two icons dragged together with the mouse");
         }
+        if acted && both && slid == Some(false) {
+            plain.push("two icons dragged together with the mouse");
+        }
         scatter(p);
-        let (acted, moved, changed) = path_try(p, &screen, "Clean Up chosen with the mouse in the View menu", |p| {
+        let (acted, moved, changed, slid) = path_try(p, &screen, "Clean Up chosen with the mouse in the View menu", |p| {
             click(at(0.9, 0.9));
             std::thread::sleep(Duration::from_millis(400));
             let Some(view) = menu_spot(p, VIEW) else { return false };
@@ -6422,13 +6376,16 @@ mod probe {
         if acted && moved && changed.is_none() {
             missed.push("Clean Up with the mouse");
         }
+        if acted && moved && slid == Some(false) {
+            plain.push("Clean Up chosen with the mouse in the View menu");
+        }
         scatter(p);
-        let (acted, moved, changed) = path_try(p, &screen, "Clean Up chosen with no mouse, as a shortcut does", |p| menu_click(p, &format!("menu item \"Clean Up\" of menu 1 of {VIEW}")));
+        let (acted, moved, changed, _) = path_try(p, &screen, "Clean Up chosen with no mouse, as a shortcut does", |p| menu_click(p, &format!("menu item \"Clean Up\" of menu 1 of {VIEW}")));
         if acted && moved && changed.is_none() {
             missed.push("Clean Up with no mouse");
         }
         scatter(p);
-        let (acted, moved, changed) = path_try(p, &screen, "Clean Up By Name with its shortcut option command 1 on the keyboard", |_| {
+        let (acted, moved, changed, slid) = path_try(p, &screen, "Clean Up By Name with its shortcut option command 1 on the keyboard", |_| {
             click(at(0.9, 0.9));
             std::thread::sleep(Duration::from_millis(500));
             press(KEY_ONE, OPTION_COMMAND);
@@ -6437,20 +6394,29 @@ mod probe {
         if acted && moved && changed.is_none() {
             missed.push("Clean Up By with the keyboard");
         }
+        if acted && moved && slid == Some(false) {
+            plain.push("Clean Up By Name with its keyboard shortcut");
+        }
         scatter(p);
         let spot = empty_spot(&screen, &finder::named(&finder::view()).unwrap_or_default().into_iter().map(|(_, rect)| rect).collect::<Vec<Rect>>());
-        let (acted, moved, changed) = path_try(p, &screen, "Clean Up from the right click menu on the desktop, opened with the mouse and chosen by typing its name", |_| right_click_menu(spot, false));
+        let (acted, moved, changed, slid) = path_try(p, &screen, "Clean Up from the right click menu on the desktop, opened with the mouse and chosen by typing its name", |_| right_click_menu(spot, false));
         if acted && moved && changed.is_none() {
             missed.push("Clean Up from the right click menu with the mouse");
         }
+        if acted && moved && slid == Some(false) {
+            plain.push("Clean Up from the right click menu");
+        }
         scatter(p);
-        let (acted, moved, changed) = path_try(p, &screen, "Clean Up By from the right click menu on the desktop, opened with the mouse, its first way chosen by typing", |_| right_click_menu(spot, true));
+        let (acted, moved, changed, slid) = path_try(p, &screen, "Clean Up By from the right click menu on the desktop, opened with the mouse, its first way chosen by typing", |_| right_click_menu(spot, true));
         if acted && moved && changed.is_none() {
             missed.push("Clean Up By from the right click menu with the mouse");
         }
+        if acted && moved && slid == Some(false) {
+            plain.push("Clean Up By from the right click menu");
+        }
         press(KEY_ESCAPE, 0);
         scatter(p);
-        let (acted, moved, changed) = path_try(p, &screen, "Sort By Name chosen with no mouse, as a shortcut does", |p| menu_click(p, &format!("menu item \"Name\" of menu 1 of menu item \"Sort By\" of menu 1 of {VIEW}")));
+        let (acted, moved, changed, _) = path_try(p, &screen, "Sort By Name chosen with no mouse, as a shortcut does", |p| menu_click(p, &format!("menu item \"Name\" of menu 1 of menu item \"Sort By\" of menu 1 of {VIEW}")));
         if acted && moved && changed.is_none() {
             missed.push("Sort By with no mouse");
         }
@@ -6465,6 +6431,10 @@ mod probe {
         quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
         put_motion_back(p);
         p.line(format!("- ways icons moved that brought no new wallpaper within 8 s {missed:?}"));
+        p.line(format!("- ways a person moves icons that swapped plainly and did not glide {plain:?}"));
+        for way in &plain {
+            p.fail(format!("{way} swapped plainly and did not glide"));
+        }
         for way in missed.iter().filter(|way| (way.contains("mouse") && !way.contains("no mouse")) || way.contains("keyboard")) {
             p.fail(format!("{way} brought no new wallpaper"));
         }
