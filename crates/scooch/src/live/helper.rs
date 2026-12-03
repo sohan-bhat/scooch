@@ -2609,6 +2609,88 @@ mod running {
         }
 
         #[test]
+        fn a_glide_sent_around_the_end_of_another_starts_and_moves_on_without_a_jump() {
+            let _device = DEVICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let gpu = match Gpu::new(false) {
+                Ok(gpu) => gpu,
+                Err(why) => {
+                    assert!(std::env::var_os("SCOOCH_NEED_ADAPTER").is_none(), "no adapter, and this runner must have one");
+                    println!("skipped: no adapter {why}");
+                    return;
+                }
+            };
+            let pair = pair();
+            let [width, height] = REEL;
+            let picture = gpu.picture(&scooch_core::canvas(&pair.image, width, height));
+            let stills: Vec<Arc<Still>> = pair.stills.iter().map(|image| Arc::new(gpu.still(image).expect("still"))).collect();
+            let shot = |layers: &[(Shown, f32)]| gpu.snapshot_at(width, height, &looks(layers), 1.0).expect("snapshot");
+            let length = crate::glide::GLIDE_MS;
+            let (end, tick, asked_after) = (u64::from(length), 16u64, 320u64);
+            let cases: [(&str, Option<u64>, u64); 5] = [
+                ("100 ms before the end of the first glide", Some(end - 100), 0),
+                ("10 ms before the end of the first glide", Some(end - 10), 0),
+                ("at the end of the first glide", Some(end), 0),
+                ("inside the settle fade", Some(end + tick + u64::from(SETTLE) / 2), 0),
+                ("50 ms after the settle closed", None, 50),
+            ];
+            for (name, fixed, after_settled) in cases {
+                let start = Instant::now();
+                let mut reel = Reel::new(stills[0].clone());
+                assert!(reel.glide(gpu.glide(&picture, &pair.a, &pair.b).expect("glide"), length, start, start).is_none());
+                let (mut calm, mut worst, mut jump) = (0.0f32, 0.0f32, 0.0f32);
+                let mut last: Option<RgbImage> = None;
+                let (mut sent, mut settled, mut asked) = (None::<u64>, None::<u64>, false);
+                let mut steps = Vec::new();
+                let mut at = 0u64;
+                while at < 3 * end && sent.is_none_or(|sent| at <= sent + end + 400) {
+                    let now = start + Duration::from_millis(at);
+                    if at == asked_after {
+                        reel.settle(SETTLE);
+                        reel.ready(stills[1].clone());
+                    }
+                    let due = match fixed {
+                        Some(when) => at >= when,
+                        None => settled.is_some_and(|settled| at >= settled + after_settled),
+                    };
+                    if sent.is_none() && due {
+                        jump = last.as_ref().map_or(0.0, |frame| mean_gap(frame, &pair.stills[1]));
+                        reel.glide(gpu.glide(&picture, &pair.b, &pair.a).expect("glide"), length, now, now);
+                        sent = Some(at);
+                    }
+                    if !asked && sent.is_some_and(|sent| at >= sent + asked_after) {
+                        reel.settle(SETTLE);
+                        reel.ready(stills[0].clone());
+                        asked = true;
+                    }
+                    if let Some((layers, step)) = reel.next(now) {
+                        let frame = shot(&layers);
+                        if let Some(before) = last.as_ref() {
+                            let gap = mean_gap(before, &frame);
+                            if sent.is_some() {
+                                worst = worst.max(gap);
+                            } else {
+                                calm = calm.max(gap);
+                            }
+                        }
+                        last = Some(frame);
+                        if step == Step::Settled && sent.is_none() {
+                            settled = settled.or(Some(at));
+                        }
+                        steps.push(step);
+                        reel.presented(layers, step, now, Duration::from_millis(25));
+                    }
+                    at += tick;
+                }
+                let landed = last.as_ref().map_or(f32::MAX, |frame| mean_gap(frame, &pair.stills[0]));
+                println!("{name}: sent {sent:?} ms after the first glide began, the first glide settled at {settled:?} ms, largest step before {calm:.2}, after {worst:.2}, a jump to the first glide's end would change {jump:.2}, the last frame is {landed:.2} from the second still");
+                assert!(sent.is_some() && calm > 0.0, "{name}: the second glide was never sent or the first glide never moved");
+                assert_eq!(steps.last(), Some(&Step::Settled), "{name}: the second glide never settled");
+                assert!(landed <= 1.0, "{name}: the second glide ended {landed:.2} from its still");
+                assert!(worst <= calm.max(jump / 8.0) * 1.5 + 0.25, "{name}: a step after the second glide was sent changed {worst:.2} on average, a step of the first glide at most {calm:.2}, and a jump to the first glide's end would change {jump:.2}");
+            }
+        }
+
+        #[test]
         fn a_line_that_cannot_be_read_is_answered() {
             assert!(read("").is_err_and(|answer| matches!(*answer, Reply::Failed { id: None, .. })));
             assert!(read("{\"kind\":\"warm\"").is_err_and(|answer| matches!(*answer, Reply::Failed { id: None, .. })));

@@ -1695,6 +1695,56 @@ pub mod tests {
         assert_eq!(glider.said.iter().filter(|line| line.starts_with("skipped, helper cold, the helper is not running yet")).count(), 3, "{:?}", glider.said);
     }
 
+    fn flown(glider: &mut Glider, screen: &Screen, tables: (&str, &str), still: &str) -> u32 {
+        let mut trail = Move::new("main", Some(Instant::now()));
+        let id = glider.prepare(&plan(screen), &mut trail).unwrap_or_else(|| panic!("no layer for the move {:?} {:?}", trail.verdict, glider.said));
+        assert!(glider.go(id, Path::new(tables.0), Path::new(tables.1), trail).is_ok(), "{:?}", glider.said);
+        glider.settle(id, Path::new(still), Instant::now(), None);
+        id
+    }
+
+    #[test]
+    fn a_settle_answer_that_comes_after_the_next_glide_asked_its_own_does_not_close_the_layer() {
+        let spawner = FakeSpawner::new(Arc::new(Mutex::new(Vec::new())));
+        let (script, log) = (spawner.script.clone(), spawner.log.clone());
+        script.lock().unwrap().glided = Some((40, 0));
+        script.lock().unwrap().settle_after = Duration::from_millis(120);
+        let mut glider = parked(spawner);
+        let screen = lone_screen();
+        let id = flown(&mut glider, &screen, ("a.tables", "b.tables"), "one.png");
+        glider.land(Duration::ZERO, &|| false, &|| true);
+        assert!(glider.in_flight(), "a drop before the helper answered the settle closed the layer {:?}", said(&log));
+        assert_eq!(flown(&mut glider, &screen, ("b.tables", "c.tables"), "two.png"), id, "the next move did not keep the layer {:?}", said(&log));
+        glider.land(Duration::ZERO, &|| false, &|| false);
+        let said = said(&log);
+        let closed = said.iter().position(|what| *what == format!("close {id}")).unwrap_or_else(|| panic!("the layer was never closed {said:?}"));
+        let asked = said.iter().position(|what| what.starts_with(&format!("settle {id} two.png"))).unwrap_or_else(|| panic!("the second settle was never asked {said:?}"));
+        let answers = said[..closed].iter().filter(|what| what.starts_with("settled ")).count();
+        assert!(asked < closed && answers == 2, "the layer was closed after {answers} of 2 settle answers, so the answer to the first settle closed the layer under the second glide {said:?}");
+        assert!(!glider.in_flight());
+    }
+
+    #[test]
+    fn a_drop_right_after_the_settle_answer_glides_in_a_new_layer_once_the_old_one_is_closed() {
+        let spawner = FakeSpawner::new(Arc::new(Mutex::new(Vec::new())));
+        let (script, log) = (spawner.script.clone(), spawner.log.clone());
+        script.lock().unwrap().glided = Some((40, 0));
+        let mut glider = parked(spawner);
+        let screen = lone_screen();
+        let id = flown(&mut glider, &screen, ("a.tables", "b.tables"), "one.png");
+        let answered = log.clone();
+        glider.land(Duration::from_millis(40), &|| false, &move || said(&answered).iter().any(|what| what.starts_with("settled ")));
+        assert!(!glider.in_flight(), "the layer stayed open after its settle was answered {:?}", said(&log));
+        let next = flown(&mut glider, &screen, ("b.tables", "c.tables"), "two.png");
+        assert_ne!(next, id, "the move after the answer was sent to the closed layer {:?}", said(&log));
+        glider.land(Duration::ZERO, &|| false, &|| false);
+        let said = said(&log);
+        let at = |what: String| said.iter().position(|seen| seen.starts_with(&what)).unwrap_or_else(|| panic!("{what} missing in {said:?}"));
+        assert!(at(format!("settled {id}")) < at(format!("close {id}")) && at(format!("close {id}")) < at(format!("open {next}")), "{said:?}");
+        assert!(at(format!("glide {next} ")) < at(format!("settled {next}")) && at(format!("settled {next}")) < at(format!("close {next}")), "{said:?}");
+        assert!(!glider.said.iter().any(|line| line.contains(ON_SCREEN)), "a move after the layer closed said it glided on from the frame on screen {:?}", glider.said);
+    }
+
     #[derive(Clone, Default)]
     pub struct Script {
         pub adapter: String,
