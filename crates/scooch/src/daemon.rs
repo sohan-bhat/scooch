@@ -789,26 +789,40 @@ impl Daemon {
     }
 
     fn prime_on(&self, screen: &Screen, drag: bool) -> bool {
+        self.prime_plan(screen).is_some_and(|(warm, stills)| self.prime_send(screen, &warm, stills, drag))
+    }
+
+    fn prime_plan(&self, screen: &Screen) -> Option<(Warmup, Stills)> {
         let state = parse(self.store.read().as_deref());
         if !state.on || state.restoring || self.glide_block(&state).is_some() {
-            return false;
+            return None;
         }
-        let Some(entry) = state.screens.get(&screen.id) else { return false };
+        let entry = state.screens.get(&screen.id)?;
         let scene = scene::scene(screen, &[]);
         if self.glider.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).cannot(&screen.id, [scene.width, scene.height]).is_some() {
-            return false;
+            return None;
         }
         self.mark("prime look", &screen.id);
-        let Some(output) = entry.output.as_ref().filter(|output| output.is_file()) else { return false };
+        let output = entry.output.as_ref().filter(|output| output.is_file())?;
         if !self.desktop.wallpaper(screen).ok().flatten().is_some_and(|shown| same(&shown, output)) {
-            return false;
+            return None;
         }
-        let Ok(key) = tables_key(&entry.source, &state.options) else { return false };
+        let key = tables_key(&entry.source, &state.options).ok()?;
         let canvas = Some(self.store.canvas_for(&screen.id, key)).filter(|canvas| canvas.is_file());
         let warm = Warmup { picture: entry.source.clone(), size: [scene.width, scene.height], canvas, key };
-        let stills = self.stills_of(output, key);
+        Some((warm, self.stills_of(output, key)))
+    }
+
+    fn prime_send(&self, screen: &Screen, warm: &Warmup, stills: Stills, drag: bool) -> bool {
         let mut glider = self.glider.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        glider.prime(&Prime { screen, warm: &warm, stills, drag })
+        let now = parse(self.store.read().as_deref());
+        if now.screens.get(&screen.id).and_then(|entry| entry.output.as_ref()) != stills.still.as_ref() {
+            if trace() {
+                eprintln!("{} glide prime dropped on {}, a move set another picture while the prime waited", stamp(), screen.id);
+            }
+            return false;
+        }
+        glider.prime(&Prime { screen, warm, stills, drag })
     }
 
     fn stills_of(&self, output: &Path, key: u64) -> Stills {
@@ -5197,6 +5211,24 @@ pub mod tests {
         let said = daemon.glider.lock().unwrap().said.clone();
         assert!(said.iter().any(|line| line.starts_with("skipped, output not shown")), "{said:?}");
         assert!(cleared_before_set(&fake), "the window primed inside the read lag stayed over the plain swap {:?}", events(&fake));
+    }
+
+    #[test]
+    fn a_prime_that_waited_while_the_next_move_set_its_picture_primes_nothing() {
+        let (daemon, fake, _, _) = glide_rig("glide-prime-stale", true);
+        fake.place(vec![subject()]);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        let screen = daemon.last_screens.lock().unwrap()[0].clone();
+        let (warm, stills) = daemon.prime_plan(&screen).expect("the drag start planned no prime");
+        let old = stills.still.clone();
+        fake.place(vec![moved_subject()]);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        assert_ne!(Some(fake.showing("main")), old, "the move set no new picture, so the check proves nothing");
+        fake.events.lock().unwrap().clear();
+        assert!(!daemon.prime_send(&screen, &warm, stills, true), "a prime planned before the move was sent after it");
+        assert!(!events(&fake).iter().any(|event| event.starts_with("prime ")), "the old picture was primed over the new one {:?}", events(&fake));
+        let (warm, stills) = daemon.prime_plan(&screen).expect("no prime was planned over the new picture");
+        assert!(daemon.prime_send(&screen, &warm, stills, true), "a prime over the picture on screen was not sent");
     }
 
     #[test]
