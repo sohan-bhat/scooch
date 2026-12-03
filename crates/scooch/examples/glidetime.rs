@@ -19,6 +19,7 @@ mod timing {
 
     const SEQUOIA: &str = "/System/Library/Desktop Pictures/.wallpapers/Sequoia Sunrise/Sequoia Sunrise.heic";
     const FRAMES: usize = 27;
+    const MANY: usize = 150;
 
     struct Table(Vec<(String, f64)>);
 
@@ -54,6 +55,14 @@ mod timing {
         values.get(values.len() / 2).copied().map_or(0.0, ms)
     }
 
+    fn spread(table: &mut Table, name: &str, mut values: Vec<Duration>) {
+        values.sort();
+        let at = |share: f64| values.get(((values.len().saturating_sub(1)) as f64 * share).round() as usize).copied().map_or(0.0, ms);
+        table.put(&format!("{name}, {} frames, median", values.len()), at(0.5));
+        table.put(&format!("{name}, {} frames, p99", values.len()), at(0.99));
+        table.put(&format!("{name}, {} frames, worst", values.len()), at(1.0));
+    }
+
     pub fn main() {
         let mut args = std::env::args().skip(1);
         let picture = args.next().map(PathBuf::from).unwrap_or_else(|| PathBuf::from(SEQUOIA));
@@ -82,6 +91,9 @@ mod timing {
         let (bundle, _) = table.time("first still with its tables", || session.still_shared(&image, &analysis, &a, &one, &options));
         let next = table.time("tables of a move", || session.tables_shared(&image, &analysis, &b, &two, &options));
         let (_, drawn) = table.time("still of a move", || session.still_shared(&image, &analysis, &b, &two, &options));
+        let rows = table.time("follow rows of one glide frame", || [(&bundle.xmap, &next.xmap), (&bundle.ymap, &next.ymap), (&next.xmap, &bundle.xmap), (&next.ymap, &bundle.ymap)].map(|(own, other)| scooch_core::follow_row(own, other, 0.5)));
+        let far = rows.iter().flat_map(|row| row.iter().enumerate().map(|(i, place)| f64::from((place - (i as f32 + 0.5)).abs()))).fold(0.0, f64::max);
+        table.put("farthest place a follow row names from its own pixel, px", far);
         let profile = picture::profile();
         let jpeg = table.time("encode the still", || {
             let mut out = Vec::new();
@@ -135,10 +147,17 @@ mod timing {
             table.put(&format!("glide frame at scale {scale}, one after rest"), ms(rested));
             table.put(&format!("glide frame at scale {scale}, median of a burst"), median(frames));
         }
+        for s in [0.1f32, 0.3, 0.5, 0.7, 0.9] {
+            let look = [(Look::Glide(&glide, s), 1.0)];
+            let (frames, _) = gpu.burst_at(width, height, &look, 1.0, MANY).expect("frames");
+            spread(&mut table, &format!("glide frame at scale 1 and s {s}"), frames);
+        }
         let heavy = scooch_live::heavy(width, height, &loaded);
         let worst = gpu.glide(&loaded, &heavy, &heavy).expect("the worst case");
         let look = [(Look::Glide(&worst, 0.5), 1.0)];
         let _ = gpu.time(width, height, &look);
+        let (frames, _) = gpu.burst_at(width, height, &look, 1.0, MANY).expect("frames");
+        spread(&mut table, "worst case frame at scale 1", frames);
         table.put("worst case frame the chooser times, one after rest", gpu.time(width, height, &look).map_or(0.0, ms));
         table.put("worst case frame, median of a burst", gpu.burst_at(width, height, &look, 1.0, FRAMES).map_or(0.0, |(frames, _)| median(frames)));
         println!("{} on {} at {width}x{height}, picture {}", gpu.name, gpu.kind, Path::new(&picture).display());
