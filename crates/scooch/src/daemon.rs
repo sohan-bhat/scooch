@@ -65,11 +65,18 @@ impl Signal {
     }
 
     pub fn settle(&self, quiet: Duration, limit: Duration) {
+        self.settle_unless(quiet, limit, &|| false);
+    }
+
+    pub fn settle_unless(&self, quiet: Duration, limit: Duration, cut: &dyn Fn() -> bool) -> bool {
         let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         while pending.last.is_none() {
             pending = self.ready.wait(pending).unwrap_or_else(|poisoned| poisoned.into_inner());
         }
         while let (Some(first), Some(last)) = (pending.first, pending.last) {
+            if cut() {
+                return true;
+            }
             let due = (last + quiet).min(first + limit);
             let now = Instant::now();
             if now >= due {
@@ -78,6 +85,7 @@ impl Signal {
             pending = self.ready.wait_timeout(pending, due - now).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
         }
         *pending = Pending::default();
+        false
     }
 }
 
@@ -696,22 +704,36 @@ impl Daemon {
         moved
     }
 
-    pub fn gather(&self, worker: &Signal) {
+    fn woken(&self) -> bool {
         let now = Instant::now();
         let dropped = self.desktop.dropped_at();
         let woke = dropped.filter(|at| *at <= now && now.duration_since(*at) < LIMIT).unwrap_or(now);
         *self.woke.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(woke);
         self.glider.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).woke(woke);
+        dropped.is_some()
+    }
+
+    pub fn gather(&self, worker: &Signal) {
+        let drops = self.desktop.drops();
+        let dropped = self.woken();
         self.wake_early();
         lap("prime");
         if self.predicted(worker) || self.heard_save(worker) {
             lap("look");
             return;
         }
-        if self.look_after(dropped.is_some()) {
+        if self.look_after(dropped) {
             worker.take();
-        } else {
-            worker.settle(QUIET, LIMIT);
+        } else if worker.settle_unless(QUIET, LIMIT, &|| self.desktop.drops() != drops) {
+            if trace() {
+                eprintln!("{} a drop ended the wait for quiet", stamp());
+            }
+            self.woken();
+            if self.look_after(true) {
+                worker.take();
+            } else {
+                worker.settle(QUIET, LIMIT);
+            }
         }
         lap("look");
     }
@@ -5627,6 +5649,38 @@ pub mod tests {
         assert_eq!(fake.snapshots.load(Ordering::SeqCst), before + 2);
         assert!(daemon.handed.lock().unwrap().is_none());
         assert!(signal.pending.lock().unwrap().last.is_none());
+    }
+
+    #[test]
+    fn a_drop_that_comes_during_the_wait_for_quiet_ends_the_wait_and_is_looked_at_at_once() {
+        let (daemon, fake, _) = rig("drop-cuts", vec![screen("main", 0.0, 1.0)]);
+        fake.place(vec![subject()]);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        let signal = Arc::new(Signal::default());
+        signal.wake();
+        let (later, waker) = (fake.clone(), signal.clone());
+        let dropper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            later.place(vec![moved_subject()]);
+            *later.drop_seen.lock().unwrap() = true;
+            later.drops.fetch_add(1, Ordering::SeqCst);
+            let dropped = Instant::now();
+            waker.wake();
+            dropped
+        });
+        let started = Instant::now();
+        daemon.gather(&signal);
+        let ended = Instant::now();
+        let dropped = dropper.join().unwrap();
+        assert!(ended >= dropped, "the gather ended {:?} after its wake and before the drop", ended.saturating_duration_since(started));
+        assert!(ended < dropped + QUIET, "the gather ended {:?} after the drop, so the drop did not end the wait of {QUIET:?}", ended.saturating_duration_since(dropped));
+        assert!(daemon.handed.lock().unwrap().is_some(), "the look at the drop handed no snapshot to the tick");
+        assert!(signal.pending.lock().unwrap().last.is_none());
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        let started = Instant::now();
+        signal.wake();
+        daemon.gather(&signal);
+        assert!(started.elapsed() >= QUIET, "a wake with no drop waited only {:?}", started.elapsed());
     }
 
     fn on_subject() -> Rect {
