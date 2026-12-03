@@ -156,6 +156,69 @@ fn glide_progress(window: &[(f32, f32)]) -> bool {
 }
 
 #[cfg(any(target_os = "macos", test))]
+const STEP_ALWAYS: f64 = 0.45;
+
+#[cfg(any(target_os = "macos", test))]
+const STEP_MARGIN: f64 = 0.1;
+
+#[cfg(any(target_os = "macos", test))]
+const CARRIED: f64 = 1.0;
+
+#[cfg(any(target_os = "macos", test))]
+fn taking_over() -> f64 {
+    f64::from(scooch::live::ease(scooch::live::HANDOVER_MS as f32 / scooch::live::GLIDE_MS as f32))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn pace(gap: f64, hurried: f64) -> f64 {
+    let half = (gap * 1000.0 / f64::from(scooch::live::GLIDE_MS)).clamp(0.0, 1.0) as f32 / 2.0;
+    let own = f64::from(scooch::live::ease(0.5 + half) - scooch::live::ease(0.5 - half));
+    (own + hurried * (gap * 1000.0 / f64::from(scooch::live::HANDOVER_MS)).clamp(0.0, 1.0)).min(1.0)
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Step {
+    rise: f32,
+    gap: f64,
+    allowed: f64,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Step {
+    fn past(&self) -> f64 {
+        f64::from(self.rise) - self.allowed
+    }
+
+    fn told(&self) -> String {
+        format!("{:.2} over {:.0} ms where {:.2} is allowed", self.rise, self.gap * 1000.0, self.allowed)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Steps {
+    largest: Option<Step>,
+    over: Option<Step>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn judge_steps(seen: &[(f64, f64, f32)], hurried: f64) -> Steps {
+    let mut steps = Steps::default();
+    for pair in seen.windows(2) {
+        let gap = (pair[1].1 - pair[0].0).max(0.0);
+        let step = Step { rise: pair[1].2 - pair[0].2, gap, allowed: STEP_ALWAYS.max(pace(gap, hurried) + STEP_MARGIN) };
+        if steps.largest.is_none_or(|largest| step.rise > largest.rise) {
+            steps.largest = Some(step);
+        }
+        if step.past() > 0.0 && steps.over.is_none_or(|over| step.past() > over.past()) {
+            steps.over = Some(step);
+        }
+    }
+    steps
+}
+
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Debug, PartialEq)]
 struct Drawn {
     at: f64,
@@ -870,6 +933,71 @@ mod tests {
         let steady = [(0.25, 7.8), (0.85, 7.61), (0.80, 7.7), (1.0, 7.39)];
         assert!(super::glide_progress(&steady));
         assert!(!super::glide_progress(&[(0.4, 98.71), (0.1, 10.0)]));
+    }
+
+    const RUN_47159665002: [f32; 20] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.01, 0.02, 0.06, 0.1, 0.12, 0.18, 0.22, 0.26, 0.28, 0.41, 0.95, 0.99, 0.99, 0.99];
+
+    fn captured(values: &[f32], every: f64, slow: Option<(usize, f64)>) -> Vec<(f64, f64, f32)> {
+        let took = 0.03;
+        let mut began = 100.0;
+        values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                if index > 0 {
+                    began += slow.filter(|(at, _)| *at == index).map_or(every, |(_, gap)| gap) - took;
+                }
+                (began, began + took, *value)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_step_of_run_47159665002_passes_over_the_600_ms_between_its_two_captures() {
+        let seen = captured(&RUN_47159665002, 0.09, Some((16, 0.6)));
+        for hurried in [0.0, super::taking_over(), super::CARRIED] {
+            let steps = super::judge_steps(&seen, hurried);
+            assert_eq!(steps.over, None, "with {hurried} of the banks hurried by a handover the step failed, {steps:?}");
+            let largest = steps.largest.expect("a largest step");
+            assert!((largest.rise - 0.54).abs() < 1e-4 && (largest.gap - 0.6).abs() < 1e-9, "{largest:?}");
+            assert!(largest.allowed >= 0.65, "an eased glide of 1800 ms covers 0.556 in 600 ms and the margin adds 0.1, allowed {}", largest.allowed);
+        }
+        assert_eq!(super::judge_steps(&seen, super::CARRIED).largest.map(|step| step.told()).as_deref(), Some("0.54 over 600 ms where 1.10 is allowed"));
+    }
+
+    #[test]
+    fn the_same_step_inside_90_ms_is_a_jump_and_fails() {
+        let seen = captured(&RUN_47159665002, 0.09, None);
+        for hurried in [0.0, super::taking_over(), super::CARRIED] {
+            let over = super::judge_steps(&seen, hurried).over.expect("the jump passed");
+            assert!((over.rise - 0.54).abs() < 1e-4 && (over.gap - 0.09).abs() < 1e-9 && over.allowed == super::STEP_ALWAYS, "{over:?}");
+        }
+        assert_eq!(super::judge_steps(&seen, super::CARRIED).over.map(|step| step.told()).as_deref(), Some("0.54 over 90 ms where 0.45 is allowed"));
+        let popped = captured(&[0.08, 0.1, 0.99, 0.99], 0.15, None);
+        for hurried in [super::taking_over(), super::CARRIED] {
+            assert!(super::judge_steps(&popped, hurried).over.is_some(), "a pop from 0.1 to 0.99 inside 150 ms passed with {hurried} hurried");
+        }
+    }
+
+    #[test]
+    fn a_step_is_allowed_what_the_glide_covers_in_its_gap_and_never_less_than_before() {
+        assert_eq!(super::pace(0.0, super::CARRIED), 0.0);
+        assert!((super::pace(0.09, 0.0) - 0.0975).abs() < 1e-4 && (super::pace(0.6, 0.0) - 0.5556).abs() < 1e-3, "{} {}", super::pace(0.09, 0.0), super::pace(0.6, 0.0));
+        assert!((super::pace(0.09, super::CARRIED) - 0.2975).abs() < 1e-4 && super::pace(0.45, super::CARRIED) == 1.0 && super::pace(9.0, 0.0) == 1.0);
+        assert!((super::taking_over() - 0.125).abs() < 1e-6);
+        let mut last = 0.0;
+        for ms in 0..=2000 {
+            let now = super::pace(f64::from(ms) / 1000.0, super::taking_over());
+            assert!(now >= last && now <= 1.0, "the pace fell or passed 1 at {ms} ms");
+            last = now;
+        }
+        let calm = captured(&[0.1, 0.5, 0.9], 0.05, None);
+        assert_eq!(super::judge_steps(&calm, 0.0).over, None, "a step under 0.45 failed, which passed before the judge knew the time");
+        let half = |gap: f64| super::judge_steps(&captured(&[0.2, 0.7], gap, None), super::taking_over()).over;
+        assert!(half(0.3).is_some(), "0.5 inside 300 ms passed, where the pace gives 0.39 and the margin 0.1");
+        assert_eq!(half(0.4), None, "0.5 over 400 ms failed, where the pace gives 0.51 and the margin 0.1");
+        assert_eq!(super::judge_steps(&captured(&[0.47, 0.93], 0.5, None), super::taking_over()).over, None, "the step of run 47119204283 over the 500 ms of two captures a second failed");
+        assert_eq!(super::judge_steps(&[], super::CARRIED), super::Steps::default());
     }
 
     #[test]
@@ -5840,7 +5968,7 @@ mod probe {
     }
 
     struct Watched {
-        seen: Vec<(f64, RgbImage)>,
+        seen: Vec<(f64, f64, RgbImage)>,
         log: Vec<String>,
     }
 
@@ -5863,9 +5991,9 @@ mod probe {
         let mut seen = Vec::new();
         let mut last = (0usize, Instant::now());
         while started.elapsed() < Duration::from_millis(glide_ms() * 2 + 8000) && seen.len() < WATCHED_MOST {
-            let began = Instant::now();
+            let (began, at) = (Instant::now(), epoch());
             if let Some(shot) = grab(display) {
-                seen.push((epoch(), half_shot(&shot)));
+                seen.push((at, epoch(), half_shot(&shot)));
             }
             std::thread::sleep(WATCH_EVERY.saturating_sub(began.elapsed()));
             if seen.len() % 4 != 0 {
@@ -5875,8 +6003,8 @@ mod probe {
             if log.len() != last.0 {
                 last = (log.len(), Instant::now());
             }
-            let open = log.iter().filter(|line| line.contains(" glide open ") && line.contains("shown and gliding")).count();
-            let closed = log.iter().filter(|line| line.contains(" glide closed ")).count();
+            let open = log.iter().rposition(|line| line.contains(" glide open ") && line.contains("shown and gliding"));
+            let closed = log.iter().rposition(|line| line.contains(" glide closed "));
             if move_count(&log) >= expected && closed >= open && last.1.elapsed() > Duration::from_millis(700) {
                 break;
             }
@@ -5903,24 +6031,27 @@ mod probe {
         values: Vec<f32>,
         steady: bool,
         between: usize,
-        step: f32,
+        steps: crate::Steps,
         apart: f32,
     }
 
-    fn rise(seen: &[(f64, RgbImage)], since: f64, region: &[usize], (from, to): (&RgbImage, &RgbImage)) -> Rise {
+    fn rise(seen: &[(f64, f64, RgbImage)], since: f64, region: &[usize], (from, to): (&RgbImage, &RgbImage), hurried: f64) -> Rise {
         let apart = mean_gap(from, to, region);
-        let values: Vec<f32> = seen.iter().filter(|(at, _)| *at >= since).filter_map(|(_, shot)| {
+        let timed: Vec<(f64, f64, f32)> = seen.iter().filter(|(began, _, _)| *began >= since).filter_map(|(began, ended, shot)| {
             let (a, b) = (mean_gap(shot, from, region), mean_gap(shot, to, region));
-            (a + b > 0.0 && a.is_finite() && b.is_finite()).then(|| a / (a + b))
+            (a + b > 0.0 && a.is_finite() && b.is_finite()).then(|| (*began, *ended, a / (a + b)))
         }).collect();
+        let values: Vec<f32> = timed.iter().map(|(_, _, value)| *value).collect();
         let steady = values.windows(2).all(|pair| pair[1] >= pair[0] - 0.15) && values.last().is_some_and(|last| *last >= 0.8);
         let between = values.iter().filter(|value| **value > 0.1 && **value < 0.9).count();
-        let step = values.windows(2).map(|pair| pair[1] - pair[0]).fold(0.0f32, f32::max);
-        Rise { values, steady, between, step, apart }
+        let steps = crate::judge_steps(&timed, hurried);
+        Rise { values, steady, between, steps, apart }
     }
 
     fn rose(rise: &Rise) -> String {
-        format!("{} captures, steady {}, {} between 0.1 and 0.9, largest step {:.2}, the two stills differ there by {:.1} of 255, progress {:?}", rise.values.len(), rise.steady, rise.between, rise.step, rise.apart, rise.values.iter().map(|value| (value * 100.0).round() / 100.0).collect::<Vec<f32>>())
+        let largest = rise.steps.largest.map_or("none".to_string(), |step| step.told());
+        let over = rise.steps.over.map_or("none".to_string(), |step| step.told());
+        format!("{} captures, steady {}, {} between 0.1 and 0.9, largest step {largest}, the step furthest past what is allowed {over}, the two stills differ there by {:.1} of 255, progress {:?}", rise.values.len(), rise.steady, rise.between, rise.apart, rise.values.iter().map(|value| (value * 100.0).round() / 100.0).collect::<Vec<f32>>())
     }
 
     fn glide_setup(p: &mut Probe, what: &str) -> Result<Option<(Screen, u32)>> {
@@ -6065,14 +6196,14 @@ mod probe {
             let size = (a_still.width() as usize, a_still.height() as usize);
             let a_ring = ring_of(&[a_rect, shifted(&a_rect, a_from, a_to)], &screen, size, 70.0);
             let b_ring = ring_of(&[b_rect, shifted(&b_rect, b_from, b_to)], &screen, size, 70.0);
-            let first_rise = rise(&watched.seen, first_drop, &a_ring, (&a_still, &c_still));
-            let second_rise = rise(&watched.seen, second_at.unwrap_or(first_drop), &b_ring, (&a_still, &c_still));
+            let first_rise = rise(&watched.seen, first_drop, &a_ring, (&a_still, &c_still), crate::CARRIED);
+            let second_rise = rise(&watched.seen, second_at.unwrap_or(first_drop), &b_ring, (&a_still, &c_still), crate::taking_over());
             p.line(format!("  - around the first icon, from the first still to the last, {}", rose(&first_rise)));
             p.line(format!("  - around the second icon from its drop, from the first still to the last, {}", rose(&second_rise)));
-            if first_rise.apart > 2.0 && (!first_rise.steady || first_rise.step > 0.45) {
+            if first_rise.apart > 2.0 && (!first_rise.steady || first_rise.steps.over.is_some()) {
                 faults.push(format!("round {} the first icon's banks jumped or went back when the second drop came, {}", round + 1, rose(&first_rise)));
             }
-            let jumped = matches!(plan, Second::End(_)) && second_rise.step > 0.45;
+            let jumped = matches!(plan, Second::End(_)) && second_rise.steps.over.is_some();
             if second_rise.apart > 2.0 && (!second_rise.steady || second_rise.between < 2 || jumped) {
                 faults.push(format!("round {} the second icon's banks did not glide steadily from the frame on screen, {}", round + 1, rose(&second_rise)));
             }
