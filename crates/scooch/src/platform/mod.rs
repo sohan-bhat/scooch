@@ -171,6 +171,7 @@ pub trait Desktop: Send + Sync {
     }
 }
 
+pub const FINDER_SLOW: &str = "Finder took over two seconds to list the desktop, so Scooch will try again at the next change.";
 pub const AGREE: Duration = Duration::from_millis(500);
 pub const RECHECK: Duration = Duration::from_millis(20);
 

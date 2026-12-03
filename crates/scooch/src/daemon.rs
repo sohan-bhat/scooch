@@ -2223,6 +2223,18 @@ pub fn rearm(worker: &Signal, report: &Report, tries: usize) -> usize {
     tries + 1
 }
 
+pub const LOOK_AGAIN: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)];
+
+pub fn relook(worker: &Signal, report: &Report, looks: usize) -> usize {
+    if report.problem.as_deref() != Some(crate::platform::FINDER_SLOW) {
+        return 0;
+    }
+    if let Some(wait) = LOOK_AGAIN.get(looks) {
+        worker.retry_in(*wait);
+    }
+    looks + 1
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn silent(error: &anyhow::Error) -> bool {
     crate::platform::linux::silent(error)
@@ -2295,7 +2307,7 @@ pub fn watch(desktop: Arc<dyn Desktop>, store: Store) -> Result<()> {
         #[cfg(target_os = "macos")]
         crate::platform::macos::hurry();
         let mut said: Option<String> = None;
-        let mut tries = 0;
+        let (mut tries, mut looks) = (0, 0);
         loop {
             begin_laps(worker.first());
             let busy = daemon.desktop.busy();
@@ -2340,6 +2352,7 @@ pub fn watch(desktop: Arc<dyn Desktop>, store: Store) -> Result<()> {
                 worker.wake();
             }
             tries = rearm(&worker, &report, tries);
+            looks = relook(&worker, &report, looks);
             if let (false, Some(wait)) = (report.silent, daemon.recheck()) {
                 worker.retry_in(wait);
             }
@@ -6864,6 +6877,35 @@ pub mod tests {
         let refused = daemon.tick();
         assert!(!refused.silent && refused.problem.is_some());
         assert_eq!(rearm(&worker, &refused, 1), 0);
+    }
+
+    #[test]
+    fn a_listing_finder_did_not_answer_is_looked_at_again_and_the_move_made_meanwhile_is_found() {
+        let (daemon, fake, _) = rig("finder-slow", vec![screen("main", 0.0, 2.0)]);
+        fake.place(vec![subject()]);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        let worker = Signal::default();
+        *fake.broken.lock().unwrap() = Some(crate::platform::FINDER_SLOW.to_string());
+        fake.place(vec![moved_subject()]);
+        let mut looks = 0;
+        for wait in LOOK_AGAIN {
+            let blind = daemon.tick();
+            assert_eq!((blind.problem.as_deref(), blind.outcomes.len()), (Some(crate::platform::FINDER_SLOW), 0));
+            let asked = Instant::now();
+            looks = relook(&worker, &blind, looks);
+            let due = worker.pending.lock().unwrap().due.take().expect("no second look was asked for after a listing with no answer");
+            assert!(due >= asked + wait && due <= Instant::now() + wait, "look {looks} is due {:?} after it was asked for, wanted {wait:?}", due.saturating_duration_since(asked));
+        }
+        let blind = daemon.tick();
+        looks = relook(&worker, &blind, looks);
+        assert_eq!((looks, worker.pending.lock().unwrap().due), (LOOK_AGAIN.len() + 1, None), "a Finder that never answers was asked without end");
+        *fake.broken.lock().unwrap() = None;
+        let back = daemon.tick();
+        assert_eq!(outcome(&back), Outcome::Rendered, "the move made while Finder did not answer was not found by the next look");
+        assert_eq!(relook(&worker, &back, looks), 0);
+        *fake.broken.lock().unwrap() = Some("Finder answered with code 5, so run scooch doctor to see more.".to_string());
+        let other = daemon.tick();
+        assert_eq!((other.problem.is_some(), relook(&worker, &other, 0), worker.pending.lock().unwrap().due), (true, 0, None), "a failure that is not a slow Finder was looked at again");
     }
 
     #[test]
