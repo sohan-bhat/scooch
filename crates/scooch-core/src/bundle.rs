@@ -1018,6 +1018,8 @@ fn finish_with(a: &Bundle, b: &Bundle, s: f32, mut picture: RgbImage, scope: Opt
         });
     }
     let c = a.constants;
+    let alone = [math::powf(1.0 - s, c.grain_scale), math::powf(s, c.grain_scale)];
+    let beside = [math::powf(1.0 - s, GLIDE_BESIDE), math::powf(s, GLIDE_BESIDE)];
     let fields: Vec<&[f32]> = shares.iter().map(|(_, x)| &x.field[..]).collect();
     let rise = if fields.len() == 2 { change(fields[0], fields[1]) } else { [0.0; 2] };
     let (gains, loses) = (rise[0] > 0.0, rise[1] > 0.0);
@@ -1107,12 +1109,7 @@ fn finish_with(a: &Bundle, b: &Bundle, s: f32, mut picture: RgbImage, scope: Opt
                 let (deep_a, deep_b) = (guard_layer(0)[2] * look::BANK_DEEP, guard_layer(1)[2] * look::BANK_DEEP);
                 let lone = |near: f32, core: f32| ((near - core - c.shadow[0]) / c.shadow[1].max(GLIDE_ROOM)).clamp(0.0, 1.0);
                 let (lone_a, lone_b) = (lone(db, da + deep_a), lone(da, db + deep_b));
-                let pace = |t: f32, lone: f32| t + (math::powf(t, c.grain_scale) - t) * lone;
-                let swell = |t: f32, lone: f32| {
-                    let beside = math::powf(t, GLIDE_BESIDE);
-                    beside + (math::powf(t, c.grain_scale) - beside) * lone
-                };
-                let (stay, come) = (pace(1.0 - s, lone_a), pace(s, lone_b));
+                let (stay, come) = ((1.0 - s) + (alone[0] - (1.0 - s)) * lone_a, s + (alone[1] - s) * lone_b);
                 let puff = |k: usize, own: f32, core: f32, lone: f32, here: f32| {
                     let turn = mist(k) * lone * (1.0 - here) * (1.0 - here) * (core / GLIDE_ROUND.3).clamp(0.0, 1.0);
                     if turn <= GLIDE_ROUND.1 || own > GLIDE_ROUND.2 {
@@ -1127,12 +1124,14 @@ fn finish_with(a: &Bundle, b: &Bundle, s: f32, mut picture: RgbImage, scope: Opt
                     let both = ta.min(tb);
                     if gains {
                         let held = if da <= 0.0 { da - round_b } else { 0.0 };
-                        let risen = da.min(round_b + (1.0 - swell(s, lone_b)) * (rise[0] + past).max(held));
+                        let swell = beside[1] + (alone[1] - beside[1]) * lone_b;
+                        let risen = da.min(round_b + (1.0 - swell) * (rise[0] + past).max(held));
                         return both + (risen - both) * mist(1);
                     }
                     if loses {
                         let held = if db <= 0.0 { db - round_a } else { 0.0 };
-                        let sunk = db.min(round_a + (1.0 - swell(1.0 - s, lone_a)) * (rise[1] + past).max(held));
+                        let swell = beside[0] + (alone[0] - beside[0]) * lone_a;
+                        let sunk = db.min(round_a + (1.0 - swell) * (rise[1] + past).max(held));
                         return both + (sunk - both) * mist(0);
                     }
                     both
