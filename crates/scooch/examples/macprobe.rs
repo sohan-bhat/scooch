@@ -5949,7 +5949,10 @@ mod probe {
         Ok(())
     }
 
-    fn grown(p: &Probe, screen: &Screen, dragged: &Dragged, rect: &Rect, adding: bool) -> Option<Vec<usize>> {
+    const EVEN_STEPS: [f32; 5] = [0.1, 0.25, 0.5, 0.75, 0.9];
+    const EVEN_SHARES: [(f32, f32); 3] = [(0.10, 0.45), (0.35, 0.70), (0.60, 0.92)];
+
+    fn grown(p: &Probe, screen: &Screen, dragged: &Dragged, rect: &Rect) -> Option<scooch_core::Banks> {
         let new = platform::current().ok().and_then(|desktop| desktop.wallpaper(screen).ok().flatten())?;
         let new_tables = tables_of(p, &new)?;
         let source = state(p)["screens"].as_object().and_then(|screens| screens.values().next().and_then(|entry| entry["source"].as_str().map(PathBuf::from)))?;
@@ -5957,11 +5960,14 @@ mod probe {
         let (width, height) = pixels(screen);
         let canvas = scooch_core::canvas(&image, width, height);
         let (a, b) = (scooch_core::Bundle::tables_from_bytes(dragged.old_tables.as_ref()?, canvas.clone()).ok()?, scooch_core::Bundle::tables_from_bytes(&new_tables, canvas).ok()?);
-        let frames: Vec<RgbImage> = [0.0, 0.25, 0.5, 0.75, 1.0].iter().map(|s| halved(&scooch_core::frame(&a, &b, *s))).collect();
-        let size = (frames[0].width() as usize, frames[0].height() as usize);
-        let region = ring_of(&[*rect], screen, size, 70.0);
-        let base = if adding { &frames[0] } else { &frames[4] };
-        Some(frames.iter().map(|frame| region.iter().filter(|index| (0..3).any(|channel| frame.as_raw()[*index * 3 + channel].abs_diff(base.as_raw()[*index * 3 + channel]) > 24)).count()).collect())
+        let reach = 1.6 * rect.h;
+        let to = |value: f32, origin: f32, most: u32| (((value - origin) * screen.scale).round().max(0.0) as u32).min(most);
+        let area = [to(rect.x - reach, screen.frame.x, width), to(rect.y - reach, screen.frame.y, height), to(rect.x + rect.w + reach, screen.frame.x, width), to(rect.y + rect.h + reach, screen.frame.y, height)];
+        Some(scooch_core::banks(&a, &b, area, &EVEN_STEPS))
+    }
+
+    fn even(shares: &[f32], count: usize) -> bool {
+        count > 50 && shares.len() == EVEN_STEPS.len() && shares[0] > 0.0 && shares.windows(2).all(|pair| pair[1] >= pair[0]) && EVEN_SHARES.iter().zip(&shares[1..]).all(|((least, most), share)| (*least..=*most).contains(share))
     }
 
     fn appear_check(p: &mut Probe) -> Result<()> {
@@ -5995,13 +6001,12 @@ mod probe {
             p.line(format!("- {label}: wakes {wakes:?}, the icon at {rect:?}, first moving frame {:?} ms after the file changed by the daemon's line, the daemon said {:?}", said.as_deref().and_then(|line| number_after(line, ", first moving frame ")), said.as_deref().map(|line| line.chars().take(160).collect::<String>())));
             let evidence = if adding { "appear" } else { "vanish" };
             let judged = judge_glide(p, &dragged, &screen, label, Some(evidence), false);
-            let counts = rect.as_ref().and_then(|rect| grown(p, &screen, &dragged, rect, adding));
-            p.line(format!("  - on the CPU frames at progress 0, 0.25, 0.5, 0.75 and 1, pixels within 70 points of the icon that differ from the {} {counts:?}", if adding { "start, so the bank grows from nothing" } else { "end, so the bank shrinks away" }));
-            let growing = counts.as_ref().is_some_and(|counts| counts.first() == Some(&0) && counts.windows(2).all(|pair| pair[1] >= pair[0]) && counts.last().is_some_and(|last| *last > 50));
-            let shrinking = counts.as_ref().is_some_and(|counts| counts.last() == Some(&0) && counts.windows(2).all(|pair| pair[1] <= pair[0]) && counts.first().is_some_and(|first| *first > 50));
+            let banks = rect.as_ref().and_then(|rect| grown(p, &screen, &dragged, rect));
+            let (count, shares): (usize, Vec<f32>) = banks.as_ref().map_or((0, Vec::new()), |banks| if adding { (banks.came, banks.there.clone()) } else { (banks.went, banks.left.iter().rev().copied().collect()) });
+            p.line(format!("  - on the CPU frames, the share of the {count} bank pixels within 1.6 icon heights of the icon whose cover has come at least half way, {} {shares:?}, wanted more than 0 at the first, then 0.10 to 0.45, 0.35 to 0.70 and 0.60 to 0.92, never falling", if adding { "at eased progress 0.1, 0.25, 0.5, 0.75 and 0.9, so the bank grows from nothing" } else { "still left at eased progress 0.9, 0.75, 0.5, 0.25 and 0.1, so the bank shrinks away" }));
             p.line(format!("  - the captures followed the glide and landed {}, faults {:?}", judged.rest, judged.faults));
-            if !glided || !(if adding { growing } else { shrinking }) || !judged.faults.is_empty() {
-                faults.push(format!("{label} did not {} on screen, glided {glided}, CPU frame counts {counts:?}, capture faults {:?}", if adding { "grow a bank from nothing" } else { "shrink its bank away" }, judged.faults));
+            if !glided || !even(&shares, count) || !judged.faults.is_empty() {
+                faults.push(format!("{label} did not {} evenly on screen, glided {glided}, {count} bank pixels, shares {shares:?}, capture faults {:?}", if adding { "grow a bank from nothing" } else { "shrink its bank away" }, judged.faults));
             }
             poke(p);
             quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
