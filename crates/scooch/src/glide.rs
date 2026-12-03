@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 pub const FORCE: &str = "SCOOCH_GLIDE_ANYWAY";
 const SOFTWARE: [&str; 3] = ["basic render driver", "llvmpipe", "swiftshader"];
 const STRIKES: u32 = 2;
-pub const GLIDE_MS: u32 = 450;
+pub const GLIDE_MS: u32 = 1800;
+pub const FADE_MS: u32 = 450;
 pub const SETTLE_WAIT: Duration = Duration::from_secs(2);
 const SETTLE_AFTER_GLIDE: Duration = Duration::from_secs(3);
 const UNPRIME_WAIT: Duration = Duration::from_millis(150);
@@ -21,6 +22,7 @@ pub const BARE: u32 = 2;
 pub const WAKE_EVERY: Duration = Duration::from_secs(10);
 pub const PRIME_LIFE: Duration = Duration::from_secs(5);
 const NOTHING_NEW: &str = "the new picture is the one on screen or could not be made, so nothing glides";
+pub const ON_SCREEN: &str = "from the frame on screen";
 pub const NORMAL: [&str; 7] = ["hidden", "no room", "too large", "helper cold", "helper budget", "system picture", "kept"];
 
 pub type Nudge = Arc<dyn Fn() + Send + Sync>;
@@ -416,7 +418,16 @@ struct Flight {
     settled: bool,
     heard: bool,
     set: Option<Instant>,
+    asked: bool,
+    glided: bool,
+    handed: bool,
     trail: Move,
+}
+
+impl Flight {
+    fn new(id: u32, screen: String, size: [u32; 2], trail: Move) -> Flight {
+        Flight { id, screen, size, settled: false, heard: false, set: None, asked: false, glided: false, handed: false, trail }
+    }
 }
 
 struct Ready {
@@ -424,6 +435,7 @@ struct Ready {
     screen: String,
     size: [u32; 2],
     started: Instant,
+    kept: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -880,7 +892,7 @@ impl Glider {
 
     pub fn prime(&mut self, prime: &Prime) -> bool {
         self.check_park();
-        if !self.usable() || self.parked.is_none() || self.too_large(&prime.screen.id, prime.warm.size) || !prime.stills.still.as_deref().is_some_and(exact) {
+        if !self.usable() || self.parked.is_none() || self.too_large(&prime.screen.id, prime.warm.size) || self.flying(&prime.screen.id) || !prime.stills.still.as_deref().is_some_and(exact) {
             return false;
         }
         let still = prime.stills.still.clone().unwrap_or_default();
@@ -944,6 +956,14 @@ impl Glider {
         self.huge.get(screen) == Some(&size)
     }
 
+    fn flying(&self, screen: &str) -> bool {
+        self.flights.iter().any(|flight| flight.screen == screen)
+    }
+
+    fn open_on(&self, screen: &str, size: [u32; 2]) -> Option<u32> {
+        self.flights.iter().rev().find(|flight| flight.screen == screen && !flight.handed).filter(|flight| flight.size == size && flight.trail.glide.is_some()).map(|flight| flight.id)
+    }
+
     fn remember_size(&mut self, screen: &str, size: [u32; 2], error: &anyhow::Error) {
         if reason_of(error) == "too large" && self.huge.insert(screen.to_string(), size) != Some(size) {
             tell(&mut self.said, format!("Scooch keeps the plain swap on screen {screen} at {}x{} because it is larger than the GPU can draw, until the screen changes or Scooch starts again.", size[0], size[1]));
@@ -953,7 +973,7 @@ impl Glider {
     pub fn open_early(&mut self, screen: &Screen, (picture, key): (&Path, u64), size: [u32; 2], stills: &Stills, canvas: Option<&Path>) {
         let Some(still) = stills.still.clone() else { return };
         self.check_park();
-        if !self.usable() || self.parked.is_none() || self.too_large(&screen.id, size) || self.early.iter().any(|early| early.screen == screen.id) || !exact(&still) {
+        if !self.usable() || self.parked.is_none() || self.too_large(&screen.id, size) || self.flying(&screen.id) || self.early.iter().any(|early| early.screen == screen.id) || !exact(&still) {
             return;
         }
         let id = self.fresh_id();
@@ -1030,6 +1050,17 @@ impl Glider {
             return None;
         }
         let started = Instant::now();
+        if let Some(id) = self.open_on(&plan.screen.id, plan.size) {
+            self.close_early_for(&plan.screen.id);
+            trail.opened = Some(started);
+            trail.shown = Some(started);
+            self.fill(trail, id);
+            trail.allowed = Some(Duration::ZERO);
+            trail.waited = Some(started.elapsed());
+            self.prepared = Some(Ready { id, screen: plan.screen.id.clone(), size: plan.size, started, kept: true });
+            note(&mut self.said, format!("layer {id} stays on screen for the next glide"));
+            return Some(id);
+        }
         let early = self.early.iter().position(|early| early.screen == plan.screen.id).map(|index| self.early.remove(index));
         let reused = early.as_ref().filter(|early| plan.stills.still.as_ref() == Some(&early.still)).map(|early| early.id);
         if let (Some(stale), None) = (early.as_ref(), reused) {
@@ -1046,7 +1077,7 @@ impl Glider {
         trail.waited = Some(started.elapsed());
         match result {
             Ok(()) => {
-                self.prepared = Some(Ready { id, screen: plan.screen.id.clone(), size: plan.size, started });
+                self.prepared = Some(Ready { id, screen: plan.screen.id.clone(), size: plan.size, started, kept: false });
                 Some(id)
             }
             Err(error) => {
@@ -1094,6 +1125,9 @@ impl Glider {
     pub fn go(&mut self, id: u32, from: &Path, to: &Path, trail: Move) -> Result<(), Box<Move>> {
         let mut trail = trail;
         let Some(prepared) = self.prepared.take().filter(|prepared| prepared.id == id) else { return Err(Box::new(trail)) };
+        if prepared.kept {
+            self.absorb();
+        }
         let result = match self.link.as_mut() {
             Some(link) => link.glide(id, from, to, GLIDE_MS),
             None => Err(anyhow!("the helper is gone")),
@@ -1101,9 +1135,17 @@ impl Glider {
         match result {
             Ok(()) => {
                 trail.glide = Some(Instant::now());
-                trail.slid("");
+                trail.slid(if prepared.kept { ON_SCREEN } else { "" });
+                if prepared.kept {
+                    for flight in self.flights.iter_mut().filter(|flight| flight.id == id && !flight.handed) {
+                        flight.handed = true;
+                        flight.settled |= flight.glided;
+                        flight.trail.also("then the next move glided on from the frame on screen");
+                    }
+                }
                 note(&mut self.said, format!("open {id} shown and gliding after {} ms", prepared.started.elapsed().as_millis()));
-                self.flights.push(Flight { id, screen: prepared.screen, size: prepared.size, settled: false, heard: false, set: None, trail });
+                self.flights.push(Flight::new(id, prepared.screen, prepared.size, trail));
+                self.retire();
                 Ok(())
             }
             Err(error) => {
@@ -1136,7 +1178,7 @@ impl Glider {
             Ok(shown) => {
                 trail.shown = Some(shown);
                 trail.slid("crossfaded, the picture changed");
-                self.flights.push(Flight { id, screen: plan.screen.id.clone(), size: plan.size, settled: false, heard: false, set: None, trail: trail.clone() });
+                self.flights.push(Flight::new(id, plan.screen.id.clone(), plan.size, trail.clone()));
                 Some(id)
             }
             Err(error) => {
@@ -1148,9 +1190,11 @@ impl Glider {
     }
 
     pub fn settle(&mut self, id: u32, still: &Path, set: Instant, ms: Option<u32>) {
-        if let Some(flight) = self.flights.iter_mut().find(|flight| flight.id == id) {
+        self.absorb();
+        if let Some(flight) = self.flights.iter_mut().rev().find(|flight| flight.id == id && !flight.handed) {
             flight.set = Some(set);
             flight.trail.set = Some(set);
+            flight.asked = true;
         }
         let result = match self.link.as_mut() {
             Some(link) => link.settle(id, still, ms),
@@ -1163,8 +1207,10 @@ impl Glider {
     }
 
     pub fn settle_back(&mut self, id: u32, still: &Path, why: &str) {
-        if let Some(flight) = self.flights.iter_mut().find(|flight| flight.id == id) {
+        self.absorb();
+        if let Some(flight) = self.flights.iter_mut().rev().find(|flight| flight.id == id && !flight.handed) {
             flight.trail.slid(&format!("settled back on the picture on screen because {why}"));
+            flight.asked = true;
         }
         let result = match self.link.as_mut() {
             Some(link) => link.settle(id, still, None),
@@ -1177,13 +1223,16 @@ impl Glider {
     }
 
     pub fn abort(&mut self, id: u32, why: &str) {
-        if self.prepared.as_ref().is_some_and(|prepared| prepared.id == id) {
-            self.prepared = None;
+        if let Some(prepared) = self.prepared.take_if(|prepared| prepared.id == id) {
+            if prepared.kept {
+                note(&mut self.said, format!("layer {id} goes on with its glide, {why}"));
+                return;
+            }
         }
         if let Some(link) = self.link.as_mut() {
             link.close(id);
         }
-        if let Some(index) = self.flights.iter().position(|flight| flight.id == id) {
+        while let Some(index) = self.flights.iter().position(|flight| flight.id == id) {
             let flight = self.flights.remove(index);
             let mut trail = flight.trail;
             trail.also(&format!("then closed early, {why}"));
@@ -1262,27 +1311,96 @@ impl Glider {
         }
     }
 
-    pub fn land(&mut self, hold: Duration, interrupted: &dyn Fn() -> bool) {
+    fn apply(&mut self, heard: Heard) {
+        match heard {
+            Heard::Settled(id) => {
+                for flight in self.flights.iter_mut().filter(|flight| flight.id == id && flight.asked) {
+                    flight.settled = true;
+                    flight.heard = true;
+                }
+            }
+            Heard::Glided { id, frames, slow, scale, first } => {
+                if let Some(flight) = self.flights.iter_mut().find(|flight| flight.id == id && !flight.glided) {
+                    flight.glided = true;
+                    flight.settled |= flight.handed;
+                    flight.trail.first = flight.trail.glide.map(|sent| sent + Duration::from_millis(first));
+                    let size = flight.size;
+                    note(&mut self.said, format!("glided {id} with {frames} frames, {slow} slow, at scale {scale}, first frame {first} ms after the glide was sent"));
+                    self.judge(frames, slow);
+                    self.replaced = false;
+                    if let Some(adapter) = self.adapter.clone() {
+                        self.learned.push((scale_key(&adapter, size), scale));
+                    }
+                }
+            }
+            Heard::Failed(Some(id), why) if self.flights.iter().any(|flight| flight.id == id) => {
+                for flight in self.flights.iter_mut().filter(|flight| flight.id == id && !flight.settled) {
+                    flight.settled = true;
+                    if flight.trail.first.is_none() {
+                        flight.trail.verdict = None;
+                        flight.trail.skip("helper failed", &format!("the helper failed before the first moving frame, {why}"));
+                    } else {
+                        flight.trail.also(&format!("then the helper failed, {why}"));
+                    }
+                }
+                keep(&mut self.said, format!("skipped, helper failed, {why}"));
+            }
+            Heard::Failed(None, why) => self.give_up(None, &anyhow!(why)),
+            Heard::Failed(Some(_), _) | Heard::Nothing => {}
+        }
+    }
+
+    fn absorb(&mut self) {
+        while let Some(link) = self.link.as_mut() {
+            match link.hear(Duration::ZERO) {
+                Ok(Heard::Nothing) | Err(_) => break,
+                Ok(heard) => self.apply(heard),
+            }
+        }
+        self.retire();
+    }
+
+    fn retire(&mut self) {
+        while let Some(index) = self.flights.iter().position(|flight| flight.handed && flight.settled) {
+            let flight = self.flights.remove(index);
+            let line = flight.trail.write();
+            keep(&mut self.said, line);
+        }
+    }
+
+    fn moving(&self) -> bool {
+        self.flights.iter().any(|flight| flight.trail.glide.is_some() && !flight.handed && !flight.settled)
+    }
+
+    pub fn land(&mut self, hold: Duration, interrupted: &dyn Fn() -> bool, news: &dyn Fn() -> bool) {
         if self.flights.is_empty() {
             return;
         }
         let started = Instant::now();
-        let mut deadline = started + SETTLE_WAIT;
+        let mut deadline = started + SETTLE_WAIT + Duration::from_millis(u64::from(GLIDE_MS));
         while self.flights.iter().any(|flight| !flight.settled) {
             if interrupted() {
-                let ids: Vec<u32> = self.flights.iter().map(|flight| flight.id).collect();
+                let mut ids: Vec<u32> = self.flights.iter().map(|flight| flight.id).collect();
+                ids.sort_unstable();
+                ids.dedup();
                 for id in ids {
                     self.abort(id, "the picture or the setting changed during the glide");
                 }
                 note(&mut self.said, "interrupted, closed early".into());
                 return;
             }
+            if self.moving() && news() {
+                self.retire();
+                note(&mut self.said, "a new move came during the glide, so the layer stays open for it".into());
+                return;
+            }
             if Instant::now() >= deadline {
+                let waited = deadline.saturating_duration_since(started).as_millis();
                 for flight in self.flights.iter_mut().filter(|flight| !flight.settled) {
                     flight.settled = true;
-                    flight.trail.also(&format!("then the helper did not settle within {} ms", SETTLE_WAIT.as_millis()));
+                    flight.trail.also(&format!("then the helper did not settle within {waited} ms"));
                 }
-                self.give_up(None, &anyhow!("the helper did not settle within {} ms", SETTLE_WAIT.as_millis()));
+                self.give_up(None, &anyhow!("the helper did not settle within {waited} ms"));
                 break;
             }
             let Some(link) = self.link.as_mut() else {
@@ -1296,39 +1414,11 @@ impl Glider {
                 return;
             };
             match link.hear(CHECK.min(Self::left(deadline))) {
-                Ok(Heard::Settled(id)) => {
-                    if let Some(flight) = self.flights.iter_mut().find(|flight| flight.id == id) {
-                        flight.settled = true;
-                        flight.heard = true;
-                    }
-                }
-                Ok(Heard::Glided { id, frames, slow, scale, first }) => {
+                Ok(heard @ Heard::Glided { .. }) => {
                     deadline = deadline.max(Instant::now() + SETTLE_AFTER_GLIDE);
-                    if let Some(flight) = self.flights.iter_mut().find(|flight| flight.id == id) {
-                        flight.trail.first = flight.trail.glide.map(|sent| sent + Duration::from_millis(first));
-                        let size = flight.size;
-                        note(&mut self.said, format!("glided {id} with {frames} frames, {slow} slow, at scale {scale}, first frame {first} ms after the glide was sent"));
-                        self.judge(frames, slow);
-                        self.replaced = false;
-                        if let Some(adapter) = self.adapter.clone() {
-                            self.learned.push((scale_key(&adapter, size), scale));
-                        }
-                    }
+                    self.apply(heard);
                 }
-                Ok(Heard::Failed(Some(id), why)) if self.flights.iter().any(|flight| flight.id == id) => {
-                    if let Some(flight) = self.flights.iter_mut().find(|flight| flight.id == id) {
-                        flight.settled = true;
-                        if flight.trail.first.is_none() {
-                            flight.trail.verdict = None;
-                            flight.trail.skip("helper failed", &format!("the helper failed before the first moving frame, {why}"));
-                        } else {
-                            flight.trail.also(&format!("then the helper failed, {why}"));
-                        }
-                    }
-                    keep(&mut self.said, format!("skipped, helper failed, {why}"));
-                }
-                Ok(Heard::Failed(None, why)) => self.give_up(None, &anyhow!(why)),
-                Ok(_) => {}
+                Ok(heard) => self.apply(heard),
                 Err(error) => {
                     for flight in self.flights.iter_mut() {
                         flight.settled = true;
@@ -1337,19 +1427,25 @@ impl Glider {
                     self.give_up(None, &error);
                 }
             }
+            self.retire();
         }
+        self.retire();
         let words = if !self.flights.is_empty() && self.flights.iter().all(|flight| flight.heard) { "settled after" } else { "gave up the settle after" };
         note(&mut self.said, format!("{words} {} ms", started.elapsed().as_millis()));
         let mut due: Vec<(Instant, u32, Move)> = self.flights.drain(..).map(|flight| (flight.set.map_or_else(Instant::now, |set| set + hold), flight.id, flight.trail)).collect();
         due.sort_by_key(|(when, id, _)| (*when, *id));
+        let mut closed = Vec::new();
         for (when, id, trail) in due {
-            while Instant::now() < when && !interrupted() {
-                std::thread::sleep(CHECK.min(Self::left(when)));
+            if !closed.contains(&id) {
+                while Instant::now() < when && !interrupted() {
+                    std::thread::sleep(CHECK.min(Self::left(when)));
+                }
+                if let Some(link) = self.link.as_mut() {
+                    link.close(id);
+                }
+                note(&mut self.said, format!("closed {id} {} ms after its wallpaper was set", hold.as_millis()));
+                closed.push(id);
             }
-            if let Some(link) = self.link.as_mut() {
-                link.close(id);
-            }
-            note(&mut self.said, format!("closed {id} {} ms after its wallpaper was set", hold.as_millis()));
             let line = trail.write();
             keep(&mut self.said, line);
         }

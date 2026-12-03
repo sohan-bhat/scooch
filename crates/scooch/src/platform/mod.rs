@@ -135,6 +135,15 @@ pub trait Desktop: Send + Sync {
     fn dropped(&self) -> bool {
         false
     }
+    fn dropped_at(&self) -> Option<Instant> {
+        self.dropped().then(Instant::now)
+    }
+    fn drops(&self) -> u64 {
+        0
+    }
+    fn files(&self) -> u64 {
+        0
+    }
     fn reads_at_once(&self) -> bool {
         false
     }

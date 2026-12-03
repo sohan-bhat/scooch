@@ -748,15 +748,24 @@ impl Gpu {
         let first = layers.iter().position(|(look, _)| matches!(look, Look::Glide(..)));
         let small = match (first, scale_key(scale) < 1000) {
             (Some(index), true) => {
-                let Look::Glide(glide, s) = &layers[index].0 else { return Err("no glide to scale".into()) };
+                let joined = if index == 0 { layers.iter().take_while(|(look, _)| matches!(look, Look::Glide(..))).count() } else { 1 };
+                let sets: Vec<(Set, bool, f32, f32)> = layers[index..index + joined]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(at, (look, k))| match look {
+                        Look::Glide(glide, s) => Some((self.set_at(pipes, glide, scale), glide.compatible, *s, if at == 0 { 1.0 } else { *k })),
+                        Look::Still(_) => None,
+                    })
+                    .collect();
                 let size = scaled_size(output.0, output.1, scale);
-                let set = self.set_at(pipes, glide, scale);
                 let (target, bind) = self.small(pipes, output, size);
                 {
                     let mut pass = Self::pass(&mut encoder, &target);
-                    self.draw_glide(&mut pass, pipes, &set, glide.compatible, *s, 1.0);
+                    for (set, compatible, s, k) in &sets {
+                        self.draw_glide(&mut pass, pipes, set, *compatible, *s, *k);
+                    }
                 }
-                Some((index, bind))
+                Some((index, joined, bind))
             }
             _ => None,
         };
@@ -771,8 +780,9 @@ impl Gpu {
                         pass.set_bind_group(0, &still.bind, &[]);
                         pass.draw(0..3, 0..1);
                     }
-                    Look::Glide(_, _) if small.as_ref().is_some_and(|(at, _)| *at == index) => {
-                        let bind = &small.as_ref().map(|(_, bind)| bind.clone()).ok_or("no small target")?;
+                    Look::Glide(_, _) if small.as_ref().is_some_and(|(at, joined, _)| index > *at && index < *at + *joined) => {}
+                    Look::Glide(_, _) if small.as_ref().is_some_and(|(at, _, _)| *at == index) => {
+                        let bind = &small.as_ref().map(|(_, _, bind)| bind.clone()).ok_or("no small target")?;
                         pass.set_pipeline(&pipes.scale);
                         pass.set_blend_constant(wgpu::Color { r: weight, g: weight, b: weight, a: weight });
                         pass.set_bind_group(0, bind, &[]);

@@ -419,16 +419,22 @@ impl Parts {
 
     pub fn repad(&mut self, found: &Analysis, scene: &Scene, options: &Options) {
         let Some(grounded) = &self.grounded else { return };
-        let padded = grounded.usable && (self.live.is_some() || pads::active(found, &self.framed.placement, scene, options));
-        if !padded {
-            self.pads = None;
-            return;
-        }
-        if self.calm.is_none() {
-            self.calm = pads::calm(&self.framed.small, &self.framed.grid, found, &grounded.lookup, scene.width as usize);
-        }
-        self.pads = self.calm.as_ref().and_then(|calm| pads::Pads::new(calm, &self.framed.grid, &grounded.lookup, scene, options, self.fixed.as_ref().map(|f| &f.belong[..])));
+        let (calm, pads) = padding((&self.framed, grounded), (self.fixed.as_ref(), self.calm.take(), self.live.is_some()), found, scene, options);
+        self.calm = calm;
+        self.pads = pads;
     }
+}
+
+type Padded = (Option<pads::Calm>, Option<pads::Pads>);
+
+fn padding((framed, grounded): (&Framed, &Grounded), (fixed, calm, live): (Option<&look::Fixed>, Option<pads::Calm>, bool), found: &Analysis, scene: &Scene, options: &Options) -> Padded {
+    let padded = grounded.usable && (live || pads::active(found, &framed.placement, scene, options));
+    if !padded {
+        return (calm, None);
+    }
+    let calm = calm.or_else(|| pads::calm(&framed.small, &framed.grid, found, &grounded.lookup, scene.width as usize));
+    let pads = calm.as_ref().and_then(|calm| pads::Pads::new(calm, &framed.grid, &grounded.lookup, scene, options, fixed.map(|f| &f.belong[..])));
+    (calm, pads)
 }
 
 pub fn map_of(canvas: &RgbImage, found: &Analysis, source: (u32, u32), scene: &Scene, options: &Options, materials: &Materials, (u, stamp): (f32, u64)) -> look::Belonging {
@@ -454,9 +460,12 @@ pub fn parts(source: (u32, u32), (canvas, kept, print): (RgbImage, Option<Arc<lo
         }
     });
     out.fixed = ground.as_ref().zip(out.belonging.as_deref().filter(|b| !b.empty)).map(|(g, b)| look::fixed(&grounded.sampled(&out.framed), b, materials, g.u, (width as usize, height as usize)));
-    out.live = ground.as_ref().zip(out.fixed.as_ref()).map(|(g, f)| look::live(f, g));
+    let living = ground.as_ref().zip(out.fixed.as_ref());
+    let (live, (calm, pads)) = rayon::join(|| living.map(|(g, f)| look::live(f, g)), || padding((&out.framed, &grounded), (out.fixed.as_ref(), None, living.is_some()), found, scene, options));
+    out.live = live;
+    out.calm = calm;
+    out.pads = pads;
     out.grounded = Some(grounded);
-    out.repad(found, scene, options);
     out
 }
 

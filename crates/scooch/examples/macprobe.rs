@@ -330,6 +330,16 @@ fn gap_summary(glides: &[(Vec<Drawn>, Option<String>)]) -> String {
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn frame_gaps(glides: &[(Vec<Drawn>, Option<String>)]) -> String {
+    let mut gaps: Vec<f64> = glides.iter().flat_map(|(frames, _)| moves_of(frames).windows(2).map(|pair| (pair[1].at - pair[0].at) * 1000.0).collect::<Vec<f64>>()).collect();
+    gaps.sort_by(f64::total_cmp);
+    let Some(most) = gaps.last().copied() else { return "no moving presents were recorded".to_string() };
+    let at = |share: f64| gaps[((gaps.len() - 1) as f64 * share).round() as usize];
+    let over = |limit: f64| gaps.iter().filter(|gap| **gap > limit).count();
+    format!("{} gaps between moving presents in {} glides, median {:.1} ms, 99th {:.1} ms, most {most:.1} ms, over 50 ms {}, over 100 ms {}", gaps.len(), glides.len(), at(0.5), at(0.99), over(50.0), over(100.0))
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn paces(log: &[String]) -> Vec<Pace> {
     log.iter()
         .filter(|line| line.contains(" glide drew "))
@@ -805,6 +815,10 @@ mod tests {
         assert!(said.starts_with("2 gaps over 100 ms between moving presents in 1 of 1 glides, the part that held each gap most drawable 1, draw 0, turn 0, submit 0, scope pop 0, queue present 1, outside the frame call 0, 0 with no split"), "{said}");
         assert!(said.contains("by the glide's scale at scale 0.5 2 gaps in 1 of 1 glides"), "{said}");
         assert!(said.contains("the gap after the first moving present 1, after the second 0, after the third 1, later 0, by progress before the picture moved visibly 1, while it moved 1, at its end 0"), "{said}");
+        let steps = super::frame_gaps(&glides);
+        assert!(steps.starts_with(&format!("{} gaps between moving presents in 1 glides", super::moves_of(&glides[0].0).len() - 1)), "{steps}");
+        assert!(steps.contains("over 100 ms 2"), "{steps}");
+        assert_eq!(super::frame_gaps(&[]), "no moving presents were recorded");
     }
 
     #[test]
@@ -983,6 +997,8 @@ mod probe {
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGEventCreateMouseEvent(source: *const c_void, kind: u32, point: Point, button: u32) -> *mut c_void;
+        fn CGEventCreateKeyboardEvent(source: *const c_void, key: u16, down: bool) -> *mut c_void;
+        fn CGEventSetFlags(event: *mut c_void, flags: u64);
         fn CGEventPost(tap: u32, event: *mut c_void);
         fn CGPreflightPostEventAccess() -> bool;
         fn CGPreflightScreenCaptureAccess() -> bool;
@@ -1172,6 +1188,9 @@ mod probe {
             "5e Bare wakes" => 600_083,
             "5f Finder after the drop" => 60_000,
             "5j The owner's layout on Sequoia Sunrise" => 120_000,
+            "5k Glides that meet" => 120_000,
+            "5l New and gone icons" => 90_000,
+            "5m Every way icons move" => 180_000,
             "6 Idle" => 71_080,
             "7 Off" => 2_687,
             "8 Second cycle" => 277_539,
@@ -1398,6 +1417,9 @@ mod probe {
         probe.section("5f Finder after the drop", finder_after_drop);
         probe.section("5i One light process", slim_check);
         probe.section("5j The owner's layout on Sequoia Sunrise", owner_check);
+        probe.section("5k Glides that meet", meeting_check);
+        probe.section("5l New and gone icons", appear_check);
+        probe.section("5m Every way icons move", paths_check);
         probe.section("6 Idle", idle);
         probe.section("7 Off", off);
         probe.section("8 Second cycle", second_cycle);
@@ -2002,11 +2024,17 @@ mod probe {
         let desktop = platform::current();
         let screen = main_screen(p);
         let before = desktop.as_ref().ok().zip(screen.as_ref().ok()).and_then(|(desktop, screen)| desktop.wallpaper(screen).ok().flatten());
+        let lines = daemon_log(p).lines().count();
         let _ = place(p, name, calm);
         std::thread::sleep(Duration::from_millis(300));
         poke(p);
         let _ = wait_until(Duration::from_secs(6), || desktop.as_ref().ok().zip(screen.as_ref().ok()).and_then(|(desktop, screen)| desktop.wallpaper(screen).ok().flatten()) != before);
-        std::thread::sleep(Duration::from_millis(1200));
+        landed(p, lines);
+        std::thread::sleep(Duration::from_millis(400));
+    }
+
+    fn landed(p: &Probe, lines: usize) {
+        let _ = wait_until(Duration::from_millis(glide_ms() + 4000), || new_lines(&daemon_log(p), lines).iter().any(|line| line.contains(" tick ") && !line.contains("Unchanged")));
     }
 
     fn moves(p: &mut Probe) -> Result<()> {
@@ -2136,7 +2164,8 @@ mod probe {
         drag(start, to);
         let dropped = Instant::now();
         let on_time = wait_until(Duration::from_secs(12), || shown() != before).map(|_| dropped.elapsed().as_millis());
-        std::thread::sleep(Duration::from_millis(1200));
+        landed(p, seen);
+        std::thread::sleep(Duration::from_millis(600));
         let icon = icon_rect(name);
         p.line(format!("- scenery on, CGEvent drag from {:.0},{:.0} to calm ground at {:.0},{:.0}: new wallpaper after {on_time:?} ms, the item now at {icon:?}", start.0, start.1, to.0, to.1));
         p.line(format!("  - daemon ticks {:?}", tick_lines(p, seen)));
@@ -2165,7 +2194,8 @@ mod probe {
         drag(back, subject);
         let dropped = Instant::now();
         let off_time = wait_until(Duration::from_secs(12), || shown() != before).map(|_| dropped.elapsed().as_millis());
-        std::thread::sleep(Duration::from_millis(600));
+        landed(p, seen);
+        std::thread::sleep(Duration::from_millis(300));
         p.line(format!("- scenery off, CGEvent drag onto the subject at {:.0},{:.0}: new wallpaper after {off_time:?} ms", subject.0, subject.1));
         p.line(format!("  - daemon ticks {:?}", tick_lines(p, seen)));
         let seen = daemon_log(p).lines().count();
@@ -2229,7 +2259,8 @@ mod probe {
         drag(start, calm);
         let dropped = Instant::now();
         let swapped = wait_until(Duration::from_secs(12), || shown() != before).map(|_| dropped.elapsed().as_millis());
-        std::thread::sleep(Duration::from_millis(1200));
+        landed(p, seen);
+        std::thread::sleep(Duration::from_millis(600));
         let icon = icon_rect(name);
         let on_shot = grab(display).with_context(|| format!("the screen could not be captured on the {label} picture"))?;
         p.line(format!("- {label} picture, scenery on, drag from the subject to calm ground at {:.0},{:.0}: new wallpaper after {swapped:?} ms, daemon ticks {:?}", calm.0, calm.1, tick_lines(p, seen)));
@@ -4148,12 +4179,6 @@ mod probe {
     }
 
     fn watch_drag(p: &mut Probe, display: u32, screen: &Screen, from: (f32, f32), to: (f32, f32), masks: &[Vec<(usize, usize)>]) -> Option<Dragged> {
-        let baseline = grab(display)?;
-        let old = platform::current().ok().and_then(|desktop| desktop.wallpaper(screen).ok().flatten());
-        let old_tables = old.as_deref().and_then(|old| tables_of(p, old));
-        let old_still = old.as_deref().and_then(|path| objc2::rc::autoreleasepool(|_| picture::decode(path)).ok()).map(|image| halved(&image));
-        let menu = (30.0 * screen.scale) as usize;
-        let lines = daemon_log(p).lines().count();
         let grow = 6usize;
         let skip = finder::named(&finder::view()).ok().and_then(|items| items.into_iter().map(|(_, rect)| rect).find(|rect| from.0 >= rect.x && from.0 <= rect.x + rect.w && from.1 >= rect.y && from.1 <= rect.y + rect.h)).map(|rect| {
             let pixel = |value: f32, origin: f32| ((value - origin) * screen.scale).max(0.0) as usize;
@@ -4161,7 +4186,19 @@ mod probe {
             let (right, bottom) = (pixel(rect.x + rect.w + to.0 - from.0, screen.frame.x), pixel(rect.y + rect.h + to.1 - from.1, screen.frame.y));
             [left.saturating_sub(grow), top.saturating_sub(grow), right + grow, bottom + grow]
         });
-        drag(from, to);
+        watch_act(p, display, screen, (skip, masks), |_| drag(from, to))
+    }
+
+    type Masked<'a> = (Option<[usize; 4]>, &'a [Vec<(usize, usize)>]);
+
+    fn watch_act(p: &mut Probe, display: u32, screen: &Screen, (skip, masks): Masked<'_>, act: impl FnOnce(&mut Probe)) -> Option<Dragged> {
+        let baseline = grab(display)?;
+        let old = platform::current().ok().and_then(|desktop| desktop.wallpaper(screen).ok().flatten());
+        let old_tables = old.as_deref().and_then(|old| tables_of(p, old));
+        let old_still = old.as_deref().and_then(|path| objc2::rc::autoreleasepool(|_| picture::decode(path)).ok()).map(|image| halved(&image));
+        let menu = (30.0 * screen.scale) as usize;
+        let lines = daemon_log(p).lines().count();
+        act(p);
         let dropped = epoch();
         let started = Instant::now();
         let mut seen = Vec::new();
@@ -4185,8 +4222,12 @@ mod probe {
             seen.push(Seen { at, took, half: half_shot(&shot), inked, step, bare });
             previous = Some(shot);
             checks += 1;
-            if done.is_none() && checks % 3 == 0 && new_lines(&daemon_log(p), lines).iter().any(|line| line.contains(" tick ") && !line.contains("Unchanged")) {
-                done = Some(epoch());
+            if done.is_none() && checks % 3 == 0 {
+                let log = new_lines(&daemon_log(p), lines);
+                let gliding = log.iter().any(|line| line.contains(" shown and gliding"));
+                if move_line(&log).is_some() || (!gliding && log.iter().any(|line| line.contains(" tick ") && !line.contains("Unchanged"))) {
+                    done = Some(epoch());
+                }
             }
             if done.is_some_and(|done| epoch() > done + 1.0) {
                 break;
@@ -4266,7 +4307,8 @@ mod probe {
         let (o, n) = (old_still.as_raw(), new_still.as_raw());
         let apart: Vec<usize> = keep.iter().copied().filter(|index| (0..3).any(|channel| o[index * 3 + channel].abs_diff(n[index * 3 + channel]) > 24)).collect();
         let new_tables = new.as_deref().and_then(|new| tables_of(p, new));
-        let frames: Vec<(f32, RgbImage)> = match (&dragged.old_tables, &new_tables, p.subject.clone()) {
+        let source = state(p)["screens"].as_object().and_then(|screens| screens.values().next().and_then(|entry| entry["source"].as_str().map(PathBuf::from))).or_else(|| p.subject.clone());
+        let frames: Vec<(f32, RgbImage)> = match (&dragged.old_tables, &new_tables, source) {
             (Some(old_tables), Some(new_tables), Some(subject)) => objc2::rc::autoreleasepool(|_| picture::decode(&subject)).ok().map_or(Vec::new(), |image| {
                 let canvas = scooch_core::canvas(&image, (width * 2) as u32, (height * 2) as u32);
                 match (scooch_core::Bundle::tables_from_bytes(old_tables, canvas.clone()), scooch_core::Bundle::tables_from_bytes(new_tables, canvas)) {
@@ -4305,7 +4347,7 @@ mod probe {
         let first_move = settled_old.and_then(|from| (from..classes.len()).find(|index| classes[*index] != 'A' && classes[*index] != '=')).map(|index| (dragged.seen[index].at - dragged.dropped) * 1000.0);
         let span = glide_at.zip(glided).map(|(from, to)| to - from);
         let rate = span.map(|span| dragged.seen.iter().filter(|seen| glide_at.is_some_and(|at| seen.at >= at) && seen.at <= glide_at.unwrap_or(0.0) + span).count() as f64 / span.max(0.001));
-        let expected = rate.map(|rate| rate * 0.45 * 0.62);
+        let expected = rate.map(|rate| rate * glide_ms() as f64 / 1000.0 * 0.62);
         let gap = glide_at.zip(glided).and_then(|(from, to)| dragged.seen.windows(2).filter(|pair| pair[1].at >= from && pair[0].at <= to).map(|pair| pair[1].at - pair[0].at).reduce(f64::max));
         let frames_drawn = dragged.log.iter().find_map(|line| line.split(" glide glided ").nth(1).and_then(|rest| rest.split("with ").nth(1)).and_then(|rest| rest.split_whitespace().next()).and_then(|count| count.parse::<u32>().ok()));
         let inked = dragged.seen.iter().map(|seen| seen.inked).fold(0.0, f32::max);
@@ -4329,7 +4371,7 @@ mod probe {
             moving.len(),
             window.len()
         ));
-        said.push(format!("  - captures a second during the glide {:?}, largest gap between captures during the glide {:?} ms, so a 450 ms glide should show about {:?} captures with progress between 0.05 and 0.95, frames the helper drew {frames_drawn:?}", rate.map(|rate| rate.round()), gap.map(|gap| (gap * 1000.0).round()), expected.map(|value| value.round())));
+        said.push(format!("  - captures a second during the glide {:?}, largest gap between captures during the glide {:?} ms, so a {} ms glide should show about {:?} captures with progress between 0.05 and 0.95, frames the helper drew {frames_drawn:?}", rate.map(|rate| rate.round()), gap.map(|gap| (gap * 1000.0).round()), glide_ms(), expected.map(|value| value.round())));
         said.push(format!("  - drop to first moving frame on screen {:?} ms, glide sent {:?} ms, wallpaper set {:?} ms, glided {:?} ms, settled {:?} ms, settle given up {:?} ms, closed {:?} ms", first_move.map(f64::round), at(glide_at), at(set), at(glided), at(settled), at(given_up), at(closed)));
         let masked = dragged.skip.map_or("nothing masked, the dropped icon was not found".to_string(), |[left, top, right, bottom]| format!("outside the dropped icon's box of {}x{} px at {left},{top}, its Finder rect grown by 6 px", right - left, bottom - top));
         said.push(format!("  - largest share of a still icon's solid ink that changed {inked:.3}, largest change between captures from settled to one second after close {hand_over:?} of 255 {}, {masked}, captures of the settled layer before close {layered:?}, CPU frames to fit {}", hand_spot.unwrap_or_default(), frames.len()));
@@ -5689,6 +5731,7 @@ mod probe {
         p.line(format!("- with no capture: {}", crate::pace_summary(&found)));
         p.line(format!("  - each glide with no capture, its largest gap between presents and its frames between the two places {each:?}"));
         p.line(format!("- gaps with no capture: {}", crate::gap_summary(&gapped)));
+        p.line(format!("- frame gaps with no capture: {}", crate::frame_gaps(&gapped)));
         p.line(format!("- first moves with no capture: {}", crate::first_summary(&firsts)));
         match crate::plain_stalls(&found, if cfg!(target_arch = "aarch64") { "arm64" } else { "Intel" }) {
             Ok(said) => p.line(format!("- stalls with no capture: {said}")),
@@ -5709,6 +5752,431 @@ mod probe {
             .flat_map(|record| record.split(", ").map(str::to_string).collect::<Vec<_>>())
             .filter(|frame| frame.split_whitespace().nth(1).and_then(|stamp| stamp.parse::<f64>().ok()).or_else(|| frame.split_whitespace().next().and_then(|stamp| stamp.parse::<f64>().ok())).is_some_and(|stamp| (stamp - at).abs() <= reach))
             .collect()
+    }
+
+    const MEET_DELAYS: [u64; 3] = [0, 150, 300];
+    const WATCHED_MOST: usize = 320;
+    const WATCH_EVERY: Duration = Duration::from_millis(40);
+
+    fn glide_ms() -> u64 {
+        u64::from(scooch::live::GLIDE_MS)
+    }
+
+    struct Watched {
+        seen: Vec<(f64, RgbImage)>,
+        log: Vec<String>,
+    }
+
+    fn wakes_in(log: &[String]) -> Vec<String> {
+        log.iter().filter(|line| line.split_whitespace().nth(1) == Some("wake")).filter_map(|line| line.split_whitespace().nth(2).map(str::to_string)).collect()
+    }
+
+    fn move_count(log: &[String]) -> usize {
+        log.iter().filter(|line| line.contains(" glide slid") || (line.contains(" glide skipped, ") && line.contains(" times from the "))).count()
+    }
+
+    fn watch_moves<T>(p: &mut Probe, display: u32, expected: usize, act: impl FnOnce(&mut Probe) -> T) -> (T, Watched) {
+        let lines = daemon_log(p).lines().count();
+        let made = act(p);
+        let started = Instant::now();
+        let mut seen = Vec::new();
+        let mut last = (0usize, Instant::now());
+        while started.elapsed() < Duration::from_millis(glide_ms() * 2 + 8000) && seen.len() < WATCHED_MOST {
+            let began = Instant::now();
+            if let Some(shot) = grab(display) {
+                seen.push((epoch(), half_shot(&shot)));
+            }
+            std::thread::sleep(WATCH_EVERY.saturating_sub(began.elapsed()));
+            if seen.len() % 4 != 0 {
+                continue;
+            }
+            let log = new_lines(&daemon_log(p), lines);
+            if log.len() != last.0 {
+                last = (log.len(), Instant::now());
+            }
+            if move_count(&log) >= expected && last.1.elapsed() > Duration::from_millis(700) {
+                break;
+            }
+        }
+        (made, Watched { seen, log: new_lines(&daemon_log(p), lines) })
+    }
+
+    fn shifted(rect: &Rect, from: (f32, f32), to: (f32, f32)) -> Rect {
+        Rect { x: rect.x + to.0 - from.0, y: rect.y + to.1 - from.1, ..*rect }
+    }
+
+    fn ring_of(rects: &[Rect], screen: &Screen, (width, height): (usize, usize), reach: f32) -> Vec<usize> {
+        let half = screen.scale / 2.0;
+        let to = |value: f32, origin: f32| ((value - origin) * half).round() as i64;
+        let inside = |rect: &Rect, x: i64, y: i64, grow: f32| x >= to(rect.x - grow, screen.frame.x) && x < to(rect.x + rect.w + grow, screen.frame.x) && y >= to(rect.y - grow, screen.frame.y) && y < to(rect.y + rect.h + grow, screen.frame.y);
+        (0..height as i64).flat_map(|y| (0..width as i64).map(move |x| (x, y))).filter(|(x, y)| rects.iter().any(|rect| inside(rect, *x, *y, reach)) && !rects.iter().any(|rect| inside(rect, *x, *y, 14.0))).map(|(x, y)| y as usize * width + x as usize).collect()
+    }
+
+    fn still_of(path: Option<&Path>) -> Option<RgbImage> {
+        path.and_then(|path| objc2::rc::autoreleasepool(|_| picture::decode(path)).ok()).map(|image| halved(&image))
+    }
+
+    struct Rise {
+        values: Vec<f32>,
+        steady: bool,
+        between: usize,
+        step: f32,
+        apart: f32,
+    }
+
+    fn rise(seen: &[(f64, RgbImage)], since: f64, region: &[usize], (from, to): (&RgbImage, &RgbImage)) -> Rise {
+        let apart = mean_gap(from, to, region);
+        let values: Vec<f32> = seen.iter().filter(|(at, _)| *at >= since).filter_map(|(_, shot)| {
+            let (a, b) = (mean_gap(shot, from, region), mean_gap(shot, to, region));
+            (a + b > 0.0 && a.is_finite() && b.is_finite()).then(|| a / (a + b))
+        }).collect();
+        let steady = values.windows(2).all(|pair| pair[1] >= pair[0] - 0.15) && values.last().is_some_and(|last| *last >= 0.8);
+        let between = values.iter().filter(|value| **value > 0.1 && **value < 0.9).count();
+        let step = values.windows(2).map(|pair| pair[1] - pair[0]).fold(0.0f32, f32::max);
+        Rise { values, steady, between, step, apart }
+    }
+
+    fn rose(rise: &Rise) -> String {
+        format!("{} captures, steady {}, {} between 0.1 and 0.9, largest step {:.2}, the two stills differ there by {:.1} of 255, progress {:?}", rise.values.len(), rise.steady, rise.between, rise.step, rise.apart, rise.values.iter().map(|value| (value * 100.0).round() / 100.0).collect::<Vec<f32>>())
+    }
+
+    fn glide_setup(p: &mut Probe, what: &str) -> Result<Option<(Screen, u32)>> {
+        let marker = MainThreadMarker::new().context("the probe is not on the main thread")?;
+        accessory(marker);
+        let screen = main_screen(p)?;
+        let (_, display) = picture::screen_for(marker, &screen.id)?;
+        if dismiss_prompt(p).is_none() {
+            p.line(format!("- {what} need Apple Events to Finder, which the open consent window blocks, so they were skipped"));
+            return Ok(None);
+        }
+        if scooch_pid(p).is_none() {
+            p.fail(format!("no daemon runs for {what}"));
+            return Ok(None);
+        }
+        set_motion(p, false);
+        if state(p)["glide"] != serde_json::json!(true) {
+            let _ = p.scooch(&["glide"], LIMIT);
+        }
+        poke(p);
+        quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
+        if wait_parked(p, 0, Duration::from_secs(60)).is_none() {
+            p.fail(format!("the helper never parked within 60 s, so {what} were not watched, which is the footing failing and not a pass"));
+            return Ok(None);
+        }
+        Ok(Some((screen, display)))
+    }
+
+    fn meeting_check(p: &mut Probe) -> Result<()> {
+        let Some((screen, display)) = glide_setup(p, "the glides that meet")? else { return Ok(()) };
+        let desktop = platform::current()?;
+        let (first, second) = (PROBES[0].0, PROBES[1].0);
+        let at = |x: f32, y: f32| (screen.frame.x + screen.frame.w * x, screen.frame.y + screen.frame.h * y);
+        let lanes = [(at(0.18, 0.3), at(0.18, 0.72)), (at(0.78, 0.3), at(0.78, 0.72))];
+        let kept: Vec<Option<(f32, f32)>> = [first, second].iter().map(|name| position(p, name)).collect();
+        let (mut handed, mut faults, mut firsts) = (0, Vec::new(), Vec::new());
+        for (round, delay) in MEET_DELAYS.iter().copied().enumerate() {
+            let back = round % 2 == 1;
+            let lane = |index: usize| if back { (lanes[index].1, lanes[index].0) } else { lanes[index] };
+            let ((a_from, a_to), (b_from, b_to)) = (lane(0), lane(1));
+            let lines = daemon_log(p).lines().count();
+            let _ = place(p, first, a_from);
+            let _ = place(p, second, b_from);
+            poke(p);
+            landed(p, lines);
+            quiet_log(p, Duration::from_millis(800), Duration::from_secs(10));
+            let (Some(a_rect), Some(b_rect)) = (icon_rect(first), icon_rect(second)) else {
+                faults.push(format!("round {} could not read the two icons", round + 1));
+                continue;
+            };
+            let old = desktop.wallpaper(&screen).ok().flatten();
+            let a_still = still_of(old.as_deref());
+            let second_drop = Arc::new(Mutex::new(None::<f64>));
+            let dropped = second_drop.clone();
+            let (first_drop, watched) = watch_moves(p, display, 2, |_| {
+                drag(a_from, a_to);
+                let at = epoch();
+                let _ = std::thread::Builder::new().name("probe-second-drag".into()).spawn(move || {
+                    std::thread::sleep(Duration::from_millis(delay));
+                    quick_drag(b_from, b_to);
+                    if let Ok(mut slot) = dropped.lock() {
+                        *slot = Some(epoch());
+                    }
+                });
+                at
+            });
+            let second_at = second_drop.lock().ok().and_then(|slot| *slot);
+            let new = desktop.wallpaper(&screen).ok().flatten();
+            let lines: Vec<&String> = watched.log.iter().filter(|line| line.contains(" glide slid") || line.contains(" glide skipped, ")).collect();
+            let on = watched.log.iter().find(|line| line.contains(&format!(" glide slid, {}", scooch::live::ON_SCREEN)));
+            handed += usize::from(on.is_some());
+            let first_move = on.and_then(|line| number_after(line, ", first moving frame "));
+            firsts.extend(first_move);
+            p.line(format!("- round {}: the second drop {:?} ms after the first, the second move {}, its first moving frame {first_move:?} ms after its drop, lines {:?}", round + 1, second_at.map(|at| ((at - first_drop) * 1000.0).round()), if on.is_some() { "glided on from the frame on screen" } else { "did not glide on from the frame on screen" }, lines.iter().map(|line| line.chars().take(160).collect::<String>()).collect::<Vec<_>>()));
+            let (Some(a_still), Some(c_still)) = (a_still, still_of(new.as_deref())) else {
+                faults.push(format!("round {} could not read its stills, before {old:?}, after {new:?}", round + 1));
+                continue;
+            };
+            let size = (a_still.width() as usize, a_still.height() as usize);
+            let a_ring = ring_of(&[a_rect, shifted(&a_rect, a_from, a_to)], &screen, size, 70.0);
+            let b_ring = ring_of(&[b_rect, shifted(&b_rect, b_from, b_to)], &screen, size, 70.0);
+            let first_rise = rise(&watched.seen, first_drop, &a_ring, (&a_still, &c_still));
+            let second_rise = rise(&watched.seen, second_at.unwrap_or(first_drop), &b_ring, (&a_still, &c_still));
+            p.line(format!("  - around the first icon, from the first still to the last, {}", rose(&first_rise)));
+            p.line(format!("  - around the second icon from its drop, from the first still to the last, {}", rose(&second_rise)));
+            if first_rise.apart > 2.0 && (!first_rise.steady || first_rise.step > 0.45) {
+                faults.push(format!("round {} the first icon's banks jumped or went back when the second drop came, {}", round + 1, rose(&first_rise)));
+            }
+            if second_rise.apart > 2.0 && (!second_rise.steady || second_rise.between < 2) {
+                faults.push(format!("round {} the second icon's banks did not glide steadily from the frame on screen, {}", round + 1, rose(&second_rise)));
+            }
+        }
+        firsts.sort_by(f64::total_cmp);
+        p.line(format!("- glides that meet: the second move glided on from the frame on screen in {handed} of {} rounds, its first moving frame after its drop {firsts:?} ms", MEET_DELAYS.len()));
+        for ((name, _), at) in PROBES.iter().zip(kept) {
+            if let Some(at) = at {
+                let _ = place(p, name, at);
+            }
+        }
+        poke(p);
+        quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
+        put_motion_back(p);
+        if handed * 3 < MEET_DELAYS.len() * 2 {
+            p.fail(format!("the second drag glided on from the frame on screen in only {handed} of {} rounds", MEET_DELAYS.len()));
+        }
+        for fault in faults {
+            p.fail(fault);
+        }
+        Ok(())
+    }
+
+    fn grown(p: &Probe, screen: &Screen, dragged: &Dragged, rect: &Rect, adding: bool) -> Option<Vec<usize>> {
+        let new = platform::current().ok().and_then(|desktop| desktop.wallpaper(screen).ok().flatten())?;
+        let new_tables = tables_of(p, &new)?;
+        let source = state(p)["screens"].as_object().and_then(|screens| screens.values().next().and_then(|entry| entry["source"].as_str().map(PathBuf::from)))?;
+        let image = objc2::rc::autoreleasepool(|_| picture::decode(&source)).ok()?;
+        let (width, height) = pixels(screen);
+        let canvas = scooch_core::canvas(&image, width, height);
+        let (a, b) = (scooch_core::Bundle::tables_from_bytes(dragged.old_tables.as_ref()?, canvas.clone()).ok()?, scooch_core::Bundle::tables_from_bytes(&new_tables, canvas).ok()?);
+        let frames: Vec<RgbImage> = [0.0, 0.25, 0.5, 0.75, 1.0].iter().map(|s| halved(&scooch_core::frame(&a, &b, *s))).collect();
+        let size = (frames[0].width() as usize, frames[0].height() as usize);
+        let region = ring_of(&[*rect], screen, size, 70.0);
+        let base = if adding { &frames[0] } else { &frames[4] };
+        Some(frames.iter().map(|frame| region.iter().filter(|index| (0..3).any(|channel| frame.as_raw()[*index * 3 + channel].abs_diff(base.as_raw()[*index * 3 + channel]) > 24)).count()).collect())
+    }
+
+    fn appear_check(p: &mut Probe) -> Result<()> {
+        let Some((screen, display)) = glide_setup(p, "the new and gone icons")? else { return Ok(()) };
+        let name = "scooch-probe-new.txt";
+        let path = p.desktop.join(name);
+        let _ = fs::remove_file(&path);
+        poke(p);
+        quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
+        let mut faults = Vec::new();
+        for (label, adding) in [("a new file on the desktop", true), ("the same file deleted", false)] {
+            let rect_before = icon_rect(name);
+            let file = path.clone();
+            let Some(dragged) = watch_act(p, display, &screen, (None, &[]), |p| {
+                if adding {
+                    if fs::write(&file, b"scooch probe new").is_ok() {
+                        p.made.push(file.clone());
+                    }
+                } else {
+                    let _ = fs::remove_file(&file);
+                    p.made.retain(|made| made != &file);
+                }
+            }) else {
+                faults.push(format!("{label} could not be watched, the screen could not be captured"));
+                continue;
+            };
+            let rect = if adding { icon_rect(name) } else { rect_before };
+            let wakes = wakes_in(&dragged.log);
+            let said = move_line(&dragged.log);
+            let glided = said.as_deref().is_some_and(|line| line.contains(" glide slid"));
+            p.line(format!("- {label}: wakes {wakes:?}, the icon at {rect:?}, first moving frame {:?} ms after the file changed by the daemon's line, the daemon said {:?}", said.as_deref().and_then(|line| number_after(line, ", first moving frame ")), said.as_deref().map(|line| line.chars().take(160).collect::<String>())));
+            let evidence = if adding { "appear" } else { "vanish" };
+            let judged = judge_glide(p, &dragged, &screen, label, Some(evidence), false);
+            let counts = rect.as_ref().and_then(|rect| grown(p, &screen, &dragged, rect, adding));
+            p.line(format!("  - on the CPU frames at progress 0, 0.25, 0.5, 0.75 and 1, pixels within 70 points of the icon that differ from the {} {counts:?}", if adding { "start, so the bank grows from nothing" } else { "end, so the bank shrinks away" }));
+            let growing = counts.as_ref().is_some_and(|counts| counts.first() == Some(&0) && counts.windows(2).all(|pair| pair[1] >= pair[0]) && counts.last().is_some_and(|last| *last > 50));
+            let shrinking = counts.as_ref().is_some_and(|counts| counts.last() == Some(&0) && counts.windows(2).all(|pair| pair[1] <= pair[0]) && counts.first().is_some_and(|first| *first > 50));
+            p.line(format!("  - the captures followed the glide and landed {}, faults {:?}", judged.rest, judged.faults));
+            if !glided || !(if adding { growing } else { shrinking }) || !judged.faults.is_empty() {
+                faults.push(format!("{label} did not {} on screen, glided {glided}, CPU frame counts {counts:?}, capture faults {:?}", if adding { "grow a bank from nothing" } else { "shrink its bank away" }, judged.faults));
+            }
+            poke(p);
+            quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
+        }
+        put_motion_back(p);
+        for fault in faults {
+            p.fail(fault);
+        }
+        Ok(())
+    }
+
+    fn quick_drag(from: (f32, f32), to: (f32, f32)) {
+        post(5, from);
+        std::thread::sleep(Duration::from_millis(60));
+        post(1, from);
+        std::thread::sleep(Duration::from_millis(160));
+        for step in 1..=8 {
+            let share = step as f32 / 8.0;
+            post(6, (from.0 + (to.0 - from.0) * share, from.1 + (to.1 - from.1) * share));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        post(2, to);
+    }
+
+    fn menu_spot(p: &mut Probe, item: &str) -> Option<(f32, f32)> {
+        let ran = p.osa(&format!("with timeout of 10 seconds\ntell application \"System Events\" to tell process \"Finder\"\nset {{x, y}} to position of {item}\nset {{w, h}} to size of {item}\nreturn (x as text) & \",\" & (y as text) & \",\" & (w as text) & \",\" & (h as text)\nend tell\nend timeout"));
+        let numbers: Vec<f32> = ran.out.trim().split(',').filter_map(|part| part.trim().parse().ok()).collect();
+        (numbers.len() == 4).then(|| (numbers[0] + numbers[2] / 2.0, numbers[1] + numbers[3] / 2.0))
+    }
+
+    const VIEW: &str = "menu bar item \"View\" of menu bar 1";
+    const KEY_ONE: u16 = 18;
+    const OPTION_COMMAND: u64 = 0x80000 | 0x100000;
+
+    fn press(key: u16, flags: u64) {
+        for down in [true, false] {
+            unsafe {
+                let event = CGEventCreateKeyboardEvent(std::ptr::null(), key, down);
+                if !event.is_null() {
+                    CGEventSetFlags(event, flags);
+                    CGEventPost(0, event);
+                    CFRelease(event);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    }
+
+    fn menu_click(p: &mut Probe, item: &str) -> bool {
+        p.osa(&format!("with timeout of 10 seconds\ntell application \"System Events\" to tell process \"Finder\" to click {item}\nend timeout")).ok()
+    }
+
+    fn icons_now() -> String {
+        format!("{:?}", finder::named(&finder::view()).unwrap_or_default())
+    }
+
+    fn path_try(p: &mut Probe, screen: &Screen, label: &str, act: impl FnOnce(&mut Probe) -> bool) -> (bool, bool, Option<u128>) {
+        quiet_log(p, Duration::from_millis(800), Duration::from_secs(10));
+        let desktop = platform::current().ok();
+        let shown = || desktop.as_ref().and_then(|desktop| desktop.wallpaper(screen).ok().flatten());
+        let before = shown();
+        let icons = icons_now();
+        let lines = daemon_log(p).lines().count();
+        let acted = act(p);
+        let started = Instant::now();
+        let changed = wait_until(Duration::from_secs(8), || shown() != before).map(|_| started.elapsed().as_millis());
+        let _ = wait_until(Duration::from_millis(glide_ms() + 3000), || move_count(&new_lines(&daemon_log(p), lines)) > 0);
+        std::thread::sleep(Duration::from_millis(300));
+        let moved = icons_now() != icons;
+        let late = (moved && changed.is_none()).then(|| wait_until(Duration::from_secs(12), || shown() != before).map(|_| started.elapsed().as_millis())).flatten();
+        let log = new_lines(&daemon_log(p), lines);
+        let wakes = wakes_in(&log);
+        let said = move_line(&log).map(|line| line.split(" glide ").nth(1).unwrap_or(&line).split(", times from the").next().unwrap_or(&line).chars().take(160).collect::<String>());
+        p.line(format!("- {label}: done {acted}, Finder moved icons {moved}, wakes {wakes:?}, new wallpaper after {changed:?} ms, after a longer wait {late:?} ms, the daemon said {said:?}"));
+        poke(p);
+        (acted, moved, changed.or(late))
+    }
+
+    fn paths_check(p: &mut Probe) -> Result<()> {
+        let Some((screen, _)) = glide_setup(p, "the ways icons move")? else { return Ok(()) };
+        let at = |x: f32, y: f32| (screen.frame.x + screen.frame.w * x, screen.frame.y + screen.frame.h * y);
+        let names = [PROBES[0].0, PROBES[1].0, PROBES[2].0];
+        let kept: Vec<Option<(f32, f32)>> = names.iter().map(|name| position(p, name)).collect();
+        let scatter = |p: &mut Probe| {
+            let lines = daemon_log(p).lines().count();
+            for (index, name) in names.iter().enumerate() {
+                let _ = place(p, name, at(0.31 + 0.13 * index as f32, 0.37 + 0.07 * index as f32));
+            }
+            poke(p);
+            landed(p, lines);
+        };
+        let mut missed = Vec::new();
+        scatter(p);
+        let from = position(p, names[2]).unwrap_or(at(0.57, 0.51));
+        let (acted, moved, changed) = path_try(p, &screen, "one icon dragged with the mouse", |_| {
+            drag(from, at(0.62, 0.72));
+            true
+        });
+        if acted && (!moved || changed.is_none()) {
+            missed.push("one icon dragged with the mouse");
+        }
+        let (one, two) = (at(0.25, 0.3), at(0.25, 0.3));
+        let two = (two.0 + 130.0, two.1);
+        let lines = daemon_log(p).lines().count();
+        let _ = place(p, names[0], one);
+        let _ = place(p, names[1], two);
+        poke(p);
+        landed(p, lines);
+        quiet_log(p, Duration::from_millis(800), Duration::from_secs(10));
+        drag((one.0 - 95.0, one.1 - 85.0), (two.0 + 95.0, two.1 + 95.0));
+        std::thread::sleep(Duration::from_millis(400));
+        let start = (position(p, names[0]), position(p, names[1]));
+        let (acted, _, changed) = path_try(p, &screen, "two icons selected together and dragged with the mouse", |_| {
+            drag(one, (one.0 + 220.0, one.1 + 160.0));
+            true
+        });
+        let end = (position(p, names[0]), position(p, names[1]));
+        let both = [(start.0, end.0), (start.1, end.1)].iter().all(|(before, after)| before.zip(*after).is_some_and(|(before, after)| (after.0 - before.0 - 220.0).abs() < 60.0 && (after.1 - before.1 - 160.0).abs() < 60.0));
+        p.line(format!("  - both icons moved together {both}, before {start:?}, after {end:?}"));
+        if acted && both && changed.is_none() {
+            missed.push("two icons dragged together with the mouse");
+        }
+        scatter(p);
+        let (acted, moved, changed) = path_try(p, &screen, "Clean Up chosen with the mouse in the View menu", |p| {
+            click(at(0.9, 0.9));
+            std::thread::sleep(Duration::from_millis(400));
+            let Some(view) = menu_spot(p, VIEW) else { return false };
+            click(view);
+            std::thread::sleep(Duration::from_millis(500));
+            let Some(item) = menu_spot(p, &format!("menu item \"Clean Up\" of menu 1 of {VIEW}")) else {
+                click(at(0.9, 0.9));
+                return false;
+            };
+            click(item);
+            true
+        });
+        if acted && moved && changed.is_none() {
+            missed.push("Clean Up with the mouse");
+        }
+        scatter(p);
+        let (acted, moved, changed) = path_try(p, &screen, "Clean Up chosen with no mouse, as a shortcut does", |p| menu_click(p, &format!("menu item \"Clean Up\" of menu 1 of {VIEW}")));
+        if acted && moved && changed.is_none() {
+            missed.push("Clean Up with no mouse");
+        }
+        scatter(p);
+        let (acted, moved, changed) = path_try(p, &screen, "Clean Up By Name with its shortcut option command 1 on the keyboard", |_| {
+            click(at(0.9, 0.9));
+            std::thread::sleep(Duration::from_millis(500));
+            press(KEY_ONE, OPTION_COMMAND);
+            true
+        });
+        if acted && moved && changed.is_none() {
+            missed.push("Clean Up By with the keyboard");
+        }
+        scatter(p);
+        let (acted, moved, changed) = path_try(p, &screen, "Sort By Name chosen with no mouse, as a shortcut does", |p| menu_click(p, &format!("menu item \"Name\" of menu 1 of menu item \"Sort By\" of menu 1 of {VIEW}")));
+        if acted && moved && changed.is_none() {
+            missed.push("Sort By with no mouse");
+        }
+        let unsorted = menu_click(p, &format!("menu item \"None\" of menu 1 of menu item \"Sort By\" of menu 1 of {VIEW}"));
+        p.line(format!("  - Sort By set back to None {unsorted}"));
+        for (name, at) in names.iter().zip(kept) {
+            if let Some(at) = at {
+                let _ = place(p, name, at);
+            }
+        }
+        poke(p);
+        quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
+        put_motion_back(p);
+        p.line(format!("- ways icons moved that brought no new wallpaper within 8 s {missed:?}"));
+        for way in missed.iter().filter(|way| (way.contains("mouse") && !way.contains("no mouse")) || way.contains("keyboard")) {
+            p.fail(format!("{way} brought no new wallpaper"));
+        }
+        Ok(())
     }
 
     fn many_slides(p: &mut Probe, count: usize) -> Result<()> {
@@ -5794,6 +6262,7 @@ mod probe {
         p.line(format!("- with captures: {}", crate::pace_summary(&paced)));
         p.line(format!("  - each glide with captures, its largest gap between presents and its frames between the two places {each:?}"));
         p.line(format!("- gaps with captures: {}", crate::gap_summary(&gapped)));
+        p.line(format!("- frame gaps with captures: {}", crate::frame_gaps(&gapped)));
         p.line(format!("- first moves with captures: {}", crate::first_summary(&firsts)));
         for fault in faults {
             p.fail(fault);

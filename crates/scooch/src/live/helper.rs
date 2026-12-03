@@ -63,6 +63,7 @@ mod running {
     const STOP_WAIT: Duration = Duration::from_secs(2);
     const LONGEST: u32 = 10_000;
     const LEAD_IN: Duration = Duration::from_millis(80);
+    const HANDOVER: Duration = Duration::from_millis(450);
     const SETTLE: u32 = 100;
     const FLUSH: usize = 2;
     const COMPOSE_WAIT: Duration = Duration::from_secs(1);
@@ -146,7 +147,11 @@ mod running {
 
     pub fn ease(t: f32) -> f32 {
         let t = t.clamp(0.0, 1.0);
-        t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+        if t < 0.5 {
+            2.0 * t * t
+        } else {
+            1.0 - (2.0 - 2.0 * t).powi(2) / 2.0
+        }
     }
 
     pub trait Ticks: Send {
@@ -505,14 +510,60 @@ mod running {
     struct Motion {
         glide: Arc<Glide>,
         compatible: bool,
-        from: Vec<(Shown, f32)>,
+        from: Vec<Part>,
         started: Instant,
         length: Duration,
+        lead: Duration,
         asked: Instant,
         frames: u32,
         slow: u32,
         first: Option<u64>,
         last: Option<Instant>,
+    }
+
+    #[derive(Clone)]
+    struct Part {
+        shown: Shown,
+        k: f32,
+        clock: Option<(Instant, Duration)>,
+    }
+
+    impl Part {
+        fn fixed((shown, k): &(Shown, f32)) -> Part {
+            Part { shown: shown.clone(), k: *k, clock: None }
+        }
+
+        fn at(&self, now: Instant) -> (Shown, f32) {
+            match (&self.shown, self.clock) {
+                (Shown::Glide(glide, _), Some((started, length))) => (Shown::Glide(glide.clone(), ease(progress(now, started, length))), self.k),
+                _ => (self.shown.clone(), self.k),
+            }
+        }
+    }
+
+    fn progress(now: Instant, started: Instant, length: Duration) -> f32 {
+        (now.saturating_duration_since(started).as_secs_f32() / length.as_secs_f32().max(f32::EPSILON)).min(1.0)
+    }
+
+    impl Motion {
+        fn parts(&self, now: Instant) -> Vec<Part> {
+            let t = progress(now, self.started, self.length);
+            let mut parts = Vec::new();
+            if self.compatible {
+                let lead = progress(now, self.started, self.lead);
+                if lead < 1.0 {
+                    parts.extend(self.from.iter().cloned());
+                }
+                let k = if parts.is_empty() { 1.0 } else { lead };
+                parts.push(Part { shown: Shown::Glide(self.glide.clone(), 0.0), k, clock: Some((self.started, self.length)) });
+            } else if t >= 1.0 {
+                parts.push(Part { shown: Shown::Glide(self.glide.clone(), 1.0), k: 1.0, clock: None });
+            } else {
+                parts.extend(self.from.iter().cloned());
+                parts.push(Part { shown: Shown::Glide(self.glide.clone(), 1.0), k: ease(t), clock: None });
+            }
+            parts
+        }
     }
 
     struct Settling {
@@ -566,10 +617,19 @@ mod running {
             self.motion.is_some() || self.settling.as_ref().is_some_and(|settle| settle.started.is_some() || settle.still.is_some())
         }
 
-        fn glide(&mut self, glide: Glide, ms: u32, asked: Instant, now: Instant) {
+        fn glide(&mut self, glide: Glide, ms: u32, asked: Instant, now: Instant) -> Option<Ended> {
             let compatible = glide.compatible();
-            let from = self.motion.take().map(|moving| vec![(Shown::Glide(moving.glide, 1.0), 1.0)]).unwrap_or_else(|| self.shown.clone());
-            self.motion = Some(Motion { glide: Arc::new(glide), compatible, from, started: now, length: span(ms), asked, frames: 0, slow: 0, first: None, last: None });
+            let (from, lead, ended) = match self.motion.take() {
+                Some(moving) => {
+                    let left = moving.length.saturating_sub(now.saturating_duration_since(moving.started));
+                    let ended = Ended { frames: moving.frames, slow: moving.slow, first: moving.first.unwrap_or(0) };
+                    (moving.parts(now), left.clamp(LEAD_IN, HANDOVER), Some(ended))
+                }
+                None => (self.shown.iter().map(Part::fixed).collect(), LEAD_IN, None),
+            };
+            self.settling = None;
+            self.motion = Some(Motion { glide: Arc::new(glide), compatible, from, started: now, length: span(ms), lead, asked, frames: 0, slow: 0, first: None, last: None });
+            ended
         }
 
         fn settle(&mut self, ms: u32) {
@@ -593,21 +653,8 @@ mod running {
 
         fn next(&mut self, now: Instant) -> Option<(Vec<(Shown, f32)>, Step)> {
             if let Some(moving) = self.motion.as_ref() {
-                let elapsed = now.saturating_duration_since(moving.started);
-                let t = (elapsed.as_secs_f32() / moving.length.as_secs_f32()).min(1.0);
-                let s = ease(t);
-                let mut layers = moving.from.clone();
-                if moving.compatible {
-                    let lead = (elapsed.as_secs_f32() / LEAD_IN.as_secs_f32()).min(1.0);
-                    if lead >= 1.0 {
-                        layers.clear();
-                    }
-                    layers.push((Shown::Glide(moving.glide.clone(), s), if layers.is_empty() { 1.0 } else { lead }));
-                } else if t >= 1.0 {
-                    layers = vec![(Shown::Glide(moving.glide.clone(), 1.0), 1.0)];
-                } else {
-                    layers.push((Shown::Glide(moving.glide.clone(), 1.0), s));
-                }
+                let t = progress(now, moving.started, moving.length);
+                let layers = moving.parts(now).iter().map(|part| part.at(now)).collect();
                 return Some((layers, if t >= 1.0 { Step::Glided } else { Step::Moving }));
             }
             let settle = self.settling.as_mut()?;
@@ -736,9 +783,14 @@ mod running {
             match job {
                 Some(Job::Stop) => stop = true,
                 Some(Job::Glide { a, b, ms, loaded, asked, scale }) => {
-                    screen.scale = scale;
+                    let before = std::mem::replace(&mut screen.scale, scale);
                     match build_glide(&gpu, (&a, &b), &loaded, prepared.take()) {
-                        Ok(glide) => reel.glide(glide, ms, asked, Instant::now()),
+                        Ok(glide) => {
+                            if let Some(ended) = reel.glide(glide, ms, asked, Instant::now()) {
+                                tell(Event::Drew { id, frames: headed(&head, std::mem::take(&mut drew)) });
+                                tell(Event::Glided { id, frames: ended.frames, slow: ended.slow, first: ended.first, scale: before, timed: None });
+                            }
+                        }
                         Err(why) => tell(Event::Broke { id, why }),
                     }
                 }
@@ -2483,12 +2535,77 @@ mod running {
                 ("new picture fades in", vec![(0, Cue::Settle(1, 450)), (32, Cue::Ready)]),
                 ("present broken mid glide then settle back", vec![(0, Cue::Glide(0, 0.5)), (160, Cue::Broken), (320, Cue::Settle(0, SETTLE)), (336, Cue::Ready)]),
                 ("glide during the fade", vec![(0, Cue::Settle(1, 450)), (16, Cue::Ready), (208, Cue::Glide(2, 0.75)), (320, Cue::Settle(0, SETTLE)), (720, Cue::Ready)]),
+                ("glide during a glide at a smaller scale", vec![(0, Cue::Glide(0, 0.6)), (160, Cue::Settle(1, SETTLE)), (176, Cue::Ready), (240, Cue::Glide(2, 0.6)), (560, Cue::Settle(0, SETTLE)), (900, Cue::Ready)]),
             ];
             let mut found = Vec::new();
             for (name, cues) in &sequences {
                 found.extend(play(&gpu, &pair, name, cues));
             }
             assert!(found.is_empty(), "{} frames were darker than both of their pictures {found:#?}", found.len());
+        }
+
+        fn mean_gap(one: &RgbImage, two: &RgbImage) -> f32 {
+            let total: u64 = one.as_raw().iter().zip(two.as_raw()).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+            total as f32 / one.as_raw().len().max(1) as f32
+        }
+
+        fn largest_gap(one: &RgbImage, two: &RgbImage) -> u8 {
+            one.as_raw().iter().zip(two.as_raw()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0)
+        }
+
+        #[test]
+        fn a_glide_during_a_glide_starts_from_the_frame_on_screen_and_moves_on_without_a_jump() {
+            let _device = DEVICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let gpu = match Gpu::new(false) {
+                Ok(gpu) => gpu,
+                Err(why) => {
+                    assert!(std::env::var_os("SCOOCH_NEED_ADAPTER").is_none(), "no adapter, and this runner must have one");
+                    println!("skipped: no adapter {why}");
+                    return;
+                }
+            };
+            let pair = pair();
+            let [width, height] = REEL;
+            let picture = gpu.picture(&scooch_core::canvas(&pair.image, width, height));
+            let shot = |layers: &[(Shown, f32)], scale: f32| gpu.snapshot_at(width, height, &looks(layers), scale).expect("snapshot");
+            let length = crate::glide::GLIDE_MS;
+            let tick = Duration::from_millis(16);
+            let start = Instant::now();
+            let handover = start + Duration::from_millis(u64::from(length) / 3);
+            let mut reel = Reel::new(Arc::new(gpu.still(&pair.stills[0]).expect("still")));
+            assert!(reel.glide(gpu.glide(&picture, &pair.a, &pair.b).expect("glide"), length, start, start).is_none());
+            let (mut calm, mut at, mut last) = (0.0f32, start, None);
+            while at < handover {
+                let (layers, _) = reel.next(at).expect("a frame of the first glide");
+                let frame = shot(&layers, 1.0);
+                if let Some(before) = last.as_ref() {
+                    calm = calm.max(mean_gap(before, &frame));
+                }
+                last = Some(frame);
+                at += tick;
+            }
+            let (before, _) = reel.next(handover).expect("the frame on screen");
+            let ended = reel.glide(gpu.glide(&picture, &pair.b, &pair.a).expect("glide"), length, handover, handover);
+            assert!(ended.is_some(), "the first glide was not ended at the handover");
+            let (after, step) = reel.next(handover).expect("the first frame of the second glide");
+            assert_eq!(step, Step::Moving);
+            for scale in [1.0, 0.6] {
+                let gap = largest_gap(&shot(&before, scale), &shot(&after, scale));
+                assert!(gap <= 2, "at scale {scale} the second glide did not start from the frame on screen, a pixel changed by {gap}");
+            }
+            let on_screen = shot(&before, 1.0);
+            let jump = mean_gap(&on_screen, &pair.stills[1]);
+            let (mut worst, mut last) = (0.0f32, shot(&after, 1.0));
+            let mut at = handover;
+            for _ in 0..40 {
+                at += tick;
+                let (layers, _) = reel.next(at).expect("a frame of the second glide");
+                let frame = shot(&layers, 1.0);
+                worst = worst.max(mean_gap(&last, &frame));
+                last = frame;
+            }
+            assert!(jump > 0.0, "the two pictures do not differ, so the check proves nothing");
+            assert!(worst <= calm.max(jump / 8.0) * 1.5 + 0.25, "a step after the handover changed {worst:.2} on average, a step of the first glide at most {calm:.2}, and a jump to the first glide's end would change {jump:.2}");
         }
 
         #[test]

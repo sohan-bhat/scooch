@@ -77,6 +77,8 @@ use std::process::{Child, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+pub use crate::glide::{FADE_MS, GLIDE_MS, ON_SCREEN};
+
 pub const HELPER: &str = "--live-helper";
 pub const VERSION: u32 = 6;
 pub const SLOW_HELLO: &str = "SCOOCH_HELPER_SLOW_HELLO_MS";

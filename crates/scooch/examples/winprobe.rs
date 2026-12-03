@@ -2114,7 +2114,7 @@ mod probe {
     }
 
     const ANSWER: Duration = Duration::from_secs(3);
-    const GLIDE_MS: u32 = 450;
+    const GLIDE_MS: u32 = scooch::live::GLIDE_MS;
 
     fn bare() -> Hints {
         Hints { present: Some(Method::Bare.hint().into()), scale: None }
@@ -3422,7 +3422,7 @@ mod probe {
             Pass { label: "glide with settle sent together with the glide", name: "early", tables: (&kit.tables[0], &kit.tables[1]), track: true, old: &kit.stills[0], new: &kit.stills[1], frames: &kit.frames, ending: Ending::AtOnce, ms: slow, strip: false, scale: None },
             Pass { label: "glide with no settle, left to the helper's five second rule", name: "unsettled", tables: (&kit.tables[0], &kit.tables[1]), track: true, old: &kit.stills[0], new: &kit.stills[1], frames: &kit.frames, ending: Ending::Never, ms: slow, strip: false, scale: None },
             Pass { label: "a pair where only the scenery changes", name: "scenery", tables: (&kit.tables[0], &kit.tables[3]), track: false, old: &kit.stills[0], new: &kit.stills[3], frames: &kit.scenic_frames, ending: Ending::During, ms: slow, strip: true, scale: None },
-            Pass { label: "a 450 ms glide for timing only", name: "quick", tables: (&kit.tables[0], &kit.tables[1]), track: false, old: &kit.stills[0], new: &kit.stills[1], frames: &kit.frames, ending: Ending::During, ms: GLIDE_MS, strip: false, scale: None },
+            Pass { label: "a glide of the daemon's length for timing only", name: "quick", tables: (&kit.tables[0], &kit.tables[1]), track: false, old: &kit.stills[0], new: &kit.stills[1], frames: &kit.frames, ending: Ending::During, ms: GLIDE_MS, strip: false, scale: None },
         ];
         for run in &runs {
             id += 1;

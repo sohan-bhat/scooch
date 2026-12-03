@@ -87,6 +87,7 @@ extern "C" {
     pub fn CGEventCreate(source: Ref) -> Ref;
     pub fn CGEventGetLocation(event: Ref) -> CGPoint;
     pub fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
+    pub fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
 }
 
 #[link(name = "ImageIO", kind = "framework")]

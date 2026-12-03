@@ -54,7 +54,7 @@ While Scooch is on, the Scooch icon sits in the menu bar, the notification area 
 2. Read the icon rectangles from the desktop.
 3. Search crop, pan and a per-axis warp that only stretches or squeezes columns and rows with no subject in them. Zoom is used only when moving the picture cannot clear the icons. A move too small to see that leaves the icons on the subject is skipped.
 4. With scenery on, add clouds on a blue sky, sand islands on blue water and mist everywhere else around the icons, kept off the subject apart from a tight core under each icon.
-5. Render one image and set it as the normal wallpaper. On macOS and Windows the old picture slides into the new one over 450 ms.
+5. Render one image and set it as the normal wallpaper. On macOS and Windows the old picture slides into the new one over 1.8 s, slow at the start and the end.
 
 One background process does this work, driven by events and with no CPU use at rest. On macOS the slide runs inside that process, and on Windows in a helper process. The slide part stays parked while the slide is on and lets its pictures go 30 s after its last command. The engine, the daemon and each desktop adapter are described in [docs/DESIGN.md](docs/DESIGN.md).
 
