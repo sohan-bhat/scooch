@@ -6016,11 +6016,11 @@ mod probe {
         Rect { x: rect.x + to.0 - from.0, y: rect.y + to.1 - from.1, ..*rect }
     }
 
-    fn ring_of(rects: &[Rect], screen: &Screen, (width, height): (usize, usize), reach: f32) -> Vec<usize> {
+    fn ring_of(rects: &[Rect], others: &[Rect], screen: &Screen, (width, height): (usize, usize), reach: f32) -> Vec<usize> {
         let half = screen.scale / 2.0;
         let to = |value: f32, origin: f32| ((value - origin) * half).round() as i64;
         let inside = |rect: &Rect, x: i64, y: i64, grow: f32| x >= to(rect.x - grow, screen.frame.x) && x < to(rect.x + rect.w + grow, screen.frame.x) && y >= to(rect.y - grow, screen.frame.y) && y < to(rect.y + rect.h + grow, screen.frame.y);
-        (0..height as i64).flat_map(|y| (0..width as i64).map(move |x| (x, y))).filter(|(x, y)| rects.iter().any(|rect| inside(rect, *x, *y, reach)) && !rects.iter().any(|rect| inside(rect, *x, *y, 14.0))).map(|(x, y)| y as usize * width + x as usize).collect()
+        (0..height as i64).flat_map(|y| (0..width as i64).map(move |x| (x, y))).filter(|(x, y)| rects.iter().any(|rect| inside(rect, *x, *y, reach)) && !rects.iter().chain(others).any(|rect| inside(rect, *x, *y, 14.0))).map(|(x, y)| y as usize * width + x as usize).collect()
     }
 
     fn still_of(path: Option<&Path>) -> Option<RgbImage> {
@@ -6124,10 +6124,13 @@ mod probe {
             poke(p);
             landed(p, lines);
             quiet_log(p, Duration::from_millis(800), Duration::from_secs(10));
-            let (Some(a_rect), Some(b_rect)) = (icon_rect(first), icon_rect(second)) else {
+            let icons = finder::named(&finder::view()).unwrap_or_default();
+            let rect_of = |name: &str| icons.iter().find(|(found, _)| found == name).map(|(_, rect)| *rect);
+            let (Some(a_rect), Some(b_rect)) = (rect_of(first), rect_of(second)) else {
                 faults.push(format!("round {} could not read the two icons", round + 1));
                 continue;
             };
+            let others: Vec<Rect> = icons.iter().filter(|(found, _)| found != first && found != second).map(|(_, rect)| *rect).collect();
             let old = desktop.wallpaper(&screen).ok().flatten();
             let a_still = still_of(old.as_deref());
             let second_drop = Arc::new(Mutex::new(None::<f64>));
@@ -6194,8 +6197,11 @@ mod probe {
                 continue;
             };
             let size = (a_still.width() as usize, a_still.height() as usize);
-            let a_ring = ring_of(&[a_rect, shifted(&a_rect, a_from, a_to)], &screen, size, 70.0);
-            let b_ring = ring_of(&[b_rect, shifted(&b_rect, b_from, b_to)], &screen, size, 70.0);
+            let (a_rects, b_rects) = ([a_rect, shifted(&a_rect, a_from, a_to)], [b_rect, shifted(&b_rect, b_from, b_to)]);
+            let a_ring = ring_of(&a_rects, &others, &screen, size, 70.0);
+            let b_ring = ring_of(&b_rects, &others, &screen, size, 70.0);
+            let under = |rects: &[Rect], ring: &[usize]| ring_of(rects, &[], &screen, size, 70.0).len() - ring.len();
+            p.line(format!("  - the measure leaves out what lies under the {} other icons on the desktop, {} of {} pixels around the first icon and {} of {} around the second", others.len(), under(&a_rects, &a_ring), a_ring.len() + under(&a_rects, &a_ring), under(&b_rects, &b_ring), b_ring.len() + under(&b_rects, &b_ring)));
             let first_rise = rise(&watched.seen, first_drop, &a_ring, (&a_still, &c_still), crate::CARRIED);
             let second_rise = rise(&watched.seen, second_at.unwrap_or(first_drop), &b_ring, (&a_still, &c_still), crate::taking_over());
             p.line(format!("  - around the first icon, from the first still to the last, {}", rose(&first_rise)));
