@@ -52,6 +52,7 @@ pub struct DragHooks {
 
 pub const DRAG_SLOP: f32 = 4.0;
 pub const PRESS_CAP: Duration = Duration::from_secs(30);
+pub const FRONT_CAP: Duration = Duration::from_secs(2);
 const FAST_POLLS: Duration = Duration::from_millis(300);
 
 pub fn pressed(at: Option<(f32, f32)>, on_icon: impl Fn((f32, f32)) -> bool) -> Option<(f32, f32)> {
@@ -76,6 +77,18 @@ pub fn follow(from: (f32, f32), mut poll: impl FnMut(Duration) -> Option<(bool, 
             return None;
         }
         if at.is_some_and(|to| (to.0 - from.0).hypot(to.1 - from.1) >= DRAG_SLOP) {
+            return Some(since);
+        }
+    }
+    None
+}
+
+pub fn fronted(mut poll: impl FnMut(Duration) -> Option<bool>) -> Option<Duration> {
+    let mut since = Duration::ZERO;
+    while since < FRONT_CAP {
+        let gap = poll_gap(since);
+        since += gap;
+        if poll(gap)? {
             return Some(since);
         }
     }
@@ -293,6 +306,31 @@ mod tests {
             steps.next().unwrap_or(Some((true, Some((100.0, 100.0)))))
         });
         (found, gaps)
+    }
+
+    #[test]
+    fn a_file_manager_that_comes_to_the_front_during_the_drag_still_starts_it() {
+        let mut answers = vec![Some(false), Some(false), Some(true), Some(true)].into_iter();
+        let mut polls = 0;
+        let late = fronted(|_| {
+            polls += 1;
+            answers.next().flatten()
+        });
+        assert_eq!((late, polls), (Some(Duration::from_millis(60)), 3), "the front was not found at the third look");
+        let mut polls = 0;
+        let gone = fronted(|_| {
+            polls += 1;
+            (polls < 3).then_some(false)
+        });
+        assert_eq!((gone, polls), (None, 3), "a press that ended went on being asked");
+        let (mut polls, mut waited) = (0, Duration::ZERO);
+        let never = fronted(|gap| {
+            polls += 1;
+            waited += gap;
+            Some(false)
+        });
+        assert_eq!((never, waited), (None, FRONT_CAP));
+        assert!(polls <= 40, "{polls} looks in {FRONT_CAP:?}");
     }
 
     #[test]
