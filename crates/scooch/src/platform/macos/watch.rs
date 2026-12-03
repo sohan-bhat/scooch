@@ -224,6 +224,16 @@ fn mouse(wake: Shared) {
     let traced = crate::daemon::trace();
     let on_mouse = RcBlock::new(move |event: NonNull<NSEvent>| {
         let kind = unsafe { event.as_ref() }.r#type();
+        if kind == NSEventType::RightMouseDown {
+            let front = finder_in_front();
+            if traced {
+                eprintln!("{} right mouse down, Finder in front {front}", crate::daemon::stamp());
+            }
+            if front {
+                arm_keys(true);
+            }
+            return;
+        }
         let press = PRESSED.fetch_add(1, Ordering::SeqCst) + 1;
         if kind == NSEventType::LeftMouseDown {
             pressed_down(press, traced);
@@ -239,7 +249,7 @@ fn mouse(wake: Shared) {
             }
         }
     });
-    std::mem::forget(NSEvent::addGlobalMonitorForEventsMatchingMask_handler(NSEventMask::LeftMouseDown | NSEventMask::LeftMouseUp, &on_mouse));
+    std::mem::forget(NSEvent::addGlobalMonitorForEventsMatchingMask_handler(NSEventMask::LeftMouseDown | NSEventMask::LeftMouseUp | NSEventMask::RightMouseDown, &on_mouse));
 }
 
 fn pressed_down(press: u64, traced: bool) {
