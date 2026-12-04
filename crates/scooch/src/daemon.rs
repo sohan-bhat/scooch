@@ -4590,27 +4590,29 @@ pub mod tests {
         let (daemon, fake, script, _) = marked_rig("glide-unhurried");
         fake.place(vec![subject()]);
         assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
-        let step = |after_drop: bool, spot: Rect| {
+        let step = |name: &str, after_drop: bool, spot: Rect| {
             fake.events.lock().unwrap().clear();
             daemon.glider.lock().unwrap().said.clear();
             *fake.drop_free.lock().unwrap() = !after_drop;
             *fake.drop_seen.lock().unwrap() = after_drop;
-            assert_eq!(daemon.woken(), after_drop);
+            assert_eq!(daemon.woken(), after_drop, "{name}");
             fake.place(vec![spot]);
             let started = Instant::now();
-            assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
-            (started.elapsed(), events(&fake), daemon.glider.lock().unwrap().said.clone())
+            let ticked = outcome(&daemon.tick());
+            let (took, seen, said) = (started.elapsed(), events(&fake), daemon.glider.lock().unwrap().said.clone());
+            assert_eq!(ticked, Outcome::Rendered, "{name}: the icon at {spot:?} needed no new picture, so the step judged no move, {seen:?} {said:?}");
+            (took, seen, said)
         };
         let glided = |seen: &[String]| seen.iter().any(|event| event.starts_with("glide "));
         script.lock().unwrap().shown_after = Duration::from_millis(600);
-        let (took, seen, said) = step(true, moved_subject());
+        let (took, seen, said) = step("a layer 600 ms late after a drop", true, moved_subject());
         assert!(!glided(&seen) && said.iter().any(|line| line.contains("skipped, helper budget") && !line.contains("within 1000 ms")), "a move after a drop did not keep its budget for a layer shown 600 ms after its open, took {took:?}, {seen:?} {said:?}");
         script.lock().unwrap().shown_after = Duration::from_secs(5);
-        let (took, seen, said) = step(false, subject());
+        let (took, seen, said) = step("a layer that never shows with no drop", false, Rect { x: 100.0, y: 30.0, w: 40.0, h: 40.0 });
         assert!(!glided(&seen) && said.iter().any(|line| line.contains("skipped, helper budget") && line.contains("within 1000 ms")), "a layer that never showed did not end in the plain swap as helper budget, {seen:?} {said:?}");
         assert!(took >= Duration::from_millis(950) && took < Duration::from_millis(2500), "a layer that never showed held the plain swap for {took:?}, wanted 1000 ms");
         script.lock().unwrap().shown_after = Duration::from_millis(600);
-        let (took, seen, said) = step(false, moved_subject());
+        let (took, seen, said) = step("a layer 600 ms late with no drop", false, moved_subject());
         assert!(glided(&seen) && !said.iter().any(|line| line.contains("skipped")), "a move no drop began did not glide on a layer shown 600 ms after its open, {seen:?} {said:?}");
         assert!(took >= Duration::from_millis(550), "the glide began before its layer showed, {took:?}");
     }
