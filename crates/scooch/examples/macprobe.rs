@@ -1613,6 +1613,7 @@ mod probe {
         probe.section("5 Move to new wallpaper", moves);
         probe.section("5b Scenery", scenery_check);
         probe.section("5c Glide", glide_check);
+        probe.section("5l New and gone icons", appear_check);
         probe.section("5g Many slides", slides_check);
         probe.section("5h Slides with no capture", plain_slides_check);
         probe.section("5d Drags after a start", cold_drags_check);
@@ -1621,7 +1622,6 @@ mod probe {
         probe.section("5i One light process", slim_check);
         probe.section("5j The owner's layout on Sequoia Sunrise", owner_check);
         probe.section("5k Glides that meet", meeting_check);
-        probe.section("5l New and gone icons", appear_check);
         probe.section("5m Every way icons move", paths_check);
         probe.section("6 Idle", idle);
         probe.section("7 Off", off);
@@ -6129,7 +6129,7 @@ mod probe {
         format!("{} captures, steady {}, {} between 0.1 and 0.9, largest step {largest}, the step furthest past what is allowed {over}, the two stills differ there by {:.1} of 255, progress {:?}", rise.values.len(), rise.steady, rise.between, rise.apart, rise.values.iter().map(|value| (value * 100.0).round() / 100.0).collect::<Vec<f32>>())
     }
 
-    fn glide_setup(p: &mut Probe, what: &str) -> Result<Option<(Screen, u32)>> {
+    fn glide_ground(p: &mut Probe, what: &str) -> Result<Option<(Screen, u32)>> {
         let marker = MainThreadMarker::new().context("the probe is not on the main thread")?;
         accessory(marker);
         let screen = main_screen(p)?;
@@ -6146,13 +6146,43 @@ mod probe {
         if state(p)["glide"] != serde_json::json!(true) {
             let _ = p.scooch(&["glide"], LIMIT);
         }
+        Ok(Some((screen, display)))
+    }
+
+    fn glide_parked(p: &mut Probe, what: &str) -> bool {
         poke(p);
         quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
-        if wait_parked(p, 0, Duration::from_secs(60)).is_none() {
+        let parked = wait_parked(p, 0, Duration::from_secs(60)).is_some();
+        if !parked {
             p.fail(format!("the helper never parked within 60 s, so {what} were not watched, which is the footing failing and not a pass"));
-            return Ok(None);
         }
-        Ok(Some((screen, display)))
+        parked
+    }
+
+    fn glide_setup(p: &mut Probe, what: &str) -> Result<Option<(Screen, u32)>> {
+        let Some(found) = glide_ground(p, what)? else { return Ok(None) };
+        Ok(glide_parked(p, what).then_some(found))
+    }
+
+    const HELPER_REST: f64 = 35.0;
+
+    fn log_age(p: &Probe) -> f64 {
+        daemon_log(p).lines().rev().find_map(stamp_of).map_or(f64::MAX, |at| epoch() - at)
+    }
+
+    fn helper_rested(p: &mut Probe, what: &str, stray: bool) -> Option<f64> {
+        let seen_on = daemon_log(p).lines().rev().find(|line| line.contains(" glide reduce motion ")).is_some_and(|line| line.trim_end().ends_with(" on"));
+        if (stray || seen_on || wait_parked(p, 0, Duration::from_millis(300)).is_none()) && !glide_parked(p, what) {
+            return None;
+        }
+        let started = Instant::now();
+        let mut rested = log_age(p);
+        while rested < HELPER_REST && !PAST.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_secs_f64((HELPER_REST - rested).clamp(0.0, HELPER_REST) + 0.2));
+            rested = log_age(p);
+        }
+        p.line(format!("- the daemon's log has been silent for {rested:.0} s, so the helper has had no command for at least {HELPER_REST:.0} s, of which {} ms were waited for here", started.elapsed().as_millis()));
+        Some(rested)
     }
 
     #[derive(Clone, Copy)]
@@ -6330,13 +6360,15 @@ mod probe {
     }
 
     fn appear_check(p: &mut Probe) -> Result<()> {
-        let Some((screen, display)) = glide_setup(p, "the new and gone icons")? else { return Ok(()) };
         let name = "scooch-probe-new.txt";
         let path = p.desktop.join(name);
-        let _ = fs::remove_file(&path);
-        poke(p);
-        quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
+        let stray = fs::remove_file(&path).is_ok();
+        let Some((screen, display)) = glide_ground(p, "the new and gone icons")? else { return Ok(()) };
+        let Some(rested) = helper_rested(p, "the new and gone icons", stray) else { return Ok(()) };
         let mut faults = Vec::new();
+        if rested < HELPER_REST {
+            faults.push(format!("the new file came only {rested:.0} s after the daemon's last line, so the move was not judged with the helper rested, which is the footing failing and not a pass"));
+        }
         for (label, adding) in [("a new file on the desktop", true), ("the same file deleted", false)] {
             let rect_before = icon_rect(name);
             let file = path.clone();
@@ -6358,6 +6390,11 @@ mod probe {
             let said = move_line(&dragged.log);
             let glided = said.as_deref().is_some_and(|line| line.contains(" glide slid"));
             p.line(format!("- {label}: wakes {wakes:?}, the icon at {rect:?}, first moving frame {:?} ms after the file changed by the daemon's line, the daemon said {:?}", said.as_deref().and_then(|line| number_after(line, ", first moving frame ")), said.as_deref().map(|line| line.chars().take(160).collect::<String>())));
+            if adding {
+                let line = said.as_deref().unwrap_or_default();
+                let after = |key: &str| line.split(key).nth(1).map(|rest| rest.split(", ").next().unwrap_or(rest).to_string());
+                p.line(format!("  - with the helper rested, from the wake canvas {:?} ms, tables {:?} ms, opened {:?} ms, shown {:?} ms, glide sent {:?} ms, helper laps from the open {:?}, {:?}", number_after(line, ", canvas "), number_after(line, ", tables "), number_after(line, ", opened "), number_after(line, ", shown "), number_after(line, ", glide sent "), after(LAPS_KEY), line.split(", waited ").nth(1).map(|rest| format!("waited {}", rest.split(", ").next().unwrap_or(rest)))));
+            }
             let evidence = if adding { "appear" } else { "vanish" };
             let judged = judge_glide(p, &dragged, &screen, label, Some(evidence), false);
             let banks = rect.as_ref().and_then(|rect| grown(p, &screen, &dragged, rect));
