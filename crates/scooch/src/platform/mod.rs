@@ -141,6 +141,9 @@ pub trait Desktop: Send + Sync {
     fn drops(&self) -> u64 {
         0
     }
+    fn drop_free(&self, _span: Duration) -> bool {
+        false
+    }
     fn files(&self) -> u64 {
         0
     }

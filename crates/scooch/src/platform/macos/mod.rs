@@ -255,6 +255,10 @@ impl Desktop for Mac {
         watch::DROPS.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    fn drop_free(&self, span: Duration) -> bool {
+        watch::last_drop().is_none_or(|at| at.elapsed() >= span)
+    }
+
     fn files(&self) -> u64 {
         watch::FILES.load(std::sync::atomic::Ordering::SeqCst)
     }
