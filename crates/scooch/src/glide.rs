@@ -19,6 +19,8 @@ const FORGOTTEN: Duration = Duration::from_secs(crate::live::helper::IDLE_EXIT.a
 pub const CHECK: Duration = Duration::from_millis(50);
 pub const PATIENCE: Duration = Duration::from_millis(150);
 pub const SHOWN_AFTER_WAKE: Duration = Duration::from_millis(450);
+pub const UNHURRIED: Duration = Duration::from_millis(1000);
+pub const DROP_SPAN: Duration = Duration::from_secs(1);
 pub const BARE: u32 = 2;
 pub const WAKE_EVERY: Duration = Duration::from_secs(10);
 pub const PRIME_LIFE: Duration = Duration::from_secs(5);
@@ -586,7 +588,10 @@ pub fn under(screens: &[Screen], (x, y): (f32, f32)) -> Option<&Screen> {
     screens.iter().find(|screen| x >= screen.frame.x && x < screen.frame.x + screen.frame.w && y >= screen.frame.y && y < screen.frame.y + screen.frame.h)
 }
 
-pub fn hold_until(started: Instant, woke: Option<Instant>) -> Instant {
+pub fn hold_until(started: Instant, woke: Option<Instant>, unhurried: bool) -> Instant {
+    if unhurried {
+        return started + UNHURRIED;
+    }
     woke.map_or(started + PATIENCE, |woke| (started + PATIENCE).max(woke + SHOWN_AFTER_WAKE))
 }
 
@@ -681,6 +686,7 @@ pub struct Glider {
     thrown: u32,
     last_wake_prime: Option<Instant>,
     woke: Option<Instant>,
+    unhurried: bool,
     nudge: Option<Nudge>,
     pub said: Vec<String>,
 }
@@ -741,6 +747,7 @@ impl Glider {
             thrown: 0,
             last_wake_prime: None,
             woke: None,
+            unhurried: false,
             nudge: None,
             said: Vec::new(),
         }
@@ -798,8 +805,9 @@ impl Glider {
         self.primes.clear();
     }
 
-    pub fn woke(&mut self, at: Instant) {
+    pub fn woke(&mut self, at: Instant, unhurried: bool) {
         self.woke = Some(at);
+        self.unhurried = unhurried;
     }
 
     fn scales_for(&self, size: [u32; 2]) -> BTreeMap<String, f32> {
@@ -1146,7 +1154,7 @@ impl Glider {
     }
 
     fn decide(&mut self, plan: &Plan, id: u32, started: Instant, trail: &mut Move) -> Result<()> {
-        let deadline = hold_until(started, self.woke);
+        let deadline = hold_until(started, self.woke, self.unhurried);
         trail.allowed = Some(deadline.saturating_duration_since(started));
         self.send_warm(plan.picture, plan.size, plan.canvas, plan.key)?;
         let link = self.link.as_mut().ok_or_else(|| anyhow!("the helper is not running"))?;
@@ -1203,7 +1211,7 @@ impl Glider {
         }
         let started = Instant::now();
         let id = self.fresh_id();
-        let deadline = hold_until(started, self.woke);
+        let deadline = hold_until(started, self.woke, self.unhurried);
         trail.allowed = Some(deadline.saturating_duration_since(started));
         let result = (|| -> Result<Instant> {
             let link = self.link.as_mut().ok_or_else(|| anyhow!("the helper is not running"))?;
@@ -1516,9 +1524,17 @@ pub mod tests {
     #[test]
     fn the_deadline_is_150_ms_after_the_tables_or_450_ms_after_the_wake_whichever_is_later() {
         let woke = Instant::now();
-        assert_eq!(hold_until(after(woke, 200), Some(woke)), after(woke, 450));
-        assert_eq!(hold_until(after(woke, 400), Some(woke)), after(woke, 550));
-        assert_eq!(hold_until(after(woke, 200), None), after(woke, 350));
+        assert_eq!(hold_until(after(woke, 200), Some(woke), false), after(woke, 450));
+        assert_eq!(hold_until(after(woke, 400), Some(woke), false), after(woke, 550));
+        assert_eq!(hold_until(after(woke, 200), None, false), after(woke, 350));
+    }
+
+    #[test]
+    fn a_move_no_drop_began_has_1000_ms_after_the_tables_whenever_the_wake_came() {
+        let woke = Instant::now();
+        assert_eq!(hold_until(after(woke, 200), Some(woke), true), after(woke, 1200));
+        assert_eq!(hold_until(after(woke, 700), Some(woke), true), after(woke, 1700));
+        assert_eq!(hold_until(after(woke, 200), None, true), after(woke, 1200));
     }
 
     fn lone_screen() -> Screen {

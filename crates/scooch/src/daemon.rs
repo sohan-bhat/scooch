@@ -708,8 +708,9 @@ impl Daemon {
         let now = Instant::now();
         let dropped = self.desktop.dropped_at();
         let woke = dropped.filter(|at| *at <= now && now.duration_since(*at) < LIMIT).unwrap_or(now);
+        let unhurried = dropped.is_none() && self.desktop.drop_free(crate::glide::DROP_SPAN);
         *self.woke.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(woke);
-        self.glider.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).woke(woke);
+        self.glider.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).woke(woke, unhurried);
         dropped.is_some()
     }
 
@@ -2427,6 +2428,7 @@ pub mod tests {
         pub live: Mutex<bool>,
         pub reduce: Mutex<bool>,
         pub drop_seen: Mutex<bool>,
+        pub drop_free: Mutex<bool>,
         pub at_once: Mutex<bool>,
         pub pointer: Mutex<Option<(f32, f32)>>,
         pub button: Mutex<bool>,
@@ -2455,7 +2457,7 @@ pub mod tests {
     impl Fake {
         pub fn new(screens: Vec<Screen>, picture: &Path) -> Arc<Self> {
             let shown = screens.iter().map(|screen| (screen.id.clone(), picture.to_path_buf())).collect();
-            Arc::new(Self { screens: Mutex::new(screens), known: Mutex::new(None), blind: Mutex::new(false), unloads: AtomicUsize::new(0), icons: Mutex::new(Vec::new()), shown: Mutex::new(shown), sets: AtomicUsize::new(0), decodes: AtomicUsize::new(0), snapshots: AtomicUsize::new(0), hook: Mutex::new(None), moving: Mutex::new(None), after_read: Mutex::new(None), lost: Mutex::new(Vec::new()), gallery: Mutex::new(Vec::new()), broken: Mutex::new(None), mid_render: Mutex::new(None), on_set: Mutex::new(None), refuse: Mutex::new(Vec::new()), unknowable: Mutex::new(false), crash_after_set: Mutex::new(false), lag: Mutex::new(0), stale: Mutex::new(HashMap::new()), watched: Mutex::new(None), live: Mutex::new(false), reduce: Mutex::new(false), drop_seen: Mutex::new(false), at_once: Mutex::new(false), pointer: Mutex::new(None), button: Mutex::new(false), covered: Mutex::new(false), bad_profile: Mutex::new(false), slow_profile: Mutex::new(Duration::ZERO), saves: Mutex::new(Vec::new()), predicted: Mutex::new(None), leaves: AtomicUsize::new(0), installs: AtomicUsize::new(0), detached: Mutex::new(Vec::new()), offered: Mutex::new(None), hold: Mutex::new(None), events: Arc::new(Mutex::new(Vec::new())), silent: Mutex::new(0), reloads: Mutex::new(false), writes: AtomicUsize::new(0), on_read: Mutex::new(std::collections::VecDeque::new()), silent_set: Mutex::new(0), drops: std::sync::atomic::AtomicU64::new(0), files: std::sync::atomic::AtomicU64::new(0) })
+            Arc::new(Self { screens: Mutex::new(screens), known: Mutex::new(None), blind: Mutex::new(false), unloads: AtomicUsize::new(0), icons: Mutex::new(Vec::new()), shown: Mutex::new(shown), sets: AtomicUsize::new(0), decodes: AtomicUsize::new(0), snapshots: AtomicUsize::new(0), hook: Mutex::new(None), moving: Mutex::new(None), after_read: Mutex::new(None), lost: Mutex::new(Vec::new()), gallery: Mutex::new(Vec::new()), broken: Mutex::new(None), mid_render: Mutex::new(None), on_set: Mutex::new(None), refuse: Mutex::new(Vec::new()), unknowable: Mutex::new(false), crash_after_set: Mutex::new(false), lag: Mutex::new(0), stale: Mutex::new(HashMap::new()), watched: Mutex::new(None), live: Mutex::new(false), reduce: Mutex::new(false), drop_seen: Mutex::new(false), drop_free: Mutex::new(false), at_once: Mutex::new(false), pointer: Mutex::new(None), button: Mutex::new(false), covered: Mutex::new(false), bad_profile: Mutex::new(false), slow_profile: Mutex::new(Duration::ZERO), saves: Mutex::new(Vec::new()), predicted: Mutex::new(None), leaves: AtomicUsize::new(0), installs: AtomicUsize::new(0), detached: Mutex::new(Vec::new()), offered: Mutex::new(None), hold: Mutex::new(None), events: Arc::new(Mutex::new(Vec::new())), silent: Mutex::new(0), reloads: Mutex::new(false), writes: AtomicUsize::new(0), on_read: Mutex::new(std::collections::VecDeque::new()), silent_set: Mutex::new(0), drops: std::sync::atomic::AtomicU64::new(0), files: std::sync::atomic::AtomicU64::new(0) })
         }
 
         pub fn connect(&self, screens: Vec<Screen>) {
@@ -2640,6 +2642,10 @@ pub mod tests {
 
         fn drops(&self) -> u64 {
             self.drops.load(Ordering::SeqCst)
+        }
+
+        fn drop_free(&self, _span: Duration) -> bool {
+            *self.drop_free.lock().unwrap()
         }
 
         fn files(&self) -> u64 {
@@ -4570,13 +4576,43 @@ pub mod tests {
         fake.events.lock().unwrap().clear();
         let woke = Instant::now();
         *daemon.woke.lock().unwrap() = Some(woke);
-        daemon.glider.lock().unwrap().woke(woke);
+        daemon.glider.lock().unwrap().woke(woke, false);
         fake.place(vec![moved_subject()]);
         assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
         let events = events(&fake);
         let (tables, drawing, shown, glide, set) = (at(&events, "tables main"), at(&events, "drawing main"), at(&events, "shown "), at(&events, "glide "), at(&events, "set "));
         assert!(tables < drawing && drawing < shown && shown < glide && glide < set, "{events:?}");
         assert_eq!(events.iter().filter(|event| event.starts_with("drawing ")).count(), 1, "{events:?}");
+    }
+
+    #[test]
+    fn a_move_no_drop_began_waits_a_second_for_its_layer_and_a_move_after_a_drop_keeps_its_budget() {
+        let (daemon, fake, script, _) = marked_rig("glide-unhurried");
+        fake.place(vec![subject()]);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        let step = |after_drop: bool, spot: Rect| {
+            fake.events.lock().unwrap().clear();
+            daemon.glider.lock().unwrap().said.clear();
+            *fake.drop_free.lock().unwrap() = !after_drop;
+            *fake.drop_seen.lock().unwrap() = after_drop;
+            assert_eq!(daemon.woken(), after_drop);
+            fake.place(vec![spot]);
+            let started = Instant::now();
+            assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+            (started.elapsed(), events(&fake), daemon.glider.lock().unwrap().said.clone())
+        };
+        let glided = |seen: &[String]| seen.iter().any(|event| event.starts_with("glide "));
+        script.lock().unwrap().shown_after = Duration::from_millis(600);
+        let (took, seen, said) = step(true, moved_subject());
+        assert!(!glided(&seen) && said.iter().any(|line| line.contains("skipped, helper budget") && !line.contains("within 1000 ms")), "a move after a drop did not keep its budget for a layer shown 600 ms after its open, took {took:?}, {seen:?} {said:?}");
+        script.lock().unwrap().shown_after = Duration::from_secs(5);
+        let (took, seen, said) = step(false, subject());
+        assert!(!glided(&seen) && said.iter().any(|line| line.contains("skipped, helper budget") && line.contains("within 1000 ms")), "a layer that never showed did not end in the plain swap as helper budget, {seen:?} {said:?}");
+        assert!(took >= Duration::from_millis(950) && took < Duration::from_millis(2500), "a layer that never showed held the plain swap for {took:?}, wanted 1000 ms");
+        script.lock().unwrap().shown_after = Duration::from_millis(600);
+        let (took, seen, said) = step(false, moved_subject());
+        assert!(glided(&seen) && !said.iter().any(|line| line.contains("skipped")), "a move no drop began did not glide on a layer shown 600 ms after its open, {seen:?} {said:?}");
+        assert!(took >= Duration::from_millis(550), "the glide began before its layer showed, {took:?}");
     }
 
     #[test]
