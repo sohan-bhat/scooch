@@ -196,6 +196,97 @@ fn single_moves_change_only_what_the_session_redraws() {
 }
 
 #[test]
+fn a_draft_still_drawn_beside_the_session_is_the_same_still_and_is_dropped_after_a_newer_scene() {
+    let (w, h) = (960, 600);
+    let mut drafted = 0;
+    for options in [Options { scenery: Scenery::Auto, ..Options::default() }, Options { scenery: Scenery::Off, pads: 1.0, ..Options::default() }] {
+        for photo in photos() {
+            for layout in ["mac", "cluster"] {
+                let icons = layouts::layout(layout, &photo.analysis, w, h);
+                let first = Scene { width: w, height: h, icons: icons.clone() };
+                let placement = scooch_core::solve(&photo.analysis, &first, &options, None);
+                let step = |scene: &Scene, k: usize| {
+                    let mut moved = scene.icons.clone();
+                    let r = &mut moved[k];
+                    r.x = if r.x + 2.0 * r.w < w as f32 { r.x + r.w } else { r.x - r.w };
+                    Scene { icons: moved, ..scene.clone() }
+                };
+                let (second, third) = (step(&first, 0), step(&step(&first, 0), icons.len() / 2));
+                let want = |scene: &Scene| scooch_core::still(&photo.image, &photo.analysis, &placement, scene, &options);
+                let mut session = Session::new();
+                let (bundle, cold) = session.still_begin(&photo.image, &photo.analysis, &placement, &first, &options);
+                assert!(*bundle == want(&first).0, "{layout}: the bundle of a first draft differs");
+                let Err(draft) = cold else { panic!("{layout}: a session with no still gave a finished still") };
+                let shown = session.still_end(draft.draw(&photo.analysis));
+                assert!(shown.as_raw() == want(&first).1.as_raw(), "{layout}: the first drafted still differs from a fresh still");
+                let Ok(held) = session.still_begin(&photo.image, &photo.analysis, &placement, &first, &options).1 else { panic!("{layout}: the session did not keep the drafted still") };
+                assert!(Arc::ptr_eq(&held, &shown), "{layout}: the kept still is another image");
+                let (bundle, next) = session.still_begin(&photo.image, &photo.analysis, &placement, &second, &options);
+                assert!(*bundle == want(&second).0, "{layout}: the bundle of the second draft differs");
+                let Err(overtaken) = next else { panic!("{layout}: a moved icon left nothing to draw") };
+                let tables = session.tables_shared(&photo.image, &photo.analysis, &placement, &third, &options);
+                assert!(*tables == want(&third).0, "{layout}: tables made while a draft is out differ");
+                let late = session.still_end(overtaken.draw(&photo.analysis));
+                assert!(late.as_raw() == want(&second).1.as_raw(), "{layout}: the overtaken draft is not the still of its own scene");
+                let (bundle, last) = session.still_begin(&photo.image, &photo.analysis, &placement, &third, &options);
+                assert!(*bundle == want(&third).0, "{layout}: the bundle after an overtaken draft differs");
+                let last = match last {
+                    Ok(still) => still,
+                    Err(draft) => {
+                        drafted += 1;
+                        session.still_end(draft.draw(&photo.analysis))
+                    }
+                };
+                assert!(last.as_raw() == want(&third).1.as_raw(), "{layout}: the still after an overtaken draft differs from a fresh still");
+                let again = session.still_shared(&photo.image, &photo.analysis, &placement, &third, &options).1;
+                assert!(Arc::ptr_eq(&again, &last), "{layout}: the session did not keep the last drafted still");
+            }
+        }
+    }
+    assert!(drafted > 0, "no round drew a draft after an overtaken one");
+}
+
+fn kept_cells(session: &Session, (w, h): (u32, u32)) -> usize {
+    (0..h).step_by(8).flat_map(|y| (0..w).step_by(8).map(move |x| (x, y))).filter(|(x, y)| !session.redrawn(*x, *y)).count()
+}
+
+#[test]
+fn a_still_after_tables_calls_patches_the_still_the_session_holds() {
+    let (w, h) = (960, 600);
+    let options = Options { scenery: Scenery::Auto, ..Options::default() };
+    let mut patched = 0;
+    for photo in photos() {
+        for layout in ["mac", "scattered", "cluster"] {
+            let icons = layouts::layout(layout, &photo.analysis, w, h);
+            let scene = Scene { width: w, height: h, icons: icons.clone() };
+            let placement = scooch_core::solve(&photo.analysis, &scene, &options, None);
+            let (mut session, mut stepwise) = (Session::new(), Session::new());
+            session.still(&photo.image, &photo.analysis, &placement, &scene, &options);
+            stepwise.still(&photo.image, &photo.analysis, &placement, &scene, &options);
+            let (mut moved, mut last) = (icons.clone(), scene.clone());
+            for k in [0, icons.len() / 2, 0] {
+                let r = &mut moved[k];
+                r.x = if r.x + 2.0 * r.w < w as f32 { r.x + r.w } else { r.x - r.w };
+                last = Scene { icons: moved.clone(), ..scene.clone() };
+                let tables = session.tables_shared(&photo.image, &photo.analysis, &placement, &last, &options);
+                assert!(*tables == scooch_core::still(&photo.image, &photo.analysis, &placement, &last, &options).0, "{layout} icon {k}: tables differ");
+                stepwise.still(&photo.image, &photo.analysis, &placement, &last, &options);
+            }
+            let (bundle, shown) = session.still_shared(&photo.image, &photo.analysis, &placement, &last, &options);
+            let (want_bundle, want) = scooch_core::still(&photo.image, &photo.analysis, &placement, &last, &options);
+            assert!(shown.as_raw() == want.as_raw(), "{layout}: the still after three tables calls differs from a fresh still");
+            assert!(*bundle == want_bundle, "{layout}: the bundle after three tables calls differs");
+            let (kept, stepped) = (kept_cells(&session, (w, h)), kept_cells(&stepwise, (w, h)));
+            assert!(kept > 0 || stepped == 0, "{layout}: the whole still was drawn again after tables calls, a still at each step keeps {stepped} samples");
+            patched += usize::from(kept > 0);
+            let again = session.still_shared(&photo.image, &photo.analysis, &placement, &last, &options).1;
+            assert!(Arc::ptr_eq(&again, &shown), "{layout}: a second still with nothing changed is another image");
+        }
+    }
+    assert!(patched > 0, "no case kept any part of the held still");
+}
+
+#[test]
 fn a_session_at_2880_holds_under_eighty_megabytes() {
     let path = &layouts::photos()[0];
     let image = scooch_core::open(path).expect("photo");

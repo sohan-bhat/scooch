@@ -58,7 +58,7 @@ mod warp;
 
 pub use bundle::{Bundle, Constants, RAMP};
 pub use pack::{fingerprint, half_bits, Canvas, TablesError, TABLES_VERSION};
-pub use session::{Map, Session};
+pub use session::{Draft, Drawn, Map, Session};
 #[doc(hidden)]
 pub use puffs::SITES_MOST;
 pub use image::{GrayImage, RgbImage, RgbaImage};
@@ -147,6 +147,18 @@ pub struct Placement {
     pub crop: [f32; 4],
     #[serde(default)]
     pub shift: [f32; 2],
+}
+
+/// The number of threads in the pool `inside` runs work on.
+pub const WORKERS: usize = 3;
+
+/// Runs `work` on a pool of `WORKERS` threads that is built at the first call and sleeps between calls. Every parallel loop `work` reaches runs on that pool. Where no thread can start, `work` runs on the calling thread.
+pub fn inside<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    match POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(WORKERS).thread_name(|index| format!("scooch-work-{index}")).build().ok()) {
+        Some(pool) => pool.install(work),
+        None => work(),
+    }
 }
 
 pub fn analyze(image: &RgbImage) -> Analysis {
