@@ -1394,6 +1394,8 @@ mod probe {
             "5k Glides that meet" => 120_000,
             "5l New and gone icons" => 90_000,
             "5m Every way icons move" => 180_000,
+            "5n A drop during the still of the move before" => 90_000,
+            "5o A listing that changes again after the drop" => 90_000,
             "6 Idle" => 71_080,
             "7 Off" => 2_687,
             "8 Second cycle" => 277_539,
@@ -1623,6 +1625,8 @@ mod probe {
         probe.section("5j The owner's layout on Sequoia Sunrise", owner_check);
         probe.section("5k Glides that meet", meeting_check);
         probe.section("5m Every way icons move", paths_check);
+        probe.section("5n A drop during the still of the move before", still_drop_check);
+        probe.section("5o A listing that changes again after the drop", later_listing_check);
         probe.section("6 Idle", idle);
         probe.section("7 Off", off);
         probe.section("8 Second cycle", second_cycle);
@@ -4881,6 +4885,10 @@ mod probe {
     }
 
     fn restart_daemon_with(p: &mut Probe, slow: bool, lag: Option<u64>) -> Result<bool> {
+        restart_daemon_still(p, slow, lag, None)
+    }
+
+    fn restart_daemon_still(p: &mut Probe, slow: bool, lag: Option<u64>, still: Option<u64>) -> Result<bool> {
         let Some(mut child) = p.stand.take() else { return Ok(false) };
         let _ = child.kill();
         let _ = child.wait();
@@ -4898,6 +4906,10 @@ mod probe {
         match lag {
             Some(ms) => command.env(scooch::live::READ_LAG, ms.to_string()),
             None => command.env_remove(scooch::live::READ_LAG),
+        };
+        match still {
+            Some(ms) => command.env(scooch::live::STILL_LAG, ms.to_string()),
+            None => command.env_remove(scooch::live::STILL_LAG),
         };
         p.stand = Some(command.spawn()?);
         let home = p.home.clone();
@@ -6331,6 +6343,236 @@ mod probe {
         put_motion_back(p);
         if handed * 3 < MEET_DELAYS.len() * 2 {
             p.fail(format!("the second drag glided on from the frame on screen in only {handed} of {} rounds", MEET_DELAYS.len()));
+        }
+        for fault in faults {
+            p.fail(fault);
+        }
+        Ok(())
+    }
+
+    const STILL_LAG_MS: u64 = 2000;
+    const CHAINED_ROUNDS: usize = 2;
+    const SECOND_GLIDE_LIMIT_MS: f64 = 1000.0;
+    const LATER_AFTER_MS: u64 = 600;
+    const LATE_LOOK_MS: f64 = 400.0;
+    const LATER_GLIDE_LIMIT_MS: f64 = 500.0;
+    const LOOKS_END_MS: f64 = 3300.0;
+    const LATER_ROUNDS: usize = 3;
+    const LATER_FOOTING_MS: f64 = 2400.0;
+
+    fn moves_done(p: &Probe, since: f64, expected: usize, limit: Duration) -> Vec<String> {
+        let started = Instant::now();
+        let mut last = (0usize, Instant::now());
+        while started.elapsed() < limit {
+            std::thread::sleep(Duration::from_millis(100));
+            let log = lines_since(p, since);
+            if log.len() != last.0 {
+                last = (log.len(), Instant::now());
+            }
+            let open = log.iter().rposition(|line| line.contains(" glide open ") && line.contains("shown and gliding"));
+            let closed = log.iter().rposition(|line| line.contains(" glide closed "));
+            if move_count(&log) >= expected && closed >= open && last.1.elapsed() > Duration::from_millis(700) {
+                break;
+            }
+        }
+        lines_since(p, since)
+    }
+
+    fn glides_in(log: &[String]) -> Vec<f64> {
+        log.iter().filter(|line| line.contains("shown and gliding")).filter_map(|line| stamp_of(line)).collect()
+    }
+
+    fn sets_in(log: &[String]) -> Vec<f64> {
+        log.iter().filter(|line| line.split_whitespace().nth(1) == Some("set")).filter_map(|line| stamp_of(line)).collect()
+    }
+
+    fn ticks_in(log: &[String]) -> Vec<String> {
+        log.iter().filter(|line| line.split_whitespace().nth(1) == Some("tick")).map(|line| line.split('[').nth(1).and_then(|rest| rest.split(']').next()).unwrap_or_default().to_string()).collect()
+    }
+
+    fn looks_in(log: &[String]) -> Vec<(f64, bool)> {
+        log.iter().filter(|line| line.contains(" quick look after ")).filter_map(|line| Some((stamp_of(line)?, line.trim_end().ends_with("moved true")))).collect()
+    }
+
+    fn drawn_again_at_a_poke(p: &mut Probe) -> Vec<String> {
+        let since = epoch();
+        poke(p);
+        quiet_log(p, Duration::from_millis(1200), Duration::from_secs(12));
+        let log = lines_since(p, since);
+        let mut found: Vec<String> = log.iter().filter(|line| line.split_whitespace().nth(1) == Some("set") || (line.split_whitespace().nth(1) == Some("tick") && !line.contains("Unchanged"))).map(|line| line.chars().take(160).collect()).collect();
+        if !log.iter().any(|line| line.split_whitespace().nth(1) == Some("tick")) {
+            found.push("no tick followed the poke".to_string());
+        }
+        found
+    }
+
+    fn since_ms(times: &[f64], origin: f64) -> Vec<f64> {
+        times.iter().map(|at| ((at - origin) * 1000.0).round()).collect()
+    }
+
+    fn chained_start(p: &mut Probe, names: (&str, &str), places: ((f32, f32), (f32, f32))) -> ((f32, f32), (f32, f32)) {
+        let lines = daemon_log(p).lines().count();
+        let _ = place(p, names.0, places.0);
+        let _ = place(p, names.1, places.1);
+        poke(p);
+        landed(p, lines);
+        quiet_log(p, Duration::from_millis(1000), Duration::from_secs(12));
+        (position(p, names.0).unwrap_or(places.0), position(p, names.1).unwrap_or(places.1))
+    }
+
+    fn chained_ground(p: &mut Probe, screen: &Screen) -> Vec<Option<(f32, f32)>> {
+        let kept: Vec<Option<(f32, f32)>> = PROBES.iter().map(|(name, _)| position(p, name)).collect();
+        for ((name, _), share) in PROBES.iter().skip(2).zip([0.14f32, 0.88]) {
+            let _ = place(p, name, (screen.frame.x + screen.frame.w * 0.5, screen.frame.y + screen.frame.h * share));
+        }
+        kept
+    }
+
+    fn chained_end(p: &mut Probe, kept: Vec<Option<(f32, f32)>>) {
+        for ((name, _), at) in PROBES.iter().zip(kept) {
+            if let Some(at) = at {
+                let _ = place(p, name, at);
+            }
+        }
+        poke(p);
+        quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
+    }
+
+    fn still_drops(p: &mut Probe, screen: &Screen) {
+        let (first, second) = (PROBES[0].0, PROBES[1].0);
+        let at = |x: f32, y: f32| (screen.frame.x + screen.frame.w * x, screen.frame.y + screen.frame.h * y);
+        let lanes = [(at(0.18, 0.3), at(0.18, 0.72)), (at(0.78, 0.3), at(0.78, 0.72))];
+        let kept = chained_ground(p, screen);
+        let (mut faults, mut sent, mut frames) = (Vec::new(), Vec::new(), Vec::new());
+        p.line(format!("- the daemon runs with the still of every move held back by {STILL_LAG_MS} ms, {CHAINED_ROUNDS} rounds, each a mouse drag of one icon and right after that drop a quick mouse drag of a second icon, so the second drop comes while the still of the first move is drawn"));
+        for round in 0..CHAINED_ROUNDS {
+            let back = round % 2 == 1;
+            let lane = |index: usize| if back { (lanes[index].1, lanes[index].0) } else { lanes[index] };
+            let ((a_from, a_to), (b_from, b_to)) = (lane(0), lane(1));
+            let (a_from, b_from) = chained_start(p, (first, second), (a_from, b_from));
+            let since = epoch();
+            drag(a_from, a_to);
+            let first_drop = epoch();
+            quick_drag(b_from, b_to);
+            let second_drop = epoch();
+            let log = moves_done(p, since, 2, Duration::from_secs(16));
+            let (glides, sets) = (glides_in(&log), sets_in(&log));
+            let on = log.iter().find(|line| line.contains(&format!(" glide slid, {}", scooch::live::ON_SCREEN)));
+            let frame = on.and_then(|line| number_after(line, ", first moving frame "));
+            let lag = glides.get(1).map(|glide| ((glide - second_drop) * 1000.0).round());
+            let before_set = glides.get(1).is_some_and(|glide| sets.first().is_none_or(|set| glide < set));
+            let skipped: Vec<String> = log.iter().filter(|line| line.contains(" glide skipped, ") && line.contains(" times from the ")).map(|line| line.chars().take(160).collect()).collect();
+            p.line(format!("- round {}: the second drop came {:.0} ms after the first, glides were sent {:?} ms and the wallpaper was set {:?} ms after the first drop, the glide of the second move went out {lag:?} ms after its drop, its first moving frame came {frame:?} ms after its drop, ticks {:?}", round + 1, (second_drop - first_drop) * 1000.0, since_ms(&glides, first_drop), since_ms(&sets, first_drop), ticks_in(&log)));
+            sent.extend(lag);
+            frames.extend(frame);
+            if glides.len() < 2 || on.is_none() {
+                faults.push(format!("round {} the second drop did not glide on from the frame on screen, glides sent {}, skipped {skipped:?}", round + 1, glides.len()));
+                continue;
+            }
+            if !before_set {
+                faults.push(format!("round {} the glide of the second drop waited for the still of the first move, it went out {:?} ms after the first drop and the first move was set at {:?} ms", round + 1, since_ms(&glides[1..2], first_drop), since_ms(&sets[..1], first_drop)));
+            }
+            if lag.is_none_or(|lag| lag > SECOND_GLIDE_LIMIT_MS) {
+                faults.push(format!("round {} the glide of the second drop went out {lag:?} ms after that drop, more than {SECOND_GLIDE_LIMIT_MS} ms", round + 1));
+            }
+            if sets.is_empty() || !skipped.is_empty() {
+                faults.push(format!("round {} ended with {} wallpaper sets and these skipped moves {skipped:?}", round + 1, sets.len()));
+            }
+            let again = drawn_again_at_a_poke(p);
+            if !again.is_empty() {
+                faults.push(format!("round {} the wallpaper was not the picture for the final places, a poke after the two moves gave {again:?}", round + 1));
+            }
+        }
+        sent.sort_by(f64::total_cmp);
+        frames.sort_by(f64::total_cmp);
+        p.line(format!("- drops during the still of the move before: the glide of the second move went out {sent:?} ms after its drop, its first moving frame came {frames:?} ms after its drop"));
+        chained_end(p, kept);
+        for fault in faults {
+            p.fail(fault);
+        }
+    }
+
+    fn still_drop_check(p: &mut Probe) -> Result<()> {
+        let Some((screen, _)) = glide_ground(p, "the drops during the still of the move before")? else { return Ok(()) };
+        let since = daemon_log(p).lines().count();
+        if !restart_daemon_still(p, false, None, Some(STILL_LAG_MS))? {
+            p.line("- the daemon here is the login item, so the still could not be held back and the drops during the still were skipped".to_string());
+            put_motion_back(p);
+            return Ok(());
+        }
+        if wait_parked(p, since, Duration::from_secs(60)).is_some() {
+            quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
+            still_drops(p, &screen);
+        } else {
+            p.fail("the helper never parked within 60 s of the restart that holds the still back, so the drops during the still were not judged, which is the footing failing and not a pass");
+        }
+        let since = daemon_log(p).lines().count();
+        restart_daemon(p, false)?;
+        let _ = wait_parked(p, since, Duration::from_secs(60));
+        quiet_log(p, Duration::from_millis(1500), Duration::from_secs(15));
+        put_motion_back(p);
+        Ok(())
+    }
+
+    fn later_listing_check(p: &mut Probe) -> Result<()> {
+        let Some((screen, _)) = glide_setup(p, "the listing that changes again after the drop")? else { return Ok(()) };
+        let (first, second) = (PROBES[0].0, PROBES[1].0);
+        let at = |x: f32, y: f32| (screen.frame.x + screen.frame.w * x, screen.frame.y + screen.frame.h * y);
+        let lanes = [(at(0.18, 0.3), at(0.18, 0.72)), (at(0.78, 0.3), at(0.78, 0.72))];
+        let kept = chained_ground(p, &screen);
+        let (mut faults, mut sent, mut judged) = (Vec::new(), Vec::new(), 0usize);
+        p.line(format!("- {LATER_ROUNDS} rounds, each a mouse drag of one icon and {LATER_AFTER_MS} ms after that drop a second icon moved through Finder by Apple Event with no mouse and no poke, so Finder lists the move in two steps"));
+        for round in 0..LATER_ROUNDS {
+            let back = round % 2 == 1;
+            let lane = |index: usize| if back { (lanes[index].1, lanes[index].0) } else { lanes[index] };
+            let ((a_from, a_to), (b_from, b_to)) = (lane(0), lane(1));
+            let (a_from, _) = chained_start(p, (first, second), (a_from, b_from));
+            let since = epoch();
+            drag(a_from, a_to);
+            let dropped = epoch();
+            std::thread::sleep(Duration::from_millis(LATER_AFTER_MS));
+            let asked = epoch();
+            let _ = place(p, second, b_to);
+            let stepped = epoch();
+            let log = moves_done(p, since, 2, Duration::from_secs(16));
+            let (glides, sets) = (glides_in(&log), sets_in(&log));
+            let looks: Vec<(f64, bool)> = looks_in(&log).into_iter().map(|(at, moved)| (((at - dropped) * 1000.0).round(), moved)).collect();
+            let on = log.iter().any(|line| line.contains(&format!(" glide slid, {}", scooch::live::ON_SCREEN)));
+            let late: Vec<f64> = looks.iter().filter(|(ms, moved)| *moved && *ms >= LATE_LOOK_MS).map(|(ms, _)| *ms).collect();
+            let lag = glides.get(1).map(|glide| ((glide - stepped) * 1000.0).round());
+            let skipped: Vec<String> = log.iter().filter(|line| line.contains(" glide skipped, ") && line.contains(" times from the ")).map(|line| line.chars().take(160).collect()).collect();
+            p.line(format!("- round {}: Finder was asked to move the second icon {:.0} ms after the drop and had answered at {:.0} ms, looks after the drop at {:?} ms of which these saw a changed listing {:?}, glides were sent {:?} ms and the wallpaper was set {:?} ms after the drop, the second glide went out {lag:?} ms after Finder answered and glided on from the frame on screen {on}, ticks {:?}", round + 1, (asked - dropped) * 1000.0, (stepped - dropped) * 1000.0, looks.iter().map(|(ms, _)| *ms).collect::<Vec<_>>(), looks.iter().filter(|(_, moved)| *moved).map(|(ms, _)| *ms).collect::<Vec<_>>(), since_ms(&glides, dropped), since_ms(&sets, dropped), ticks_in(&log)));
+            if (stepped - dropped) * 1000.0 > LATER_FOOTING_MS {
+                p.line(format!("  - round {} was not judged, Finder answered later than {LATER_FOOTING_MS} ms after the drop", round + 1));
+                continue;
+            }
+            judged += 1;
+            sent.extend(lag);
+            if late.is_empty() {
+                faults.push(format!("round {} no look later than {LATE_LOOK_MS} ms after the drop saw the listing that changed again", round + 1));
+            }
+            if glides.len() < 2 {
+                faults.push(format!("round {} the later listing started no glide of its own, glides sent {}, skipped {skipped:?}", round + 1, glides.len()));
+            } else if lag.is_none_or(|lag| lag > LATER_GLIDE_LIMIT_MS) {
+                faults.push(format!("round {} the glide for the later listing went out {lag:?} ms after Finder answered, more than {LATER_GLIDE_LIMIT_MS} ms", round + 1));
+            }
+            if looks.iter().any(|(ms, _)| *ms > LOOKS_END_MS) {
+                faults.push(format!("round {} Finder was still looked at later than {LOOKS_END_MS} ms after the drop, looks {:?}", round + 1, looks.iter().map(|(ms, _)| *ms).collect::<Vec<_>>()));
+            }
+            if sets.is_empty() || !skipped.is_empty() {
+                faults.push(format!("round {} ended with {} wallpaper sets and these skipped moves {skipped:?}", round + 1, sets.len()));
+            }
+            let again = drawn_again_at_a_poke(p);
+            if !again.is_empty() {
+                faults.push(format!("round {} the wallpaper was not the picture for the final places, a poke after the two steps gave {again:?}", round + 1));
+            }
+        }
+        sent.sort_by(f64::total_cmp);
+        p.line(format!("- a listing that changes again after the drop: the glide for the later listing went out {sent:?} ms after Finder answered"));
+        chained_end(p, kept);
+        put_motion_back(p);
+        if judged == 0 {
+            p.fail(format!("in none of {LATER_ROUNDS} rounds Finder answered within {LATER_FOOTING_MS} ms of the drop, so the later listing was not judged, which is the footing failing and not a pass"));
         }
         for fault in faults {
             p.fail(fault);
