@@ -46,6 +46,10 @@ impl Signal {
         std::mem::take(&mut self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).fresh)
     }
 
+    pub fn fresh(&self) -> bool {
+        self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).fresh
+    }
+
     pub fn nap(&self, wait: Duration) -> bool {
         let until = Instant::now() + wait;
         let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -948,7 +952,9 @@ impl Daemon {
         self.noted.store(drops, std::sync::atomic::Ordering::SeqCst);
         let dropped = self.woken();
         let dragged = self.drag_dropped(dropped);
-        self.wake_early();
+        if dropped || worker.fresh() || self.next_look().is_none() {
+            self.wake_early();
+        }
         lap("prime");
         if self.predicted(worker) || self.heard_save(worker) {
             lap("look");
@@ -6819,6 +6825,30 @@ pub mod tests {
         assert!(signal.pending.lock().unwrap().due.is_none() && signal.pending.lock().unwrap().last.is_none());
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(fake.snapshots.load(Ordering::SeqCst) - before, looks, "Finder was asked again after the last look");
+    }
+
+    #[test]
+    fn a_wake_that_only_the_looks_after_a_drop_set_primes_nothing() {
+        let (daemon, fake, _, _) = glide_rig("watch-prime", true);
+        fake.place(vec![subject()]);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        *fake.pointer.lock().unwrap() = Some(center(subject()));
+        let signal = drag_drop(&daemon, &fake);
+        fake.place(vec![moved_subject()]);
+        daemon.gather(&signal);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        daemon.glider.lock().unwrap().forget_wake_for_test();
+        assert!(!daemon.wake_early(), "the wake that echoes the move's own set primed");
+        assert!(daemon.next_look().is_some(), "the looks after the drop ended with the move");
+        let primes = count(&events(&fake), "prime ");
+        let timer = Signal::default();
+        timer.retry_within(Duration::ZERO);
+        timer.first();
+        assert!(!timer.fresh());
+        daemon.gather(&timer);
+        assert_eq!(daemon.next_look(), None);
+        assert_eq!(count(&events(&fake), "prime "), primes, "a look after the drop primed the helper {:?}", events(&fake));
+        assert!(daemon.wake_early(), "a wake from the desktop after the looks did not prime");
     }
 
     #[test]
