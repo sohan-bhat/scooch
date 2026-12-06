@@ -23,6 +23,7 @@ struct Pending {
     first: Option<Instant>,
     last: Option<Instant>,
     due: Option<Instant>,
+    fresh: bool,
 }
 
 #[derive(Default)]
@@ -37,7 +38,31 @@ impl Signal {
         let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         pending.first.get_or_insert(now);
         pending.last = Some(now);
+        pending.fresh = true;
         self.ready.notify_one();
+    }
+
+    pub fn heard(&self) -> bool {
+        std::mem::take(&mut self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).fresh)
+    }
+
+    pub fn nap(&self, wait: Duration) -> bool {
+        let until = Instant::now() + wait;
+        let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !pending.fresh {
+            let now = Instant::now();
+            if now >= until {
+                return false;
+            }
+            pending = self.ready.wait_timeout(pending, until - now).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+        }
+        true
+    }
+
+    pub fn retry_within(&self, wait: Duration) {
+        let due = Instant::now() + wait;
+        let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.due = Some(pending.due.map_or(due, |set| set.min(due)));
     }
 
     pub fn first(&self) -> Instant {
@@ -98,6 +123,7 @@ pub enum Outcome {
     Rendered,
     Skipped,
     Interrupted,
+    Overtaken,
 }
 
 #[derive(Debug, Default)]
@@ -382,11 +408,6 @@ pub fn prune(state: &mut State, desktop: &dyn Desktop, store: &Store, known: Opt
     pruned
 }
 
-fn still_lag() -> Duration {
-    static LAG: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *LAG.get_or_init(|| std::env::var(crate::live::STILL_LAG).ok().and_then(|ms| ms.parse::<u64>().ok()).map_or(Duration::ZERO, |ms| Duration::from_millis(ms.min(10_000))))
-}
-
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or(0)
 }
@@ -399,6 +420,111 @@ struct Finished {
     encoded: Result<Vec<u8>>,
     same: bool,
     picture: Option<Arc<RgbImage>>,
+    took: Duration,
+}
+
+impl Finished {
+    fn none(why: &'static str) -> Finished {
+        Finished { bundle: None, encoded: Err(anyhow::anyhow!(why)), same: false, picture: None, took: Duration::ZERO }
+    }
+}
+
+type Sessions = Mutex<HashMap<String, (u64, scooch_core::Session)>>;
+
+struct Job {
+    sessions: Arc<Sessions>,
+    used: Arc<Mutex<Instant>>,
+    desktop: Arc<dyn Desktop>,
+    mark: Box<dyn Fn(&str) + Send>,
+    screen: String,
+    key: u64,
+    image: Arc<RgbImage>,
+    analysis: Arc<Analysis>,
+    placement: Placement,
+    scene: Scene,
+    options: Options,
+    format: Format,
+    shown: Option<PathBuf>,
+}
+
+impl Job {
+    fn run(self, stop: &std::sync::atomic::AtomicBool) -> Finished {
+        let started = Instant::now();
+        let stopped = || stop.load(std::sync::atomic::Ordering::SeqCst);
+        if stopped() {
+            return Finished::none("a newer move took over before the still was drawn");
+        }
+        (self.mark)("drawing");
+        let (bundle, begun) = session_in(&self.sessions, &self.used, &self.screen, self.key, |session| scooch_core::inside(|| session.still_begin(&self.image, &self.analysis, &self.placement, &self.scene, &self.options)));
+        let picture = match begun {
+            Ok(held) => held,
+            Err(draft) => {
+                (self.mark)("draft");
+                let drawn = scooch_core::inside(|| draft.draw(&self.analysis));
+                session_in(&self.sessions, &self.used, &self.screen, self.key, |session| session.still_end(drawn))
+            }
+        };
+        (self.mark)("drawn");
+        lap("render");
+        std::thread::sleep(still_lag());
+        if stopped() {
+            return Finished::none("a newer move took over before the still was encoded");
+        }
+        let encoded = encode(&picture, self.format, self.desktop.profile().as_deref(), self.desktop.live());
+        let lossless = self.format == Format::Png;
+        lap("encode");
+        let same = encoded.as_ref().is_ok_and(|bytes| self.shown.as_deref().is_some_and(|output| std::fs::read(output).is_ok_and(|old| old == *bytes)));
+        lap("same");
+        Finished { bundle: Some(bundle), encoded, same, picture: lossless.then_some(picture), took: started.elapsed() }
+    }
+}
+
+fn still_lag() -> Duration {
+    static LAG: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *LAG.get_or_init(|| std::env::var(crate::live::STILL_LAG).ok().and_then(|ms| ms.parse::<u64>().ok()).map_or(Duration::ZERO, |ms| Duration::from_millis(ms.min(10_000))))
+}
+
+fn session_in<T>(sessions: &Sessions, used: &Mutex<Instant>, screen: &str, key: u64, work: impl FnOnce(&mut scooch_core::Session) -> T) -> T {
+    let mut sessions = sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let slot = sessions.entry(screen.to_string()).or_insert_with(|| (key, scooch_core::Session::new()));
+    if slot.0 != key {
+        slot.1.forget();
+        slot.0 = key;
+    }
+    let made = work(&mut slot.1);
+    drop(sessions);
+    *used.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
+    made
+}
+
+struct Watch {
+    since: Instant,
+    next: usize,
+}
+
+#[derive(PartialEq)]
+enum Looked {
+    Early,
+    Same,
+    Moved,
+    Ended,
+}
+
+struct Flip {
+    analysis: Arc<Analysis>,
+    scene: Scene,
+    solving: Options,
+    placement: Placement,
+}
+
+#[derive(Clone)]
+struct Heading {
+    id: u32,
+    made: PathBuf,
+    spare: Option<PathBuf>,
+    key: u64,
+    turn: u64,
+    count: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -419,8 +545,13 @@ pub struct Daemon {
     woke: Mutex<Option<Instant>>,
     reaping: Arc<std::sync::atomic::AtomicBool>,
     motion: std::sync::atomic::AtomicU8,
-    sessions: Arc<Mutex<HashMap<String, (u64, scooch_core::Session)>>>,
+    sessions: Arc<Sessions>,
     used: Arc<Mutex<Instant>>,
+    watch: Mutex<Option<Watch>>,
+    heading: Mutex<HashMap<String, Heading>>,
+    flips: Mutex<HashMap<String, Flip>>,
+    turn: std::sync::atomic::AtomicU64,
+    noted: std::sync::atomic::AtomicU64,
     seen: Mutex<Option<u64>>,
     prints: Mutex<HashMap<String, u64>>,
     moved: Mutex<Vec<String>>,
@@ -437,6 +568,8 @@ pub struct Daemon {
     files: Mutex<(u64, usize)>,
     #[cfg(test)]
     pub marks: Mutex<Option<crate::glide::tests::Events>>,
+    #[cfg(test)]
+    pub draw_lag: Mutex<Duration>,
     #[cfg(test)]
     pub clock: Mutex<Option<u64>>,
 }
@@ -649,7 +782,7 @@ impl Daemon {
     pub fn new(desktop: Arc<dyn Desktop>, store: Store) -> Self {
         let grace = std::env::var(crate::live::READ_LAG).ok().and_then(|ms| ms.parse::<u64>().ok()).map_or_else(|| desktop.read_lag(), |ms| Duration::from_millis(ms.min(60_000)));
         let glider = Arc::new(Mutex::new(Glider::new(crate::glide::spawner())));
-        Self { desktop, store, grace, recent: Mutex::new(HashMap::new()), last_wake: Mutex::new(None), canvases: Arc::new(Mutex::new(HashSet::new())), ledger: Mutex::new(Ledger::default()), glider, woke: Mutex::new(None), reaping: Arc::new(std::sync::atomic::AtomicBool::new(false)), motion: std::sync::atomic::AtomicU8::new(0), sessions: Arc::new(Mutex::new(HashMap::new())), used: Arc::new(Mutex::new(Instant::now())), seen: Mutex::new(None), prints: Mutex::new(HashMap::new()), moved: Mutex::new(Vec::new()), handed: Mutex::new(None), icons: Mutex::new(None), quick_hold: Mutex::new(None), mapped: Mutex::new(HashMap::new()), last_screens: Mutex::new(Vec::new()), stills: Mutex::new(HashMap::new()), saves: Mutex::new(None), planned: Mutex::new(HashMap::new()), dragging: std::sync::atomic::AtomicBool::new(false), drops: std::sync::atomic::AtomicU64::new(0), files: Mutex::new((0, 0)), #[cfg(test)] marks: Mutex::new(None), #[cfg(test)] clock: Mutex::new(None) }
+        Self { desktop, store, grace, recent: Mutex::new(HashMap::new()), last_wake: Mutex::new(None), canvases: Arc::new(Mutex::new(HashSet::new())), ledger: Mutex::new(Ledger::default()), glider, woke: Mutex::new(None), reaping: Arc::new(std::sync::atomic::AtomicBool::new(false)), motion: std::sync::atomic::AtomicU8::new(0), sessions: Arc::new(Mutex::new(HashMap::new())), used: Arc::new(Mutex::new(Instant::now())), watch: Mutex::new(None), heading: Mutex::new(HashMap::new()), flips: Mutex::new(HashMap::new()), turn: std::sync::atomic::AtomicU64::new(0), noted: std::sync::atomic::AtomicU64::new(0), seen: Mutex::new(None), prints: Mutex::new(HashMap::new()), moved: Mutex::new(Vec::new()), handed: Mutex::new(None), icons: Mutex::new(None), quick_hold: Mutex::new(None), mapped: Mutex::new(HashMap::new()), last_screens: Mutex::new(Vec::new()), stills: Mutex::new(HashMap::new()), saves: Mutex::new(None), planned: Mutex::new(HashMap::new()), dragging: std::sync::atomic::AtomicBool::new(false), drops: std::sync::atomic::AtomicU64::new(0), files: Mutex::new((0, 0)), #[cfg(test)] marks: Mutex::new(None), #[cfg(test)] draw_lag: Mutex::new(Duration::ZERO), #[cfg(test)] clock: Mutex::new(None) }
     }
 
     #[cfg(test)]
@@ -663,25 +796,112 @@ impl Daemon {
     fn mark(&self, _what: &str, _screen: &str) {}
 
     #[cfg(test)]
-    pub fn quick_look(&self) -> bool {
-        let dropped = self.desktop.dropped();
-        self.look_after(dropped)
+    fn marker(&self, screen: &str) -> Box<dyn Fn(&str) + Send> {
+        let (marks, screen) = (self.marks.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(), screen.to_string());
+        let lag = *self.draw_lag.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        Box::new(move |what| {
+            if let Some(events) = marks.as_ref() {
+                events.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push((format!("{what} {screen}"), Instant::now()));
+            }
+            if what == "draft" {
+                std::thread::sleep(lag);
+            }
+        })
     }
 
-    fn look_after(&self, dropped: bool) -> bool {
+    #[cfg(not(test))]
+    fn marker(&self, _screen: &str) -> Box<dyn Fn(&str) + Send> {
+        Box::new(|_| {})
+    }
+
+    #[cfg(test)]
+    pub fn quick_look(&self) -> bool {
+        let dropped = self.desktop.dropped();
+        let dragged = self.drag_dropped(dropped);
+        self.look_after(dropped, dragged, &Signal::default())
+    }
+
+    fn drag_dropped(&self, dropped: bool) -> bool {
+        let dragged = dropped && self.dragging.swap(false, std::sync::atomic::Ordering::SeqCst);
+        if dragged {
+            *self.watch.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Watch { since: Instant::now(), next: 0 });
+        }
+        dragged
+    }
+
+    pub fn next_look(&self) -> Option<Duration> {
+        let watch = self.watch.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let watch = watch.as_ref()?;
+        Some((watch.since + Duration::from_millis(*LOOKS.get(watch.next)?)).saturating_duration_since(Instant::now()))
+    }
+
+    fn watch_look(&self, keep: bool) -> Looked {
+        let (since, last) = {
+            let mut held = self.watch.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(watch) = held.as_mut() else { return Looked::Early };
+            let past = u64::try_from(watch.since.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if LOOKS.get(watch.next).is_none_or(|at| past < *at) {
+                return Looked::Early;
+            }
+            watch.next = LOOKS.iter().position(|at| *at > past).unwrap_or(LOOKS.len());
+            let (since, last) = (watch.since, watch.next >= LOOKS.len());
+            if last {
+                *held = None;
+            }
+            (since, last)
+        };
+        if self.look_keeping(since, false, keep && last) {
+            Looked::Moved
+        } else if last {
+            if trace() {
+                eprintln!("{} the looks after the drop ended with no listing changed", stamp());
+            }
+            Looked::Ended
+        } else {
+            Looked::Same
+        }
+    }
+
+    fn watch_on(&self, worker: &Signal) -> bool {
+        worker.heard();
+        loop {
+            let Some(wait) = self.next_look() else { return false };
+            if !wait.is_zero() && worker.nap(wait) {
+                worker.heard();
+                return self.look(Instant::now(), false);
+            }
+            match self.watch_look(true) {
+                Looked::Moved | Looked::Ended => return true,
+                Looked::Early | Looked::Same => {}
+            }
+        }
+    }
+
+    fn spot(&self) -> bool {
+        let drops = self.desktop.drops();
+        if self.noted.swap(drops, std::sync::atomic::Ordering::SeqCst) != drops {
+            self.drag_dropped(true);
+        }
+        self.watch_look(false) == Looked::Moved || self.handed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some()
+    }
+
+    fn look_after(&self, dropped: bool, dragged: bool, worker: &Signal) -> bool {
         let started = Instant::now();
+        if dragged {
+            return self.watch_on(worker);
+        }
         if dropped {
-            let dragged = self.dragging.swap(false, std::sync::atomic::Ordering::SeqCst);
             if self.look(started, false) {
                 return true;
             }
-            for wait in if dragged { &AGAIN[..] } else { &AGAIN[..1] } {
-                std::thread::sleep(*wait);
-                if self.look(started, false) {
-                    return true;
-                }
+            std::thread::sleep(QUICK);
+            return self.look(started, false);
+        }
+        if self.next_look().is_some() {
+            if worker.heard() {
+                return self.look(started, false);
             }
-            return false;
+            return self.watch_on(worker);
         }
         let held = self.quick_hold.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some_and(|hold| match hold {
             Hold::Taking => true,
@@ -695,6 +915,10 @@ impl Daemon {
     }
 
     fn look(&self, started: Instant, pure: bool) -> bool {
+        self.look_keeping(started, pure, false)
+    }
+
+    fn look_keeping(&self, started: Instant, pure: bool, keep: bool) -> bool {
         let taken = Instant::now();
         let Ok(snapshot) = self.desktop.snapshot() else { return false };
         let now = icon_print(&snapshot);
@@ -703,7 +927,7 @@ impl Daemon {
         if trace() {
             eprintln!("{} quick look after {} ms, icons {now:016x} moved {moved}", stamp(), taken.saturating_duration_since(started).as_millis());
         }
-        if moved {
+        if moved || keep {
             *self.handed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((taken, snapshot));
         }
         moved
@@ -721,21 +945,26 @@ impl Daemon {
 
     pub fn gather(&self, worker: &Signal) {
         let drops = self.desktop.drops();
+        self.noted.store(drops, std::sync::atomic::Ordering::SeqCst);
         let dropped = self.woken();
+        let dragged = self.drag_dropped(dropped);
         self.wake_early();
         lap("prime");
         if self.predicted(worker) || self.heard_save(worker) {
             lap("look");
             return;
         }
-        if self.look_after(dropped) {
+        let seen = self.handed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some();
+        if seen || self.look_after(dropped, dragged, worker) {
             worker.take();
         } else if worker.settle_unless(QUIET, LIMIT, &|| self.desktop.drops() != drops) {
             if trace() {
                 eprintln!("{} a drop ended the wait for quiet", stamp());
             }
+            self.noted.store(self.desktop.drops(), std::sync::atomic::Ordering::SeqCst);
             self.woken();
-            if self.look_after(true) {
+            let dragged = self.drag_dropped(true);
+            if self.look_after(true, dragged, worker) {
                 worker.take();
             } else {
                 worker.settle(QUIET, LIMIT);
@@ -892,25 +1121,12 @@ impl Daemon {
         moved
     }
 
-    fn with_session<T>(&self, screen: &str, key: u64, work: impl FnOnce(&mut scooch_core::Session) -> T) -> T {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let slot = sessions.entry(screen.to_string()).or_insert_with(|| (key, scooch_core::Session::new()));
-        if slot.0 != key {
-            slot.1.forget();
-            slot.0 = key;
-        }
-        let made = work(&mut slot.1);
-        drop(sessions);
-        *self.used.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
-        made
-    }
-
     fn session_still(&self, screen: &str, key: u64, (image, analysis, placement, scene, options): Parts) -> (Arc<scooch_core::Bundle>, Arc<RgbImage>) {
-        self.with_session(screen, key, |session| session.still_shared(image, analysis, placement, scene, options))
+        session_in(&self.sessions, &self.used, screen, key, |session| scooch_core::inside(|| session.still_shared(image, analysis, placement, scene, options)))
     }
 
     fn session_tables(&self, screen: &str, key: u64, (image, analysis, placement, scene, options): Parts) -> Arc<scooch_core::Bundle> {
-        self.with_session(screen, key, |session| session.tables_shared(image, analysis, placement, scene, options))
+        session_in(&self.sessions, &self.used, screen, key, |session| scooch_core::inside(|| session.tables_shared(image, analysis, placement, scene, options)))
     }
 
     fn bare(&self, entry: &mut Entry, screen: &str, (source, key): (&Path, u64), (image, analysis, scene, options): (&mut Option<Arc<RgbImage>>, &Analysis, &Scene, &Options)) -> Result<bool> {
@@ -929,16 +1145,7 @@ impl Daemon {
                 decoded
             }
         };
-        let answer = {
-            let mut sessions = self.sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let slot = sessions.entry(screen.to_string()).or_insert_with(|| (key, scooch_core::Session::new()));
-            if slot.0 != key {
-                slot.1.forget();
-                slot.0 = key;
-            }
-            (slot.1.options(&decoded, analysis, scene, options).scenery == options.scenery, slot.1.solving(&decoded, analysis, scene, options).scenery != options.scenery)
-        };
-        *self.used.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
+        let answer = session_in(&self.sessions, &self.used, screen, key, |session| scooch_core::inside(|| (session.options(&decoded, analysis, scene, options).scenery == options.scenery, session.solving(&decoded, analysis, scene, options).scenery != options.scenery)));
         lap("belongs");
         *image = Some(decoded);
         let (answer, mist) = answer;
@@ -1026,6 +1233,7 @@ impl Daemon {
 
     fn tidy_tables(&self, state: &State) {
         let mut kept: Vec<PathBuf> = state.screens.values().filter_map(|entry| Some(self.store.tables_for(entry.output.as_ref()?, tables_key(&entry.source, &state.options).ok()?))).collect();
+        kept.extend(self.heading.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).values().flat_map(|held| std::iter::once(held.made.clone()).chain(held.spare.clone())));
         if crate::live::shelf::used() {
             crate::live::shelf::keep(&self.store.tables(), &kept);
             kept.clear();
@@ -1063,16 +1271,18 @@ impl Daemon {
     }
 
     pub fn tick(&self) -> Report {
-        let report = self.tick_once();
+        let mut report = self.tick_once();
         let mut hold = self.quick_hold.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if matches!(*hold, Some(Hold::Taking)) {
             *hold = Some(Hold::Since(Instant::now()));
         }
+        report.retry |= self.handed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some();
         report
     }
 
     fn tick_once(&self) -> Report {
         let handed = self.handed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        self.turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let before = self.store.read();
         *self.ledger.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Ledger { expected: before.clone(), external: false };
         let mut state = parse(before.as_deref());
@@ -1215,6 +1425,12 @@ impl Daemon {
         let known = self.desktop.known().ok().flatten();
         prune(state, self.desktop.as_ref(), &self.store, known.as_deref(), &snapshot.screens, unix_now());
         lap("screens");
+        if gliding.is_none() {
+            let left: Vec<Heading> = self.heading.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).drain().map(|(_, held)| held).collect();
+            for held in left {
+                self.glider.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).abort(held.id, "the glide is off for the move that came next");
+            }
+        }
         for screen in &snapshot.screens {
             if unplaced(state, &screen.id) {
                 report.outcomes.push((screen.id.clone(), Outcome::Skipped));
@@ -1228,7 +1444,7 @@ impl Daemon {
             }
             match outcome {
                 Ok(outcome) => {
-                    report.retry |= outcome == Outcome::Interrupted;
+                    report.retry |= matches!(outcome, Outcome::Interrupted | Outcome::Overtaken);
                     report.outcomes.push((screen.id.clone(), outcome));
                 }
                 Err(error) => {
@@ -1238,7 +1454,12 @@ impl Daemon {
                 }
             }
         }
+        let stranded = self.stranded();
+        let drops = self.drops.load(std::sync::atomic::Ordering::SeqCst);
         if let Some(glider) = gliding {
+            for held in &stranded {
+                glider.abort(held.id, "the move that came next did not glide on");
+            }
             glider.close_early();
             if glider.in_flight() {
                 let watched: Vec<(String, PathBuf)> = glider.screens().into_iter().filter_map(|id| state.screens.get(&id).map(|entry| (id, entry.source.clone()))).collect();
@@ -1251,12 +1472,36 @@ impl Daemon {
                     let screens = self.desktop.screens().unwrap_or_default();
                     watched.iter().any(|(id, _)| !screens.iter().any(|screen| screen.id == *id))
                 };
-                let drops = self.drops.load(std::sync::atomic::Ordering::SeqCst);
-                let news = || self.desktop.drops() != drops;
+                let news = || self.desktop.drops() != drops || self.spot();
                 glider.land(self.desktop.hold(), &interrupted, &news);
             }
         }
+        self.flip_checks(state, drops);
         self.tidy_tables(state);
+    }
+
+    fn stranded(&self) -> Vec<Heading> {
+        let turn = self.turn.load(std::sync::atomic::Ordering::SeqCst);
+        let mut heading = self.heading.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let old: Vec<String> = heading.iter().filter(|(_, held)| held.turn != turn).map(|(screen, _)| screen.clone()).collect();
+        old.iter().filter_map(|screen| heading.remove(screen)).collect()
+    }
+
+    fn flip_checks(&self, state: &mut State, drops: u64) {
+        let screens: Vec<String> = self.flips.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).keys().cloned().collect();
+        for screen in screens {
+            if self.desktop.drops() != drops || self.handed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some() {
+                return;
+            }
+            let Some(flip) = self.flips.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&screen) else { continue };
+            laps_from(Instant::now());
+            let helps = scooch_core::inside(|| flip_check(&flip.analysis, &flip.scene, &flip.solving, &flip.placement));
+            self.mark("flip", &screen);
+            lap("flip");
+            if let Some(entry) = state.screens.get_mut(&screen).filter(|entry| entry.placement.as_ref() == Some(&flip.placement)) {
+                entry.flip_helps = helps;
+            }
+        }
     }
 
     fn screen(&self, state: &mut State, screen: &Screen, snapshot: &Snapshot, options: &Options, known: Option<&[String]>, (mut glider, blocked): (Option<&mut Glider>, Option<&'static str>)) -> Result<Outcome> {
@@ -1304,7 +1549,8 @@ impl Daemon {
         entry.icons = scene.icons.len();
         let fingerprint = scene::fingerprint(&entry.source, &scene, options);
         let showing = current.as_deref().is_some_and(|path| same(path, entry.shown()));
-        if entry.fingerprint.as_deref() == Some(fingerprint.as_str()) && entry.shown().is_file() {
+        let gliding_on = glider.is_some() && self.heading.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains_key(&screen.id);
+        if entry.fingerprint.as_deref() == Some(fingerprint.as_str()) && entry.shown().is_file() && !gliding_on {
             if entry.placed.is_none() && entry.placement.is_some() {
                 entry.placed = Some(solved_with(options));
             }
@@ -1334,7 +1580,7 @@ impl Daemon {
             lap("early");
         }
         let outcome = self.place(entry, screen, &scene, options, (current.as_deref().filter(|_| !settling), current.as_deref()), (glider, blocked))?;
-        if outcome != Outcome::Interrupted {
+        if !matches!(outcome, Outcome::Interrupted | Outcome::Overtaken) {
             entry.fingerprint = Some(fingerprint);
             entry.chosen = false;
             entry.places = Some(Places { width: scene.width, height: scene.height, icons: scene.icons.clone() });
@@ -1348,13 +1594,13 @@ impl Daemon {
         let changed = entry.placement.is_none();
         let mut image: Option<Arc<RgbImage>> = None;
         let key = cache::key(&source)?;
-        let analysis = cache::analysis(&self.store, key, || {
+        let analysis = Arc::new(cache::analysis(&self.store, key, || {
             let decoded = self.pixels(&source, key)?;
             lap("decode");
-            let made = scooch_core::analyze(&decoded);
+            let made = scooch_core::inside(|| scooch_core::analyze(&decoded));
             image = Some(decoded);
             Ok(made)
-        })?;
+        })?);
         lap("analysis");
         let placed = solved_with(options);
         let bare_off;
@@ -1368,14 +1614,22 @@ impl Daemon {
         let misty = wanted && entry.belongs.is_some_and(|known| known.key == key && known.mist);
         let solving = if misty { Options { scenery: scooch_core::Scenery::Off, ..*options } } else { *options };
         let previous = entry.placement.as_ref().filter(|_| wanted || !entry.painted).filter(|_| entry.placed.as_deref().is_none_or(|before| before == placed));
-        let placement = scooch_core::solve(&analysis, scene, &solving, previous);
+        let (placement, pads) = scooch_core::inside(|| {
+            let placement = scooch_core::solve(&analysis, scene, &solving, previous);
+            let pads = scooch_core::pads_active(&analysis, &placement, scene, options);
+            (placement, pads)
+        });
         lap("solve");
-        entry.flip_helps = flip_check(&analysis, scene, &solving, &placement);
-        lap("flip");
-        let pads = scooch_core::pads_active(&analysis, &placement, scene, options);
+        let flip = Flip { analysis: analysis.clone(), scene: scene.clone(), solving, placement: placement.clone() };
+        let later = |flip: Flip| {
+            self.flips.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(screen.id.clone(), flip);
+        };
         let output = entry.output.clone().filter(|path| path.is_file());
         let showing_output = matches!((current, &output), (Some(current), Some(output)) if same(current, output));
-        if scene::is_identity(&placement) && !pads && !wanted {
+        let tables_key = if glider.is_some() { tables_key(&source, options).ok() } else { None };
+        let size = [scene.width, scene.height];
+        let heading = self.heading_for(&screen.id, tables_key, size, glider.as_deref());
+        if heading.is_none() && scene::is_identity(&placement) && !pads && !wanted {
             if let Some(glider) = glider.as_deref_mut() {
                 glider.clear(&screen.id);
             }
@@ -1401,11 +1655,12 @@ impl Daemon {
             }
             entry.painted = false;
             entry.drawn = None;
+            later(flip);
             return Ok(Outcome::Plain);
         }
         let drawn = scene::fingerprint(&source, scene, options);
         let ours = showing_output || (output.is_some() && current.is_none() && self.settling(&screen.id));
-        if !wanted && !entry.painted && ours && entry.placement.as_ref() == Some(&placement) && (options.pads <= 0.0 || entry.drawn.as_deref() == Some(drawn.as_str())) {
+        if heading.is_none() && !wanted && !entry.painted && ours && entry.placement.as_ref() == Some(&placement) && (options.pads <= 0.0 || entry.drawn.as_deref() == Some(drawn.as_str())) {
             if let Some(glider) = glider.as_deref_mut() {
                 glider.clear(&screen.id);
             }
@@ -1413,6 +1668,7 @@ impl Daemon {
             let detail = if scooch_core::on_subject(&analysis, scene, &placement) { "no move in reach clears the icons of the subject, so the picture stays" } else { "the placement already fits the icons, so the picture stays" };
             trail.skip("kept", detail);
             self.tell(glider.as_deref_mut(), &trail);
+            later(flip);
             return Ok(Outcome::Kept);
         }
         let painted = wanted && scooch_core::scenery_active(&analysis, &placement, scene, options);
@@ -1424,48 +1680,22 @@ impl Daemon {
         let format = self.desktop.format();
         let shown = output.clone().filter(|_| showing_output);
         let parts: Parts = (&decoded, &analysis, &placement, scene, options);
-        let finish = || {
-            let started = Instant::now();
-            self.mark("drawing", &screen.id);
-            let (bundle, picture) = self.session_still(&screen.id, key, parts);
-            self.mark("drawn", &screen.id);
-            lap("render");
-            std::thread::sleep(still_lag());
-            let encoded = encode(&picture, format, self.desktop.profile().as_deref(), self.desktop.live());
-            let lossless = format == Format::Png;
-            lap("encode");
-            let same = encoded.as_ref().is_ok_and(|bytes| shown.as_deref().is_some_and(|output| std::fs::read(output).is_ok_and(|old| old == *bytes)));
-            lap("same");
-            self.stills.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(screen.id.clone(), started.elapsed());
-            Finished { bundle: Some(bundle), encoded, same, picture: lossless.then_some(picture) }
-        };
-        let beside = |wait: &mut dyn FnMut()| -> Finished {
-            std::thread::scope(|scope| {
-                let drawing = scope.spawn(|| {
-                    laps_from(Instant::now());
-                    let done = finish();
-                    (done, take_laps())
-                });
-                wait();
-                let (done, laps) = drawing.join().unwrap_or_else(|_| (Finished { bundle: None, encoded: Err(anyhow::anyhow!("the still could not be drawn")), same: false, picture: None }, Vec::new()));
-                give_laps(laps);
-                laps_from(Instant::now());
-                done
-            })
-        };
-        let tables_key = if glider.is_some() { tables_key(&source, options).ok() } else { None };
+        let job = || Job { sessions: self.sessions.clone(), used: self.used.clone(), desktop: self.desktop.clone(), mark: self.marker(&screen.id), screen: screen.id.clone(), key, image: decoded.clone(), analysis: analysis.clone(), placement: placement.clone(), scene: scene.clone(), options: *options, format, shown: shown.clone() };
         let plain = glider.as_deref_mut().and_then(|glider| match shown {
             None if current.is_some_and(|current| !self.store.owns(current)) => Some(("system picture", "the system's own picture is on screen, so this first set swaps plainly".to_string())),
             None => Some(("output not shown", "the picture on screen is not the one Scooch set last".to_string())),
-            Some(_) => glider.cannot(&screen.id, [scene.width, scene.height]).map(|(reason, detail)| (reason, if changed { format!("{detail}, the picture changed") } else { detail.to_string() })),
+            Some(_) => glider.cannot(&screen.id, size).map(|(reason, detail)| (reason, if changed { format!("{detail}, the picture changed") } else { detail.to_string() })),
         });
         lap("cold");
         let mut flight = None;
         let mut crossing = false;
         let mut made = None;
         let mut finished = None;
+        let mut overtaken = false;
+        let mut spare = None;
         if let (Some(glider), Some((reason, detail))) = (glider.as_deref_mut(), plain.as_ref()) {
             trail.skip(reason, detail);
+            self.strand(glider, &screen.id);
             glider.clear(&screen.id);
             lap("clear");
         }
@@ -1474,12 +1704,14 @@ impl Daemon {
                 lap("map");
             }
             self.mark("read tables", &screen.id);
-            let from = tables_key.zip(shown.as_deref()).map(|(tables_key, output)| self.store.tables_for(output, tables_key)).filter(|from| tables_there(from));
+            let from = match heading.as_ref() {
+                Some(held) => Some(held.made.clone()),
+                None => tables_key.zip(shown.as_deref()).map(|(tables_key, output)| self.store.tables_for(output, tables_key)).filter(|from| tables_there(from)),
+            };
             let on_screen = from.as_deref().and_then(tables_bytes);
             let stale = from.as_deref().zip(on_screen.as_deref()).and_then(|(from, bytes)| stale_bytes(from, bytes));
             lap("read");
             let canvas = tables_key.map(|tables_key| self.store.canvas_for(&screen.id, tables_key)).filter(|canvas| canvas.is_file());
-            let size = [scene.width, scene.height];
             match (tables_key, from, shown.as_deref()) {
                 (Some(_), Some(_), Some(_)) if stale.is_some() => trail.skip("old tables", stale.as_deref().unwrap_or_default()),
                 (Some(tables_key), Some(from), Some(still)) => {
@@ -1495,51 +1727,81 @@ impl Daemon {
                         lap("bundle");
                         trail.tables = Some(Instant::now());
                         let fresh = tables.tables_to_bytes();
-                        if on_screen.as_deref().map(Vec::as_slice) == Some(fresh.as_slice()) {
-                            trail.skip("nothing moves", "the new tables are the tables on screen");
-                        } else {
-                            finished = Some(beside(&mut || {
-                                let Some(id) = glider.prepare(&plan, &mut trail) else { return };
-                                let (_, next) = self.fresh_name(&screen.id, entry, format.extension(), (current, seen));
-                                let target = self.store.tables_for(&next, tables_key);
-                                match put_tables(&self.store, &target, &fresh) {
-                                    Ok(()) => {
-                                        match glider.go(id, &from, &target, std::mem::take(&mut trail)) {
-                                            Ok(()) => flight = Some(id),
-                                            Err(back) => trail = *back,
+                        let unmoved = on_screen.as_deref().map(Vec::as_slice) == Some(fresh.as_slice());
+                        match heading.as_ref() {
+                            None if unmoved => trail.skip("nothing moves", "the new tables are the tables on screen"),
+                            Some(held) if unmoved => {
+                                self.heading.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&screen.id);
+                                glider.stays(held.id, "the new tables are the tables the layer glides to");
+                                flight = Some(held.id);
+                                made = Some(held.made.clone());
+                                spare.clone_from(&held.spare);
+                                finished = self.beside(job(), &mut || true);
+                                overtaken = finished.is_none();
+                                lap("open");
+                            }
+                            _ => {
+                                finished = self.beside(job(), &mut || {
+                                    let Some(id) = glider.prepare(&plan, &mut trail) else { return false };
+                                    let target = match heading.as_ref() {
+                                        Some(held) => self.store.tables().join(format!("{}.{tables_key:016x}.{}.next.tables", file_safe(&screen.id), held.count + 1)),
+                                        None => self.store.tables_for(&self.fresh_name(&screen.id, entry, format.extension(), (current, seen)).1, tables_key),
+                                    };
+                                    match put_tables(&self.store, &target, &fresh) {
+                                        Ok(()) => {
+                                            match glider.go(id, &from, &target, std::mem::take(&mut trail)) {
+                                                Ok(()) => {
+                                                    flight = Some(id);
+                                                    if heading.is_some() {
+                                                        self.heading.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&screen.id);
+                                                        spare = Some(from.clone());
+                                                    }
+                                                }
+                                                Err(back) => trail = *back,
+                                            }
+                                            made = Some(target);
                                         }
-                                        made = Some(target);
+                                        Err(error) => {
+                                            glider.abort(id, "the tables could not be written");
+                                            trail.skip("tables not written", &format!("{} {error:#}", target.display()));
+                                        }
                                     }
-                                    Err(error) => {
-                                        glider.abort(id, "the tables could not be written");
-                                        trail.skip("tables not written", &format!("{} {error:#}", target.display()));
-                                    }
-                                }
-                            }));
-                            lap("open");
+                                    flight.is_some()
+                                });
+                                overtaken = finished.is_none();
+                                lap("open");
+                            }
                         }
                     }
                 }
                 (Some(tables_key), None, Some(still)) if changed => {
                     let plan = Plan { screen, picture: &source, canvas: canvas.as_deref(), key: tables_key, size, stills: Stills { tables: None, ..self.stills_of(still, tables_key) } };
-                    finished = Some(beside(&mut || {
+                    finished = self.beside(job(), &mut || {
                         if let Some(id) = glider.cross(&plan, &mut trail) {
                             flight = Some(id);
                             crossing = true;
                         }
-                    }));
+                        false
+                    });
                     lap("open");
                 }
                 _ => trail.skip("no tables", "the picture on screen has no tables"),
             }
             if flight.is_none() {
+                self.strand(glider, &screen.id);
                 glider.clear(&screen.id);
                 lap("clear");
             }
+            if let (true, Some(id), Some(made), Some(key)) = (overtaken, flight, made.take(), tables_key) {
+                glider.stays(id, "a newer move came while the still was drawn");
+                let count = heading.as_ref().map_or(1, |held| held.count + 1);
+                self.heading.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(screen.id.clone(), Heading { id, made, spare, key, turn: self.turn.load(std::sync::atomic::Ordering::SeqCst), count });
+                return Ok(Outcome::Overtaken);
+            }
         }
-        let Finished { bundle, encoded, same, picture } = match finished {
+        let Finished { bundle, encoded, same, picture, took } = match finished {
             Some(done) => done,
-            None if glider.is_some() && plain.is_none() => finish(),
+            None if glider.is_some() && plain.is_none() => job().run(&std::sync::atomic::AtomicBool::new(false)),
             None => {
                 trail.skip(blocked.unwrap_or("not live"), "");
                 let held = entry.placement.as_ref() == Some(&placement);
@@ -1554,7 +1816,7 @@ impl Daemon {
                 } else {
                     self.forget_session(&screen.id);
                     self.mark("rendering", &screen.id);
-                    (None, Arc::new(scooch_core::render_with(&decoded, &analysis, &placement, scene, options)))
+                    (None, Arc::new(scooch_core::inside(|| scooch_core::render_with(&decoded, &analysis, &placement, scene, options))))
                 };
                 lap("render");
                 let encoded = encode(&picture, format, self.desktop.profile().as_deref(), self.desktop.live());
@@ -1562,9 +1824,12 @@ impl Daemon {
                 lap("encode");
                 let same = encoded.as_ref().is_ok_and(|bytes| shown.as_deref().is_some_and(|output| std::fs::read(output).is_ok_and(|old| old == *bytes)));
                 lap("same");
-                Finished { bundle, encoded, same, picture: lossless.then_some(picture) }
+                Finished { bundle, encoded, same, picture: lossless.then_some(picture), took: Duration::ZERO }
             }
         };
+        if !took.is_zero() {
+            self.stills.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(screen.id.clone(), took);
+        }
         let back = |glider: &mut Glider, why: &str| {
             if let (Some(id), Some(old)) = (flight, shown.as_deref()) {
                 glider.settle_back(id, old, why);
@@ -1600,6 +1865,7 @@ impl Daemon {
             entry.placed = Some(placed);
             entry.drawn = Some(drawn);
             entry.painted = painted;
+            later(flip);
             return Ok(Outcome::Kept);
         }
         let was = std::mem::replace(&mut entry.painted, painted);
@@ -1657,7 +1923,50 @@ impl Daemon {
         if flight.is_none() {
             self.tell(glider, &trail);
         }
+        later(flip);
         Ok(Outcome::Rendered)
+    }
+
+    fn strand(&self, glider: &mut Glider, screen: &str) {
+        if let Some(held) = self.heading.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(screen) {
+            glider.abort(held.id, "the move that came next did not glide on");
+        }
+    }
+
+    fn heading_for(&self, screen: &str, key: Option<u64>, size: [u32; 2], glider: Option<&Glider>) -> Option<Heading> {
+        let held = self.heading.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(screen).cloned()?;
+        (Some(held.key) == key && glider?.kept(screen, size) == Some(held.id) && tables_there(&held.made)).then_some(held)
+    }
+
+    fn beside(&self, job: Job, wait: &mut dyn FnMut() -> bool) -> Option<Finished> {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (send, done) = std::sync::mpsc::channel();
+        let halt = stop.clone();
+        let drawing = std::thread::Builder::new().name("scooch-still".into()).spawn(move || {
+            laps_from(Instant::now());
+            let made = job.run(&halt);
+            let _ = send.send((made, take_laps()));
+        });
+        let flying = wait();
+        if drawing.is_err() {
+            return Some(Finished::none("the still could not be drawn"));
+        }
+        loop {
+            match done.recv_timeout(STILL_POLL) {
+                Ok((made, laps)) => {
+                    give_laps(laps);
+                    laps_from(Instant::now());
+                    return Some(made);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if flying && self.spot() => {
+                    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                    laps_from(Instant::now());
+                    return None;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Some(Finished::none("the still could not be drawn")),
+            }
+        }
     }
 
     fn tell(&self, glider: Option<&mut Glider>, trail: &Move) {
@@ -1949,7 +2258,8 @@ pub fn merge(mine: &State, before: &State, fresh: &State) -> State {
 }
 
 pub const QUICK: Duration = Duration::from_millis(60);
-pub const AGAIN: [Duration; 3] = [QUICK, Duration::from_millis(100), Duration::from_millis(160)];
+pub const LOOKS: [u64; 22] = [0, 60, 160, 320, 395, 470, 545, 620, 695, 770, 845, 920, 995, 1100, 1250, 1400, 1600, 1800, 2050, 2350, 2650, 3000];
+const STILL_POLL: Duration = Duration::from_millis(4);
 
 pub fn holds(rect: &Rect, (x, y): (f32, f32)) -> bool {
     x >= rect.x && x < rect.x + rect.w && y >= rect.y && y < rect.y + rect.h
@@ -2384,6 +2694,9 @@ pub fn watch(desktop: Arc<dyn Desktop>, store: Store) -> Result<()> {
             looks = relook(&worker, &report, looks);
             if let (false, Some(wait)) = (report.silent, daemon.recheck()) {
                 worker.retry_in(wait);
+            }
+            if let Some(wait) = daemon.next_look() {
+                worker.retry_within(wait);
             }
             crate::icon::after_first_tick(&daemon.store);
             #[cfg(target_os = "macos")]

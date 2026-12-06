@@ -4786,7 +4786,7 @@ mod probe {
         log.iter().find(|line| line.contains(" glide slid") || (line.contains(" glide skipped, ") && line.contains(" times from the "))).cloned()
     }
 
-    const BEFORE_THE_GLIDE: [&str; 19] = ["wake", "prime", "look", "state", "block", "snapshot", "screens", "wallpaper", "early", "analysis", "solve", "flip", "decode", "cold", "map", "read", "ask", "bundle", "open"];
+    const BEFORE_THE_GLIDE: [&str; 18] = ["wake", "prime", "look", "state", "block", "snapshot", "screens", "wallpaper", "early", "analysis", "solve", "decode", "cold", "map", "read", "ask", "bundle", "open"];
 
     fn slowest(found: &mut Option<(f64, String)>, log: &[String]) {
         let Some(line) = move_line(log) else { return };
@@ -5487,7 +5487,7 @@ mod probe {
         let whole = daemon_log(p);
         let primes = whole.lines().filter(|line| primed(line)).count();
         let ticks = whole.lines().filter(|line| line.contains(" tick ")).count();
-        let bare = whole.lines().filter(|line| line.contains(" tick ") && line.contains("Unchanged") && !["Rendered", "Plain", "Reapplied", "Kept", "Interrupted"].iter().any(|outcome| line.contains(outcome))).count();
+        let bare = whole.lines().filter(|line| line.contains(" tick ") && line.contains("Unchanged") && !["Rendered", "Plain", "Reapplied", "Kept", "Interrupted", "Overtaken"].iter().any(|outcome| line.contains(outcome))).count();
         p.line(format!("- over the whole probe so far: ticks {ticks}, ticks that changed nothing {bare}, primes {primes}"));
         if scooch_pid(p).is_none() {
             p.line("- no daemon runs, so the five quiet minutes were skipped".to_string());

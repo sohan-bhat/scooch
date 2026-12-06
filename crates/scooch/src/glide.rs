@@ -1009,6 +1009,14 @@ impl Glider {
         self.flights.iter().rev().find(|flight| flight.screen == screen && !flight.handed).filter(|flight| flight.size == size && flight.trail.glide.is_some()).map(|flight| flight.id)
     }
 
+    pub fn kept(&self, screen: &str, size: [u32; 2]) -> Option<u32> {
+        self.open_on(screen, size)
+    }
+
+    pub fn stays(&mut self, id: u32, why: &str) {
+        note(&mut self.said, format!("layer {id} stays on screen, {why}"));
+    }
+
     fn remember_size(&mut self, screen: &str, size: [u32; 2], error: &anyhow::Error) {
         if reason_of(error) == "too large" && self.huge.insert(screen.to_string(), size) != Some(size) {
             tell(&mut self.said, format!("Scooch keeps the plain swap on screen {screen} at {}x{} because it is larger than the GPU can draw, until the screen changes or Scooch starts again.", size[0], size[1]));
