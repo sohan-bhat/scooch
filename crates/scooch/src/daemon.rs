@@ -382,6 +382,11 @@ pub fn prune(state: &mut State, desktop: &dyn Desktop, store: &Store, known: Opt
     pruned
 }
 
+fn still_lag() -> Duration {
+    static LAG: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *LAG.get_or_init(|| std::env::var(crate::live::STILL_LAG).ok().and_then(|ms| ms.parse::<u64>().ok()).map_or(Duration::ZERO, |ms| Duration::from_millis(ms.min(10_000))))
+}
+
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or(0)
 }
@@ -1425,6 +1430,7 @@ impl Daemon {
             let (bundle, picture) = self.session_still(&screen.id, key, parts);
             self.mark("drawn", &screen.id);
             lap("render");
+            std::thread::sleep(still_lag());
             let encoded = encode(&picture, format, self.desktop.profile().as_deref(), self.desktop.live());
             let lossless = format == Format::Png;
             lap("encode");
