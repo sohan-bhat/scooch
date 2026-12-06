@@ -4836,6 +4836,10 @@ mod probe {
         std::thread::sleep(Duration::from_millis(800));
         let log = new_lines(&daemon_log(p), lines);
         let said = move_line(&log);
+        if said.is_none() {
+            let shown: Vec<String> = log.iter().take(80).map(|line| line.chars().take(170).collect()).collect();
+            p.line(format!("  - the daemon wrote no line for this move within the wait, its log since the drag began {shown:?}"));
+        }
         Cold {
             tick: log.iter().find(|line| line.contains(" tick ") && line.contains("Rendered")).map(|line| {
                 let took = line.split(" tick ").nth(1).and_then(|rest| rest.split_whitespace().next()).and_then(|ms| ms.parse::<f64>().ok()).unwrap_or(0.0);
@@ -5011,20 +5015,25 @@ mod probe {
     }
 
     const QUIET_PAIRS: usize = 7;
+    const DESKTOP_WRITE: Duration = Duration::from_secs(6);
 
     fn quiet_round(p: &mut Probe, screen: &Screen, name: &str, places: ((f32, f32), (f32, f32))) -> (Vec<String>, Vec<String>) {
-        p.line(format!("- {QUIET_PAIRS} pairs where each timed drag goes from aside onto the subject after an untimed Apple Event move back aside, and waits for a quiet daemon first, its log quiet for 1.5 s, no thread of it writing a file and only the helper the drag expects alive, at most 4 s, and a pair without footing is dragged again up to {TRIES} tries"));
+        p.line(format!("- {QUIET_PAIRS} pairs where each timed drag goes from aside onto the subject after an untimed Apple Event move back aside, and waits {} s after that move for Finder's late write of the desktop folder and then for a quiet daemon, its log quiet for 1.5 s, no thread of it writing a file and only the helper the drag expects alive, at most 4 s, and a pair without footing is dragged again up to {TRIES} tries", DESKTOP_WRITE.as_secs()));
         let mut last = Instant::now();
         let (mut slow, mut off) = (Vec::new(), Vec::new());
         for index in 0..QUIET_PAIRS {
             for attempt in 1..=TRIES {
+                let placed = Instant::now();
                 let _ = place(p, name, places.1);
                 poke(p);
+                std::thread::sleep(DESKTOP_WRITE.saturating_sub(placed.elapsed()));
                 let (waited, idle) = quiet_daemon(p, 1, Duration::from_secs(4));
                 let slow_line = cold_noted(p, screen, name, places, (&format!("try {attempt} slow"), index), &mut last, &format!("the daemon quiet after {waited} ms {idle}, ")).line;
                 let _ = p.scooch(&["glide"], LIMIT);
+                let placed = Instant::now();
                 let _ = place(p, name, places.1);
                 poke(p);
+                std::thread::sleep(DESKTOP_WRITE.saturating_sub(placed.elapsed()));
                 let (waited, idle) = quiet_daemon(p, 0, Duration::from_secs(4));
                 let off_line = cold_noted(p, screen, name, places, (&format!("try {attempt} off"), index), &mut last, &format!("the daemon quiet after {waited} ms {idle}, ")).line;
                 let _ = p.scooch(&["glide"], LIMIT);
@@ -6410,13 +6419,13 @@ mod probe {
         times.iter().map(|at| ((at - origin) * 1000.0).round()).collect()
     }
 
-    fn chained_start(p: &mut Probe, names: (&str, &str), places: ((f32, f32), (f32, f32))) -> ((f32, f32), (f32, f32)) {
+    fn chained_start(p: &mut Probe, names: (&str, &str), places: ((f32, f32), (f32, f32)), quiet: Duration) -> ((f32, f32), (f32, f32)) {
         let lines = daemon_log(p).lines().count();
         let _ = place(p, names.0, places.0);
         let _ = place(p, names.1, places.1);
         poke(p);
         landed(p, lines);
-        quiet_log(p, Duration::from_millis(1000), Duration::from_secs(12));
+        quiet_log(p, quiet, quiet + Duration::from_secs(12));
         (position(p, names.0).unwrap_or(places.0), position(p, names.1).unwrap_or(places.1))
     }
 
@@ -6449,7 +6458,7 @@ mod probe {
             let back = round % 2 == 1;
             let lane = |index: usize| if back { (lanes[index].1, lanes[index].0) } else { lanes[index] };
             let ((a_from, a_to), (b_from, b_to)) = (lane(0), lane(1));
-            let (a_from, b_from) = chained_start(p, (first, second), (a_from, b_from));
+            let (a_from, b_from) = chained_start(p, (first, second), (a_from, b_from), Duration::from_millis(STILL_LAG_MS + 1000));
             let since = epoch();
             drag(a_from, a_to);
             let first_drop = epoch();
@@ -6526,7 +6535,7 @@ mod probe {
             let back = round % 2 == 1;
             let lane = |index: usize| if back { (lanes[index].1, lanes[index].0) } else { lanes[index] };
             let ((a_from, a_to), (b_from, b_to)) = (lane(0), lane(1));
-            let (a_from, _) = chained_start(p, (first, second), (a_from, b_from));
+            let (a_from, _) = chained_start(p, (first, second), (a_from, b_from), Duration::from_millis(1000));
             let since = epoch();
             drag(a_from, a_to);
             let dropped = epoch();
