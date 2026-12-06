@@ -4821,7 +4821,7 @@ mod probe {
         let from = position(p, name).unwrap_or(subject);
         let to = if (from.0 - subject.0).abs() < 5.0 { aside } else { subject };
         let before = desktop.as_ref().and_then(|desktop| desktop.wallpaper(screen).ok().flatten());
-        let lines = daemon_log(p).lines().count();
+        let since = epoch();
         drag(from, to);
         let dropped = epoch();
         let acted = Instant::now();
@@ -4832,13 +4832,15 @@ mod probe {
         let helper = helpers.iter().min_by(|a, b| a.1.total_cmp(&b.1)).map(|(pid, age, cpu)| format!("helper {pid} age {age:.0} ms at the drop, helper cpu {:.0} ms from the drop to the set", after.iter().find(|(later, _, _)| later == pid).map_or(0.0, |(_, _, later)| later - cpu))).unwrap_or_else(|| "no helper at the drop".to_string());
         let beside = format!("{helper}, {} helpers at the drop, writer threads at the drop {writers:?}", helpers.len());
         let home = p.home.clone();
-        let _ = wait_until(Duration::from_secs(6), || move_line(&new_lines(&fs::read_to_string(home.join("watch.log")).unwrap_or_default(), lines)).is_some());
+        let _ = wait_until(Duration::from_secs(6), || move_line(&stamped_since(&fs::read_to_string(home.join("watch.log")).unwrap_or_default(), since)).is_some());
         std::thread::sleep(Duration::from_millis(800));
-        let log = new_lines(&daemon_log(p), lines);
+        let log = lines_since(p, since);
         let said = move_line(&log);
         if said.is_none() {
-            let shown: Vec<String> = log.iter().take(80).map(|line| line.chars().take(170).collect()).collect();
-            p.line(format!("  - the daemon wrote no line for this move within the wait, its log since the drag began {shown:?}"));
+            p.line(format!("  - the daemon wrote no line for this move within the wait, its log since the drag began {:?}", log_gist(&log)));
+            if let Some(pid) = scooch_pid(p) {
+                stuck(p, pid);
+            }
         }
         Cold {
             tick: log.iter().find(|line| line.contains(" tick ") && line.contains("Rendered")).map(|line| {
@@ -5360,6 +5362,9 @@ mod probe {
     }
 
     fn old_tables(p: &mut Probe, screen: &Screen, name: &str, places: ((f32, f32), (f32, f32))) {
+        std::thread::sleep(DESKTOP_WRITE);
+        let calm = quiet_log(p, Duration::from_millis(1500), Duration::from_secs(12));
+        p.line(format!("- before the tables are rewritten the probe waits {} s for Finder's late write of the desktop folder and the looks after the last drop, the daemon's log quiet after that {calm}", DESKTOP_WRITE.as_secs()));
         let output = state(p)["screens"].as_object().and_then(|screens| screens.values().next().and_then(|entry| entry["output"].as_str().map(PathBuf::from)));
         let prefix = output.as_ref().and_then(|output| output.file_name()).map(|name| format!("{}.", name.to_string_lossy()));
         let file = prefix.and_then(|prefix| fs::read_dir(p.home.join("cache").join("tables")).ok()?.flatten().map(|entry| entry.path()).find(|path| path.extension().is_some_and(|ext| ext == "tables") && path.file_name().is_some_and(|file| file.to_string_lossy().starts_with(&prefix))));
@@ -5373,11 +5378,11 @@ mod probe {
             bytes[body..].copy_from_slice(&sum.to_le_bytes());
             fs::write(file, &bytes).ok()
         });
-        let lines = daemon_log(p).lines().count();
+        let since = epoch();
         let windows = watch_windows();
         let first = cold_drag(p, screen, name, places);
         let samples = stop_windows(windows);
-        let log = new_lines(&daemon_log(p), lines);
+        let log = lines_since(p, since);
         let named = log.iter().any(|line| line.contains("the tables come from another version"));
         let opened = log.iter().any(|line| line.contains(" glide open"));
         let primed_at_drag = log.iter().any(|line| line.contains(" glide primed ") && line.ends_with("at the drag start"));
@@ -5399,6 +5404,7 @@ mod probe {
         }
         p.line(format!("- tables rewritten from version {} to {} {:?}, then a drag: logged another version {named}, new wallpaper {:?} ms, glided {}, a layer opened {opened}, skip {:?}, the drags after it glided {again:?}", scooch_core::TABLES_VERSION, scooch_core::TABLES_VERSION - 1, rewritten.is_some(), first.set, first.glided, first.skip));
         if rewritten.is_none() || !named || first.set.is_none() || first.glided || opened || !again.contains(&true) {
+            p.line(format!("  - the daemon log of the drag over the rewritten tables {:?}", log_gist(&log)));
             p.fail("tables from another version did not give one plain swap at once and then a glide");
         }
     }
@@ -6077,7 +6083,16 @@ mod probe {
     }
 
     fn lines_since(p: &Probe, since: f64) -> Vec<String> {
-        daemon_log(p).lines().filter(|line| stamp_of(line).is_some_and(|at| at >= since)).map(str::to_string).collect()
+        stamped_since(&daemon_log(p), since)
+    }
+
+    fn stamped_since(text: &str, since: f64) -> Vec<String> {
+        text.lines().filter(|line| stamp_of(line).is_some_and(|at| at >= since)).map(str::to_string).collect()
+    }
+
+    fn log_gist(log: &[String]) -> Vec<String> {
+        const KEPT: [&str; 8] = [" tick ", " quick look ", " snapshot icons ", "shown and gliding", " set ", " wake ", " new move came ", " stays on screen"];
+        log.iter().filter(|line| KEPT.iter().any(|kept| line.contains(kept))).take(70).map(|line| line.chars().take(130).collect()).collect()
     }
 
     fn watch_moves<T>(p: &mut Probe, display: u32, expected: usize, act: impl FnOnce(&mut Probe) -> T) -> (T, Watched) {
@@ -6563,6 +6578,7 @@ mod probe {
             if glides.len() < 2 {
                 faults.push(format!("round {} the later listing started no glide of its own, glides sent {}, skipped {skipped:?}", round + 1, glides.len()));
             } else if lag.is_none_or(|lag| lag > LATER_GLIDE_LIMIT_MS) {
+                p.line(format!("  - the daemon log of round {} {:?}", round + 1, log_gist(&log)));
                 faults.push(format!("round {} the glide for the later listing went out {lag:?} ms after Finder answered, more than {LATER_GLIDE_LIMIT_MS} ms", round + 1));
             }
             if looks.iter().any(|(ms, _)| *ms > LOOKS_END_MS) {
