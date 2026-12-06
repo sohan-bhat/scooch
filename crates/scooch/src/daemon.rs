@@ -3011,7 +3011,8 @@ pub mod tests {
         }
 
         fn profile(&self) -> Option<Vec<u8>> {
-            std::thread::sleep(*self.slow_profile.lock().unwrap());
+            let lag = *self.slow_profile.lock().unwrap();
+            std::thread::sleep(lag);
             self.bad_profile.lock().unwrap().then(|| vec![0; 17 << 20])
         }
 
@@ -6752,6 +6753,242 @@ pub mod tests {
         assert!(said.iter().any(|line| line.starts_with(&format!("slid, {}, ", crate::glide::ON_SCREEN))), "{said:?}");
         assert!(said.iter().any(|line| line.starts_with("slid, then the next move glided on from the frame on screen")), "{said:?}");
         assert!(!daemon.glider.lock().unwrap().in_flight());
+    }
+
+    fn plainly(name: &str, listings: &[Vec<Rect>]) -> Vec<u8> {
+        let (daemon, fake, _, _) = glide_rig(name, true);
+        *fake.reduce.lock().unwrap() = true;
+        for icons in listings {
+            fake.place(icons.clone());
+            daemon.tick();
+        }
+        std::fs::read(fake.showing("main")).unwrap()
+    }
+
+    fn drag_drop(daemon: &Daemon, fake: &Fake) -> Signal {
+        *fake.drop_seen.lock().unwrap() = true;
+        fake.drops.fetch_add(1, Ordering::SeqCst);
+        daemon.dragging.store(true, Ordering::SeqCst);
+        let signal = Signal::default();
+        signal.wake();
+        signal
+    }
+
+    fn count(events: &[String], start: &str) -> usize {
+        events.iter().filter(|event| event.starts_with(start)).count()
+    }
+
+    #[test]
+    fn a_listing_that_changes_700_ms_after_a_drop_starts_its_glide_within_150_ms_of_the_change() {
+        let (daemon, fake, _, _) = glide_rig("watch-late", true);
+        fake.place(vec![subject()]);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        fake.events.lock().unwrap().clear();
+        let signal = drag_drop(&daemon, &fake);
+        let later = fake.clone();
+        let moving = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            later.place(vec![moved_subject()]);
+            Instant::now()
+        });
+        daemon.gather(&signal);
+        let made = outcome(&daemon.tick());
+        let changed = moving.join().unwrap();
+        assert_eq!(made, Outcome::Rendered);
+        let glide = when(&fake, "glide ");
+        assert!(glide >= changed, "the glide went out before the listing changed");
+        assert!(glide < changed + Duration::from_millis(150), "the glide went out {:?} after the listing changed", glide.duration_since(changed));
+    }
+
+    #[test]
+    fn three_seconds_after_a_drop_that_changed_nothing_finder_is_asked_nothing_more() {
+        let (daemon, fake, _) = rig("watch-end", vec![screen("main", 0.0, 1.0)]);
+        fake.place(vec![subject()]);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        let before = fake.snapshots.load(Ordering::SeqCst);
+        let signal = drag_drop(&daemon, &fake);
+        let started = Instant::now();
+        daemon.gather(&signal);
+        let took = started.elapsed();
+        let last = Duration::from_millis(LOOKS[LOOKS.len() - 1]);
+        assert!(took >= last && took < last + Duration::from_millis(700), "the looks after the drop took {took:?}");
+        let looks = fake.snapshots.load(Ordering::SeqCst) - before;
+        assert!(looks <= LOOKS.len() && looks >= LOOKS.len() / 2, "{looks} looks after one drop");
+        assert_eq!(outcome(&daemon.tick()), Outcome::Unchanged);
+        assert_eq!(daemon.next_look(), None);
+        assert!(signal.pending.lock().unwrap().due.is_none() && signal.pending.lock().unwrap().last.is_none());
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(fake.snapshots.load(Ordering::SeqCst) - before, looks, "Finder was asked again after the last look");
+    }
+
+    #[test]
+    fn a_drop_that_did_not_begin_on_an_icon_starts_no_looks_past_the_second() {
+        let (daemon, fake, _) = rig("watch-none", vec![screen("main", 0.0, 1.0)]);
+        fake.place(vec![subject()]);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        *fake.drop_seen.lock().unwrap() = true;
+        let signal = Signal::default();
+        signal.wake();
+        daemon.gather(&signal);
+        assert_eq!(daemon.next_look(), None);
+    }
+
+    #[test]
+    fn a_group_finder_reports_in_two_steps_glides_on_and_ends_on_the_final_places_with_no_plain_swap() {
+        let (daemon, fake, script, _) = glide_rig("watch-steps", true);
+        let near = Rect { x: 40.0, y: 36.0, w: 30.0, h: 30.0 };
+        let (first, half, whole) = (vec![subject(), corner()], vec![moved_subject(), corner()], vec![moved_subject(), near]);
+        fake.place(first.clone());
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        fake.events.lock().unwrap().clear();
+        {
+            let mut script = script.lock().unwrap();
+            script.settle_after = Duration::from_millis(1500);
+            script.glided = Some((20, 0));
+            script.glided_after = Duration::from_millis(1800);
+        }
+        fake.place(half.clone());
+        let signal = drag_drop(&daemon, &fake);
+        let (later, rest) = (fake.clone(), whole.clone());
+        let moving = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            later.place(rest);
+            Instant::now()
+        });
+        daemon.gather(&signal);
+        let report = daemon.tick();
+        let changed = moving.join().unwrap();
+        assert_eq!(outcome(&report), Outcome::Rendered);
+        assert!(report.retry, "the later listing did not start another tick");
+        assert!(daemon.glider.lock().unwrap().in_flight(), "the layer was closed before the later listing {:?}", events(&fake));
+        script.lock().unwrap().settle_after = Duration::ZERO;
+        signal.wake();
+        daemon.gather(&signal);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        let seen = events(&fake);
+        let second = fake.events.lock().unwrap().iter().filter(|(event, _)| event.starts_with("glide 1 ")).map(|(_, at)| *at).nth(1).unwrap_or_else(|| panic!("no second glide in {seen:?}"));
+        assert!(second < changed + Duration::from_millis(250), "the second glide went out {:?} after the later listing", second.duration_since(changed));
+        assert_eq!((count(&seen, "open"), count(&seen, "glide 1 "), count(&seen, "close 1"), count(&seen, "set "), count(&seen, "quit")), (1, 2, 1, 2, 0), "{seen:?}");
+        assert!(at(&seen, "open 1") < at(&seen, "set ") && seen.iter().rposition(|event| event.starts_with("set ")).unwrap_or(0) < at(&seen, "close 1"), "{seen:?}");
+        let said = daemon.glider.lock().unwrap().said.clone();
+        assert!(!said.iter().skip_while(|line| !line.starts_with("open ")).any(|line| line.starts_with("skipped")), "{said:?}");
+        assert!(said.iter().any(|line| line.starts_with(&format!("slid, {}, ", crate::glide::ON_SCREEN))), "{said:?}");
+        assert_eq!(std::fs::read(fake.showing("main")).unwrap(), plainly("watch-steps-plain", &[first, half, whole]));
+        assert!(!daemon.glider.lock().unwrap().in_flight());
+    }
+
+    fn overtaken_rig(name: &str, next: Vec<Rect>) -> (Arc<Daemon>, Arc<Fake>, Signal, PathBuf, Instant) {
+        overtaken_in(name, next, false)
+    }
+
+    fn overtaken_in(name: &str, next: Vec<Rect>, drawing: bool) -> (Arc<Daemon>, Arc<Fake>, Signal, PathBuf, Instant) {
+        let (daemon, fake, script, _) = marked_rig(name);
+        fake.place(vec![subject()]);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        let old = fake.showing("main");
+        fake.events.lock().unwrap().clear();
+        {
+            let mut script = script.lock().unwrap();
+            script.glided = Some((20, 0));
+            script.glided_after = Duration::from_millis(1800);
+        }
+        if drawing {
+            *daemon.draw_lag.lock().unwrap() = Duration::from_millis(800);
+        } else {
+            *fake.slow_profile.lock().unwrap() = Duration::from_millis(800);
+        }
+        fake.place(vec![moved_subject()]);
+        let daemon = Arc::new(daemon);
+        let ticking = daemon.clone();
+        let first = std::thread::spawn(move || ticking.tick());
+        assert!(wait_for(&fake, if drawing { "draft main" } else { "drawn main" }), "{:?}", events(&fake));
+        *daemon.draw_lag.lock().unwrap() = Duration::ZERO;
+        fake.place(next);
+        let signal = drag_drop(&daemon, &fake);
+        let dropped = Instant::now();
+        let report = first.join().unwrap();
+        assert_eq!(outcome(&report), Outcome::Overtaken, "{:?}", events(&fake));
+        assert!(report.retry);
+        assert!(dropped.elapsed() < Duration::from_millis(400), "the tick of the move before went on for {:?} after the next drop", dropped.elapsed());
+        assert_eq!(count(&events(&fake), "set "), 0, "{:?}", events(&fake));
+        assert_eq!(daemon.store.load().screens["main"].output.as_ref(), Some(&old));
+        *fake.slow_profile.lock().unwrap() = Duration::ZERO;
+        (daemon, fake, signal, old, dropped)
+    }
+
+    #[test]
+    fn a_drop_during_the_still_of_the_move_before_glides_on_at_once_and_the_last_set_picture_is_the_final_one() {
+        let last = vec![Rect { x: 40.0, ..moved_subject() }];
+        let (daemon, fake, signal, old, dropped) = overtaken_rig("overtake", last.clone());
+        daemon.gather(&signal);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        let seen = events(&fake);
+        let second = fake.events.lock().unwrap().iter().filter(|(event, _)| event.starts_with("glide 1 ")).map(|(_, at)| *at).nth(1).unwrap_or_else(|| panic!("no second glide in {seen:?}"));
+        assert!(second < dropped + Duration::from_millis(400), "the glide of the next drop went out {:?} after that drop", second.duration_since(dropped));
+        assert_eq!((count(&seen, "open"), count(&seen, "glide 1 true true"), count(&seen, "set "), count(&seen, "close 1"), count(&seen, "quit")), (1, 2, 1, 1, 0), "{seen:?}");
+        let (glide, set, settle, close) = (seen.iter().rposition(|event| event.starts_with("glide 1 ")).unwrap_or(0), at(&seen, "set "), at(&seen, "settle 1 "), at(&seen, "close 1"));
+        assert!(glide < set && set < settle && settle < close, "{seen:?}");
+        let new = fake.showing("main");
+        assert!(new != old && seen[settle] == format!("settle 1 {}", name_of(&new)), "{seen:?}");
+        assert_eq!(daemon.store.load().screens["main"].output.as_ref(), Some(&new));
+        assert_eq!(std::fs::read(&new).unwrap(), plainly("overtake-plain", &[vec![subject()], last]));
+        let said = daemon.glider.lock().unwrap().said.clone();
+        assert!(said.iter().any(|line| line.starts_with(&format!("slid, {}, ", crate::glide::ON_SCREEN))), "{said:?}");
+        assert!(!daemon.glider.lock().unwrap().in_flight() && daemon.heading.lock().unwrap().is_empty());
+        assert_eq!(held_tables(&daemon).iter().filter(|path| path.extension().is_some_and(|ext| ext == "tables")).count(), 1, "{:?}", held_tables(&daemon));
+    }
+
+    #[test]
+    fn a_drop_while_the_still_of_the_move_before_is_drawn_makes_its_tables_and_glides_on_before_that_still_is_done() {
+        let last = vec![Rect { x: 40.0, ..moved_subject() }];
+        let (daemon, fake, signal, old, dropped) = overtaken_in("overtake-draw", last.clone(), true);
+        daemon.gather(&signal);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        let seen = events(&fake);
+        let second = fake.events.lock().unwrap().iter().filter(|(event, _)| event.starts_with("glide 1 ")).map(|(_, at)| *at).nth(1).unwrap_or_else(|| panic!("no second glide in {seen:?}"));
+        assert!(second < dropped + Duration::from_millis(400), "the glide of the next drop went out {:?} after that drop, behind the still of the move before", second.duration_since(dropped));
+        assert_eq!((count(&seen, "open"), count(&seen, "glide 1 true true"), count(&seen, "set "), count(&seen, "close 1"), count(&seen, "quit")), (1, 2, 1, 1, 0), "{seen:?}");
+        let new = fake.showing("main");
+        assert!(new != old);
+        assert_eq!(std::fs::read(&new).unwrap(), plainly("overtake-draw-plain", &[vec![subject()], last]));
+        assert!(!daemon.glider.lock().unwrap().in_flight() && daemon.heading.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_drop_during_the_still_that_puts_the_icons_back_glides_back_and_sets_nothing() {
+        let (daemon, fake, signal, old, _) = overtaken_rig("overtake-back", vec![subject()]);
+        daemon.gather(&signal);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Kept);
+        let seen = events(&fake);
+        assert_eq!((count(&seen, "open"), count(&seen, "glide 1 true true"), count(&seen, "set "), count(&seen, "close 1"), count(&seen, "quit")), (1, 2, 0, 1, 0), "{seen:?}");
+        assert!(seen.contains(&format!("settle 1 {}", name_of(&old))), "{seen:?}");
+        assert_eq!(fake.showing("main"), old);
+        assert!(!daemon.glider.lock().unwrap().in_flight() && daemon.heading.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_layer_left_gliding_by_an_overtaken_move_is_closed_when_the_next_move_cannot_glide() {
+        let last = vec![Rect { x: 40.0, ..moved_subject() }];
+        let (daemon, fake, signal, old, _) = overtaken_rig("overtake-plain-next", last.clone());
+        *fake.reduce.lock().unwrap() = true;
+        daemon.gather(&signal);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        let seen = events(&fake);
+        assert_eq!((count(&seen, "glide 1 "), count(&seen, "set "), count(&seen, "close 1")), (1, 1, 1), "{seen:?}");
+        assert!(at(&seen, "close 1") < at(&seen, "set "), "the layer of the overtaken move still covered the screen at the plain set {seen:?}");
+        let new = fake.showing("main");
+        assert!(new != old);
+        assert_eq!(std::fs::read(&new).unwrap(), plainly("overtake-plain-next-plain", &[vec![subject()], last]));
+        assert!(!daemon.glider.lock().unwrap().in_flight() && daemon.heading.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_flip_check_runs_after_the_glide_command_and_the_set() {
+        let (daemon, fake, _, _) = marked_rig("flip-late");
+        let (report, events) = moved_again(&daemon, &fake);
+        assert_eq!(outcome(&report), Outcome::Rendered);
+        let (glide, set, flip) = (at(&events, "glide "), at(&events, "set "), at(&events, "flip main"));
+        assert!(glide < flip && set < flip, "{events:?}");
     }
 
     #[test]

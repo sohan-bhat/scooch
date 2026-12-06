@@ -2019,8 +2019,11 @@ pub mod tests {
             self.living()?;
             let held = |path: &Path| crate::live::shelf::has(path) || path.exists();
             self.say(format!("glide {id} {} {}", held(a), held(b)));
-            let due = Instant::now() + self.script().glided_after;
-            self.glides.push((id, due));
+            let now = Instant::now();
+            for (_, due) in self.glides.iter_mut().filter(|(pending, _)| *pending == id) {
+                *due = now;
+            }
+            self.glides.push((id, now + self.script().glided_after));
             if self.script().dies_after_glide {
                 self.dead = true;
             }
