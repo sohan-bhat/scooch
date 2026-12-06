@@ -12,6 +12,60 @@ pub struct Session {
     held: Option<Held>,
     kept: Option<(u64, (u32, u32), Arc<look::Belonging>)>,
     seen: Option<(Analysis, u64)>,
+    turn: u64,
+}
+
+/// A still that `Session::still_begin` left to draw. `draw` needs no session, so the session is free for the tables of a newer scene while this still is drawn.
+pub struct Draft {
+    turn: u64,
+    bundle: Arc<Bundle>,
+    picture: Arc<RgbImage>,
+    still: Option<Arc<RgbImage>>,
+    owed: Option<Owed>,
+    grid: (usize, usize),
+    placement: Placement,
+    scene: Scene,
+    options: Options,
+}
+
+/// The still a `Draft` drew. `Session::still_end` takes this still into the session when the session still holds the scene the draft was begun for.
+pub struct Drawn {
+    turn: u64,
+    still: Arc<RgbImage>,
+    redraw: Option<Vec<bool>>,
+}
+
+impl Draft {
+    /// Draws the still. The pixels are the ones `Session::still_shared` gives for the same call.
+    pub fn draw(self, analysis: &Analysis) -> Drawn {
+        let Draft { turn, bundle, picture, still, owed, grid, placement, scene, options } = self;
+        match (still, owed) {
+            (Some(still), Some((cells, around))) if around.is_empty() => Drawn { turn, still, redraw: Some(cells) },
+            (Some(still), Some(owed)) => {
+                let mut still = Arc::try_unwrap(still).unwrap_or_else(|shared| (*shared).clone());
+                let redraw = touch(&picture, &bundle, &mut still, grid, (scene.width, scene.height), owed);
+                Drawn { turn, still: Arc::new(still), redraw: Some(redraw) }
+            }
+            (Some(still), None) => Drawn { turn, still, redraw: Some(Vec::new()) },
+            (None, _) => {
+                let base = Arc::try_unwrap(picture).unwrap_or_else(|shared| (*shared).clone());
+                let still = if scenery::active(&scene, &options) {
+                    let (mut shown, layer) = bundle::finish(&bundle, &bundle, 0.0, base, None);
+                    paint::composite(&mut shown, &layer);
+                    shown
+                } else {
+                    render::finish_plain(base, analysis, &placement, &scene, &options)
+                };
+                Drawn { turn, still: Arc::new(still), redraw: None }
+            }
+        }
+    }
+}
+
+impl Drawn {
+    pub fn still(&self) -> Arc<RgbImage> {
+        Arc::clone(&self.still)
+    }
 }
 
 /// A belonging map handed from one session to another, with the picture it was worked out for.
@@ -52,10 +106,13 @@ struct Held {
     parts: Parts,
     bundle: Arc<Bundle>,
     still: Option<Arc<RgbImage>>,
-    picture: Option<RgbImage>,
+    picture: Option<Arc<RgbImage>>,
     redraw: Option<Vec<bool>>,
+    owed: Option<Owed>,
     shrunk: bool,
 }
+
+type Owed = (Vec<bool>, Vec<Area>);
 
 fn glance(width: u32, height: u32, bytes: &[u8]) -> u64 {
     let (words, rest) = bytes.as_chunks::<32>();
@@ -115,6 +172,7 @@ impl Session {
     }
 
     pub fn forget(&mut self) {
+        self.turn = self.turn.wrapping_add(1);
         self.held = None;
         self.kept = None;
         self.seen = None;
@@ -244,6 +302,45 @@ impl Session {
         (Arc::clone(&held.bundle), still)
     }
 
+    /// The tables of this scene at once and the still either finished or left as a `Draft`. The session holds the still only after `still_end`, so a caller that never draws the draft loses nothing: the next still call draws what is owed.
+    pub fn still_begin(&mut self, image: &RgbImage, analysis: &Analysis, placement: &Placement, scene: &Scene, options: &Options) -> (Arc<Bundle>, Result<Arc<RgbImage>, Draft>) {
+        let turn = self.turn.wrapping_add(1);
+        let Some(held) = self.advance::<false>(image, analysis, placement, scene, options) else {
+            let (bundle, still) = render::still(image, analysis, placement, scene, options);
+            return (Arc::new(bundle), Ok(Arc::new(still)));
+        };
+        if !held.shrunk && held.bundle.canvas.is_empty() {
+            Arc::make_mut(&mut held.bundle).canvas = image.as_raw().clone();
+        }
+        if let (Some(still), None) = (held.still.as_ref(), held.owed.as_ref()) {
+            return (Arc::clone(&held.bundle), Ok(Arc::clone(still)));
+        }
+        let framed = &held.parts.framed;
+        let picture = match held.picture.as_ref() {
+            Some(picture) => Arc::clone(picture),
+            None => {
+                let picture = Arc::new(first_picture(held, image, scene, options));
+                held.picture = Some(Arc::clone(&picture));
+                picture
+            }
+        };
+        let draft = Draft { turn, bundle: Arc::clone(&held.bundle), picture, still: held.still.clone(), owed: held.owed.clone(), grid: (framed.grid.w, framed.grid.h), placement: framed.placement.clone(), scene: scene.clone(), options: *options };
+        (Arc::clone(&held.bundle), Err(draft))
+    }
+
+    /// Takes the still a draft drew into the session when no call changed the session since `still_begin`, and gives the still back either way.
+    pub fn still_end(&mut self, drawn: Drawn) -> Arc<RgbImage> {
+        let Drawn { turn, still, redraw } = drawn;
+        if turn == self.turn {
+            if let Some(held) = self.held.as_mut() {
+                held.still = Some(Arc::clone(&still));
+                held.redraw = redraw;
+                held.owed = None;
+            }
+        }
+        still
+    }
+
     pub fn tables_shared(&mut self, image: &RgbImage, analysis: &Analysis, placement: &Placement, scene: &Scene, options: &Options) -> Arc<Bundle> {
         let Some(held) = self.advance::<false>(image, analysis, placement, scene, options) else {
             return Arc::new(crate::bundle(image, analysis, placement, scene, options));
@@ -255,6 +352,7 @@ impl Session {
     }
 
     fn advance<const DRAW: bool>(&mut self, image: &RgbImage, analysis: &Analysis, placement: &Placement, scene: &Scene, options: &Options) -> Option<&mut Held> {
+        self.turn = self.turn.wrapping_add(1);
         let (sw, sh) = image.dimensions();
         if sw == 0 || sh == 0 || scene.width == 0 || scene.height == 0 {
             self.held = None;
@@ -275,10 +373,12 @@ impl Session {
             _ => build(image, analysis, placement, scene, options, key, (None, fitting(None, spare, (sw, sh), stamp()))),
         };
         let mut held = held;
-        if !DRAW {
-            held.still = None;
-        } else if held.still.is_none() {
+        if DRAW && held.still.is_none() {
             paint_still(&mut held, image, analysis, scene, options);
+        } else if DRAW {
+            if let Some(owed) = held.owed.take() {
+                patch(&mut held, scene, owed);
+            }
         }
         self.held = Some(held);
         self.held.as_mut()
@@ -310,29 +410,36 @@ fn build(image: &RgbImage, analysis: &Analysis, placement: &Placement, scene: &S
     let canvas = std::mem::replace(&mut parts.framed.canvas, RgbImage::new(0, 0)).into_raw();
     out.canvas = if shrunk { canvas } else { Vec::new() };
     parts.settle();
-    Held { image: image_key, source: image.dimensions(), analysis: analysis_key, placement: placement.clone(), options: *options, scene: scene.clone(), parts, bundle: Arc::new(out), still: None, picture: None, redraw: None, shrunk }
+    Held { image: image_key, source: image.dimensions(), analysis: analysis_key, placement: placement.clone(), options: *options, scene: scene.clone(), parts, bundle: Arc::new(out), still: None, picture: None, redraw: None, owed: None, shrunk }
+}
+
+fn first_picture(h: &Held, image: &RgbImage, scene: &Scene, options: &Options) -> RgbImage {
+    let framed = &h.parts.framed;
+    if scenery::active(scene, options) {
+        let canvas: &[u8] = if h.shrunk { &h.bundle.canvas } else { image.as_raw() };
+        render::picture((canvas, h.bundle.canvas_width, h.bundle.canvas_height), (&framed.xmap, &framed.ymap), framed.ratio, (scene.width, scene.height))
+    } else {
+        render::plain(image, &framed.placement, scene.width, scene.height)
+    }
 }
 
 fn paint_still(h: &mut Held, image: &RgbImage, analysis: &Analysis, scene: &Scene, options: &Options) {
+    let picture = match h.picture.take() {
+        Some(picture) => picture,
+        None => Arc::new(first_picture(h, image, scene, options)),
+    };
     let framed = &h.parts.framed;
-    let picture = h.picture.take().unwrap_or_else(|| {
-        if scenery::active(scene, options) {
-            let canvas: &[u8] = if h.shrunk { &h.bundle.canvas } else { image.as_raw() };
-            render::picture((canvas, h.bundle.canvas_width, h.bundle.canvas_height), (&framed.xmap, &framed.ymap), framed.ratio, (scene.width, scene.height))
-        } else {
-            render::plain(image, &framed.placement, scene.width, scene.height)
-        }
-    });
     let still = if scenery::active(scene, options) {
-        let (mut shown, layer) = bundle::finish(&h.bundle, &h.bundle, 0.0, picture.clone(), None);
+        let (mut shown, layer) = bundle::finish(&h.bundle, &h.bundle, 0.0, (*picture).clone(), None);
         paint::composite(&mut shown, &layer);
         shown
     } else {
-        render::finish_plain(picture.clone(), analysis, &framed.placement, scene, options)
+        render::finish_plain((*picture).clone(), analysis, &framed.placement, scene, options)
     };
     h.picture = Some(picture);
     h.still = Some(Arc::new(still));
     h.redraw = None;
+    h.owed = None;
 }
 
 fn fitting(held: Option<Arc<look::Belonging>>, spare: Option<Arc<look::Belonging>>, source: (u32, u32), stamp: u64) -> Option<Arc<look::Belonging>> {
@@ -363,6 +470,7 @@ fn shift<const DRAW: bool>(mut h: Held, image: &RgbImage, analysis: &Analysis, s
             out.ramps = bundle::ramps(unit);
         }
         h.still = None;
+        h.owed = None;
         h.scene = scene.clone();
         h.redraw = None;
         return h;
@@ -456,28 +564,52 @@ fn lean<const DRAW: bool>(h: &mut Held, analysis: &Analysis, scene: &Scene, move
     let mut around: Vec<Area> = halves.iter().map(|a| area::grow(*a, margin, w, hh)).collect();
     around.extend(boxes.iter().map(|a| area::grow(*a, 3, w, hh)));
     let around = area::merge(around);
-    let Some(picture) = h.picture.as_ref().filter(|_| DRAW && h.still.is_some()) else {
+    if h.picture.is_none() || h.still.is_none() {
         h.still = None;
         h.redraw = None;
-        return true;
-    };
-    if around.is_empty() {
-        h.redraw = Some(redraw);
+        h.owed = None;
         return true;
     }
-    let width = scene.width as usize;
+    let owed = match h.owed.take() {
+        Some((mut cells, mut areas)) => {
+            cells.iter_mut().zip(&redraw).for_each(|(cell, more)| *cell |= *more);
+            areas.extend(around);
+            (cells, area::merge(areas))
+        }
+        None => (redraw, around),
+    };
+    if DRAW {
+        patch(h, scene, owed);
+    } else {
+        h.owed = Some(owed);
+        h.redraw = None;
+    }
+    true
+}
+
+fn patch(h: &mut Held, scene: &Scene, (redraw, around): Owed) {
+    let Some(picture) = h.picture.as_ref() else { return };
+    if around.is_empty() {
+        h.redraw = Some(redraw);
+        return;
+    }
+    let grid = h.parts.framed.grid;
+    let Some(still) = h.still.as_mut() else { return };
+    h.redraw = Some(touch(picture, &h.bundle, Arc::make_mut(still), (grid.w, grid.h), (scene.width, scene.height), (redraw, around)));
+}
+
+fn touch(picture: &RgbImage, bundle: &Bundle, still: &mut RgbImage, (w, hh): (usize, usize), (across, down): (u32, u32), (redraw, around): Owed) -> Vec<bool> {
+    let width = across as usize;
     let scope = Scope::new(redraw, &around, w, hh);
-    let mut work = RgbImage::new(scene.width, scene.height);
+    let mut work = RgbImage::new(across, down);
     let from = picture.as_raw();
     work.par_chunks_mut(width * 3).enumerate().for_each(|(y, line)| {
         for (x0, x1) in Scope::ranges(&scope.need, w, y, width) {
             line[x0 * 3..x1 * 3].copy_from_slice(&from[(y * width + x0) * 3..(y * width + x1) * 3]);
         }
     });
-    let (shown, layer) = bundle::finish(&h.bundle, &h.bundle, 0.0, work, Some(&scope));
+    let (shown, layer) = bundle::finish(bundle, bundle, 0.0, work, Some(&scope));
     let (shown, layer) = (shown.as_raw(), layer.as_raw());
-    let Some(still) = h.still.as_mut() else { return true };
-    let still: &mut RgbImage = Arc::make_mut(still);
     let still: &mut [u8] = still;
     still.par_chunks_mut(width * 3).enumerate().for_each(|(y, line)| {
         for (x0, x1) in Scope::ranges(&scope.redraw, w, y, width) {
@@ -488,6 +620,5 @@ fn lean<const DRAW: bool>(h: &mut Held, analysis: &Analysis, scene: &Scene, move
             }
         }
     });
-    h.redraw = Some(scope.redraw);
-    true
+    scope.redraw
 }
