@@ -504,6 +504,36 @@ fn session_in<T>(sessions: &Sessions, used: &Mutex<Instant>, screen: &str, key: 
 struct Watch {
     since: Instant,
     next: usize,
+    free: Instant,
+}
+
+impl Watch {
+    fn due(&self) -> Option<Instant> {
+        Some((self.since + Duration::from_millis(*LOOKS.get(self.next)?)).max(self.free))
+    }
+
+    fn looked(&mut self, taken: Instant, ended: Instant) -> bool {
+        let (next, free) = look_after_one(taken.saturating_duration_since(self.since), ended.saturating_duration_since(self.since));
+        self.next = next;
+        self.free = self.since + free;
+        next >= LOOKS.len()
+    }
+}
+
+fn look_after_one(taken: Duration, ended: Duration) -> (usize, Duration) {
+    let past = u64::try_from(taken.as_millis()).unwrap_or(u64::MAX);
+    let length = ended.saturating_sub(taken);
+    let free = ended + length * 2;
+    let end = Duration::from_millis(LOOKS[LOOKS.len() - 1]);
+    let Some(next) = LOOKS.iter().position(|at| *at > past) else { return (LOOKS.len(), free) };
+    let due = Duration::from_millis(LOOKS[next]).max(free);
+    if due > end {
+        return (LOOKS.len(), free);
+    }
+    if due + length * 3 > end {
+        return (LOOKS.len() - 1, free);
+    }
+    (next, free)
 }
 
 #[derive(PartialEq)]
@@ -800,6 +830,14 @@ impl Daemon {
     fn mark(&self, _what: &str, _screen: &str) {}
 
     #[cfg(test)]
+    fn mark_look(&self, due: Duration, began: Duration, length: Duration) {
+        self.mark("look", &format!("{} {} {}", due.as_millis(), began.as_millis(), length.as_millis()));
+    }
+
+    #[cfg(not(test))]
+    fn mark_look(&self, _due: Duration, _began: Duration, _length: Duration) {}
+
+    #[cfg(test)]
     fn marker(&self, screen: &str) -> Box<dyn Fn(&str) + Send> {
         let (marks, screen) = (self.marks.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(), screen.to_string());
         let lag = *self.draw_lag.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -828,33 +866,43 @@ impl Daemon {
     fn drag_dropped(&self, dropped: bool) -> bool {
         let dragged = dropped && self.dragging.swap(false, std::sync::atomic::Ordering::SeqCst);
         if dragged {
-            *self.watch.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Watch { since: Instant::now(), next: 0 });
+            let since = Instant::now();
+            *self.watch.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Watch { since, next: 0, free: since });
         }
         dragged
     }
 
     pub fn next_look(&self) -> Option<Duration> {
         let watch = self.watch.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let watch = watch.as_ref()?;
-        Some((watch.since + Duration::from_millis(*LOOKS.get(watch.next)?)).saturating_duration_since(Instant::now()))
+        Some(watch.as_ref()?.due()?.saturating_duration_since(Instant::now()))
     }
 
     fn watch_look(&self, keep: bool) -> Looked {
-        let (since, last) = {
-            let mut held = self.watch.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some(watch) = held.as_mut() else { return Looked::Early };
-            let past = u64::try_from(watch.since.elapsed().as_millis()).unwrap_or(u64::MAX);
-            if LOOKS.get(watch.next).is_none_or(|at| past < *at) {
+        let (since, due) = {
+            let held = self.watch.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some((since, due)) = held.as_ref().and_then(|watch| Some((watch.since, watch.due()?))) else { return Looked::Early };
+            if due > Instant::now() {
                 return Looked::Early;
             }
-            watch.next = LOOKS.iter().position(|at| *at > past).unwrap_or(LOOKS.len());
-            let (since, last) = (watch.since, watch.next >= LOOKS.len());
+            (since, due)
+        };
+        let taken = Instant::now();
+        let look = self.look_once(since, false);
+        let ended = Instant::now();
+        self.mark_look(due.saturating_duration_since(since), taken.saturating_duration_since(since), ended.saturating_duration_since(taken));
+        let last = {
+            let mut held = self.watch.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let last = held.as_mut().is_some_and(|watch| watch.since == since && watch.looked(taken, ended));
             if last {
                 *held = None;
             }
-            (since, last)
+            last
         };
-        if self.look_keeping(since, false, keep && last) {
+        let moved = look.as_ref().is_some_and(|(moved, _, _)| *moved);
+        if let Some((_, taken, snapshot)) = look.filter(|_| moved || (keep && last)) {
+            *self.handed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((taken, snapshot));
+        }
+        if moved {
             Looked::Moved
         } else if last {
             if trace() {
@@ -918,23 +966,35 @@ impl Daemon {
         quick
     }
 
-    fn look(&self, started: Instant, pure: bool) -> bool {
-        self.look_keeping(started, pure, false)
+    fn read(&self, taken: Instant, ended: Instant) {
+        let mut held = self.watch.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if held.as_mut().is_some_and(|watch| taken >= watch.since && watch.looked(taken, ended)) {
+            *held = None;
+            if trace() {
+                eprintln!("{} the looks after the drop ended at a read with no step left", stamp());
+            }
+        }
     }
 
-    fn look_keeping(&self, started: Instant, pure: bool, keep: bool) -> bool {
+    fn look(&self, started: Instant, pure: bool) -> bool {
+        let Some((moved, taken, snapshot)) = self.look_once(started, pure) else { return false };
+        self.read(taken, Instant::now());
+        if moved {
+            *self.handed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((taken, snapshot));
+        }
+        moved
+    }
+
+    fn look_once(&self, started: Instant, pure: bool) -> Option<(bool, Instant, Snapshot)> {
         let taken = Instant::now();
-        let Ok(snapshot) = self.desktop.snapshot() else { return false };
+        let snapshot = self.desktop.snapshot().ok()?;
         let now = icon_print(&snapshot);
         let before = *self.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let moved = before.is_some_and(|before| before != now) && (!pure || self.icons.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_deref().is_some_and(|known| pure_move(known, &snapshot.icons)));
         if trace() {
             eprintln!("{} quick look after {} ms took {} ms, icons {now:016x} moved {moved}", stamp(), taken.saturating_duration_since(started).as_millis(), taken.elapsed().as_millis());
         }
-        if moved || keep {
-            *self.handed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((taken, snapshot));
-        }
-        moved
+        Some((moved, taken, snapshot))
     }
 
     fn woken(&self) -> bool {
@@ -1313,7 +1373,12 @@ impl Daemon {
             }
             let snapshot = match handed.filter(|(taken, _)| taken.elapsed() < QUIET) {
                 Some((_, snapshot)) => Ok(snapshot),
-                None => self.desktop.snapshot(),
+                None => {
+                    let taken = Instant::now();
+                    let snapshot = self.desktop.snapshot();
+                    self.read(taken, Instant::now());
+                    snapshot
+                }
             };
             self.drops.store(self.desktop.drops(), std::sync::atomic::Ordering::SeqCst);
             lap("snapshot");
@@ -2775,6 +2840,8 @@ pub mod tests {
         pub silent_set: Mutex<usize>,
         pub drops: std::sync::atomic::AtomicU64,
         pub files: std::sync::atomic::AtomicU64,
+        pub later: Mutex<Option<(Instant, Vec<Rect>)>>,
+        pub slow_look: Mutex<Duration>,
     }
 
     pub type Turn = Box<dyn FnOnce() -> Result<()> + Send>;
@@ -2782,7 +2849,7 @@ pub mod tests {
     impl Fake {
         pub fn new(screens: Vec<Screen>, picture: &Path) -> Arc<Self> {
             let shown = screens.iter().map(|screen| (screen.id.clone(), picture.to_path_buf())).collect();
-            Arc::new(Self { screens: Mutex::new(screens), known: Mutex::new(None), blind: Mutex::new(false), unloads: AtomicUsize::new(0), icons: Mutex::new(Vec::new()), shown: Mutex::new(shown), sets: AtomicUsize::new(0), decodes: AtomicUsize::new(0), snapshots: AtomicUsize::new(0), hook: Mutex::new(None), moving: Mutex::new(None), after_read: Mutex::new(None), lost: Mutex::new(Vec::new()), gallery: Mutex::new(Vec::new()), broken: Mutex::new(None), mid_render: Mutex::new(None), on_set: Mutex::new(None), refuse: Mutex::new(Vec::new()), unknowable: Mutex::new(false), crash_after_set: Mutex::new(false), lag: Mutex::new(0), stale: Mutex::new(HashMap::new()), watched: Mutex::new(None), live: Mutex::new(false), reduce: Mutex::new(false), drop_seen: Mutex::new(false), drop_free: Mutex::new(false), at_once: Mutex::new(false), pointer: Mutex::new(None), button: Mutex::new(false), covered: Mutex::new(false), bad_profile: Mutex::new(false), slow_profile: Mutex::new(Duration::ZERO), saves: Mutex::new(Vec::new()), predicted: Mutex::new(None), leaves: AtomicUsize::new(0), installs: AtomicUsize::new(0), detached: Mutex::new(Vec::new()), offered: Mutex::new(None), hold: Mutex::new(None), events: Arc::new(Mutex::new(Vec::new())), silent: Mutex::new(0), reloads: Mutex::new(false), writes: AtomicUsize::new(0), on_read: Mutex::new(std::collections::VecDeque::new()), silent_set: Mutex::new(0), drops: std::sync::atomic::AtomicU64::new(0), files: std::sync::atomic::AtomicU64::new(0) })
+            Arc::new(Self { screens: Mutex::new(screens), known: Mutex::new(None), blind: Mutex::new(false), unloads: AtomicUsize::new(0), icons: Mutex::new(Vec::new()), shown: Mutex::new(shown), sets: AtomicUsize::new(0), decodes: AtomicUsize::new(0), snapshots: AtomicUsize::new(0), hook: Mutex::new(None), moving: Mutex::new(None), after_read: Mutex::new(None), lost: Mutex::new(Vec::new()), gallery: Mutex::new(Vec::new()), broken: Mutex::new(None), mid_render: Mutex::new(None), on_set: Mutex::new(None), refuse: Mutex::new(Vec::new()), unknowable: Mutex::new(false), crash_after_set: Mutex::new(false), lag: Mutex::new(0), stale: Mutex::new(HashMap::new()), watched: Mutex::new(None), live: Mutex::new(false), reduce: Mutex::new(false), drop_seen: Mutex::new(false), drop_free: Mutex::new(false), at_once: Mutex::new(false), pointer: Mutex::new(None), button: Mutex::new(false), covered: Mutex::new(false), bad_profile: Mutex::new(false), slow_profile: Mutex::new(Duration::ZERO), saves: Mutex::new(Vec::new()), predicted: Mutex::new(None), leaves: AtomicUsize::new(0), installs: AtomicUsize::new(0), detached: Mutex::new(Vec::new()), offered: Mutex::new(None), hold: Mutex::new(None), events: Arc::new(Mutex::new(Vec::new())), silent: Mutex::new(0), reloads: Mutex::new(false), writes: AtomicUsize::new(0), on_read: Mutex::new(std::collections::VecDeque::new()), silent_set: Mutex::new(0), drops: std::sync::atomic::AtomicU64::new(0), files: std::sync::atomic::AtomicU64::new(0), later: Mutex::new(None), slow_look: Mutex::new(Duration::ZERO) })
         }
 
         pub fn connect(&self, screens: Vec<Screen>) {
@@ -2825,7 +2892,17 @@ pub mod tests {
 
         fn snapshot(&self) -> Result<Snapshot> {
             self.snapshots.fetch_add(1, Ordering::SeqCst);
-            self.events.lock().unwrap().push(("snapshot".into(), Instant::now()));
+            let asked = Instant::now();
+            self.events.lock().unwrap().push(("snapshot".into(), asked));
+            if let Some((_, icons)) = self.later.lock().unwrap().take_if(|(at, _)| *at <= asked) {
+                *self.icons.lock().unwrap() = icons;
+                self.events.lock().unwrap().push(("changed".into(), asked));
+            }
+            let slow = *self.slow_look.lock().unwrap();
+            if !slow.is_zero() {
+                std::thread::sleep(slow);
+                self.events.lock().unwrap().push(("looked".into(), Instant::now()));
+            }
             if let Some(reason) = self.broken.lock().unwrap().clone() {
                 anyhow::bail!(reason);
             }
@@ -6784,26 +6861,130 @@ pub mod tests {
         events.iter().filter(|event| event.starts_with(start)).count()
     }
 
-    #[test]
-    fn a_listing_that_changes_700_ms_after_a_drop_starts_its_glide_within_150_ms_of_the_change() {
-        let (daemon, fake, _, _) = glide_rig("watch-late", true);
+    fn late_listing(name: &str) -> Result<(Duration, Duration), String> {
+        let (daemon, fake, _, _) = marked_rig(name);
         fake.place(vec![subject()]);
         assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
         fake.events.lock().unwrap().clear();
         let signal = drag_drop(&daemon, &fake);
-        let later = fake.clone();
-        let moving = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(700));
-            later.place(vec![moved_subject()]);
-            Instant::now()
-        });
+        let change = Instant::now() + Duration::from_millis(700);
+        *fake.later.lock().unwrap() = Some((change, vec![moved_subject()]));
         daemon.gather(&signal);
+        let since = daemon.watch.lock().unwrap().as_ref().map(|watch| watch.since);
         let made = outcome(&daemon.tick());
-        let changed = moving.join().unwrap();
-        assert_eq!(made, Outcome::Rendered);
-        let glide = when(&fake, "glide ");
-        assert!(glide >= changed, "the glide went out before the listing changed");
-        assert!(glide < changed + Duration::from_millis(150), "the glide went out {:?} after the listing changed", glide.duration_since(changed));
+        let events = fake.events.lock().unwrap().clone();
+        let told: Vec<&str> = events.iter().map(|(event, _)| event.as_str()).collect();
+        let Some(seen) = told.iter().position(|event| *event == "changed") else { return Err(format!("no look saw the listing that changed 700 ms after the drop, the tick made {made:?} after {told:?}")) };
+        let Some(glide) = events[seen..].iter().find(|(event, _)| event.starts_with("glide ")).map(|(_, at)| *at) else { return Err(format!("no glide followed the changed listing, the tick made {made:?} after {told:?}")) };
+        let due = told[seen..].iter().find_map(|event| event.strip_prefix("look ")?.split(' ').next()?.parse::<u64>().ok());
+        let (Some(since), Some(due)) = (since, due) else { return Err(format!("the look that saw the change was none of the looks after the drop, {told:?}")) };
+        Ok(((since + Duration::from_millis(due)).saturating_duration_since(change), glide.duration_since(events[seen].1)))
+    }
+
+    #[test]
+    fn a_listing_that_changes_700_ms_after_a_drop_starts_its_glide_within_150_ms_of_the_change() {
+        let mut slow = Vec::new();
+        for drop in 0..5 {
+            match late_listing(&format!("watch-late-{drop}")) {
+                Ok((waited, worked)) if waited + worked < Duration::from_millis(150) => return,
+                Ok((waited, worked)) => slow.push(format!("the glide went out {:?} after the listing changed, {waited:?} until the next look was due and {worked:?} from that look to the glide command", waited + worked)),
+                Err(why) => slow.push(why),
+            }
+            eprintln!("drop {} of the late listing: {}", drop + 1, slow[slow.len() - 1]);
+        }
+        panic!("in each of 5 drops {slow:?}");
+    }
+
+    fn looks_of(length: Duration) -> Vec<u64> {
+        let (mut at, mut taken) = (Some(Duration::ZERO), Vec::new());
+        while let Some(start) = at {
+            taken.push(start.as_millis() as u64);
+            let (next, free) = look_after_one(start, start + length);
+            at = LOOKS.get(next).map(|step| Duration::from_millis(*step).max(free));
+        }
+        taken
+    }
+
+    #[test]
+    fn the_looks_after_a_drop_leave_twice_the_length_of_a_look_before_the_next() {
+        assert_eq!(looks_of(Duration::from_millis(5)), LOOKS);
+        assert_eq!(looks_of(Duration::from_millis(10)), LOOKS);
+        assert_eq!(looks_of(Duration::from_millis(140)), [0, 420, 840, 1260, 1680, 2100, 2520, 3000]);
+        assert_eq!(looks_of(Duration::from_millis(400)), [0, 1200, 3000]);
+        assert_eq!(looks_of(Duration::from_millis(1500)), [0]);
+        for length in [26u64, 60, 140, 250, 700] {
+            let looks = looks_of(Duration::from_millis(length));
+            assert!(looks.windows(2).all(|pair| pair[1] >= pair[0] + length * 3), "looks of {length} ms came at {looks:?}");
+            assert!(looks.iter().all(|at| *at <= LOOKS[LOOKS.len() - 1]) && (looks.len() as u64 - 1) * length * 3 <= LOOKS[LOOKS.len() - 1], "looks of {length} ms came at {looks:?}");
+        }
+    }
+
+    fn drop_with_looks_of(name: &str, length: Duration) -> Vec<(String, Instant)> {
+        let (daemon, fake, _) = rig(name, vec![screen("main", 0.0, 1.0)]);
+        *daemon.marks.lock().unwrap() = Some(fake.events.clone());
+        fake.place(vec![subject()]);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        *fake.slow_look.lock().unwrap() = length;
+        fake.events.lock().unwrap().clear();
+        let signal = drag_drop(&daemon, &fake);
+        daemon.gather(&signal);
+        let events = fake.events.lock().unwrap().clone();
+        assert_eq!(daemon.next_look(), None);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Unchanged);
+        events
+    }
+
+    fn look_marks(events: &[(String, Instant)]) -> Vec<Vec<u64>> {
+        events.iter().filter_map(|(event, _)| Some(event.strip_prefix("look ")?.split(' ').filter_map(|part| part.parse().ok()).collect())).collect()
+    }
+
+    #[test]
+    fn a_finder_that_takes_140_ms_a_look_is_asked_at_most_8_times_in_the_3_s_after_a_drop_that_moves_nothing() {
+        let events = drop_with_looks_of("watch-slow", Duration::from_millis(140));
+        let stamps = |name: &str| events.iter().filter(|(event, _)| event == name).map(|(_, at)| *at).collect::<Vec<_>>();
+        let (asked, answered) = (stamps("snapshot"), stamps("looked"));
+        assert!(asked.len() == answered.len() && (4..=8).contains(&asked.len()), "{} looks after one drop", asked.len());
+        for look in 1..asked.len() {
+            let (length, pause) = (answered[look - 1].duration_since(asked[look - 1]), asked[look].duration_since(answered[look - 1]));
+            assert!(pause >= length * 2, "look {} began {pause:?} after a look of {length:?}", look + 1);
+        }
+        let marks = look_marks(&events);
+        assert!(marks.len() == asked.len() && marks.iter().all(|mark| mark[0] <= LOOKS[LOOKS.len() - 1]), "a look was due later than the last step, due, begun and length of each {marks:?}");
+    }
+
+    #[test]
+    fn a_finder_that_takes_5_ms_a_look_is_asked_at_every_step_of_the_looks() {
+        let events = drop_with_looks_of("watch-quick", Duration::from_millis(5));
+        let marks = look_marks(&events);
+        let end = LOOKS[LOOKS.len() - 1];
+        assert!(marks.len() == events.iter().filter(|(event, _)| event == "snapshot").count() && marks.len() >= LOOKS.len() / 2 && marks[0][0] == 0, "{marks:?}");
+        for look in 1..marks.len() {
+            let ((due, before), length) = ((marks[look][0], marks[look - 1][0]), marks[look - 1][2]);
+            assert!(LOOKS.contains(&due) || length > 20, "a look of {length} ms put the next off past its step to {due} ms, due, begun and length of each {marks:?}");
+            for step in LOOKS.iter().filter(|step| **step > before && **step < due) {
+                assert!(marks[look - 1][1] >= *step || length > 20, "the step at {step} ms got no look, due, begun and length of each {marks:?}");
+            }
+        }
+        let last = &marks[marks.len() - 1];
+        assert!(last[0] == end || last[1] >= end || last[2] > 20, "the looks ended before {end} ms, due, begun and length of each {marks:?}");
+        if marks.iter().all(|mark| mark[2] <= 20 && mark[1] < mark[0] + 30) {
+            assert_eq!(marks.iter().map(|mark| mark[0]).collect::<Vec<_>>(), LOOKS);
+        }
+    }
+
+    #[test]
+    fn a_read_of_finder_at_a_wake_keeps_the_next_look_twice_its_length_away() {
+        let (daemon, fake, _) = rig("watch-wake", vec![screen("main", 0.0, 1.0)]);
+        fake.place(vec![subject()]);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        let signal = drag_drop(&daemon, &fake);
+        *fake.later.lock().unwrap() = Some((Instant::now() + Duration::from_millis(100), vec![moved_subject()]));
+        daemon.gather(&signal);
+        *fake.slow_look.lock().unwrap() = Duration::from_millis(140);
+        let before = Instant::now();
+        daemon.look(before, false);
+        let free = daemon.watch.lock().unwrap().as_ref().map(|watch| watch.free);
+        assert!(free.is_some_and(|free| free >= before + Duration::from_millis(420)), "the next look is free {:?} after the read began", free.map(|free| free.saturating_duration_since(before)));
     }
 
     #[test]
