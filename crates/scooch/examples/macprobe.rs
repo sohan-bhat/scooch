@@ -147,23 +147,21 @@ fn median(values: &[f64]) -> Option<f64> {
 const LATER_ANSWER_MS: f64 = 400.0;
 
 #[cfg(any(target_os = "macos", test))]
-const LATER_LOST_MS: f64 = 100.0;
-
-#[cfg(any(target_os = "macos", test))]
-const LAP_SLACK_MS: f64 = 5.0;
+const LATER_STALL_MS: f64 = 150.0;
 
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Debug, PartialEq)]
 struct Beside {
     cycles: usize,
     slowest: f64,
-    lost: f64,
+    over: f64,
 }
 
 #[cfg(any(target_os = "macos", test))]
 fn beside(cycles: &[(f64, f64)], rest: f64, from: f64, to: f64) -> Beside {
     let met: Vec<f64> = cycles.iter().filter(|(began, ended)| *ended > from && *began < to).map(|(began, ended)| (ended - began) * 1000.0).collect();
-    Beside { cycles: met.len(), slowest: met.iter().copied().fold(0.0, f64::max), lost: met.iter().map(|length| (length - rest - LAP_SLACK_MS).max(0.0)).sum() }
+    let slowest = met.iter().copied().fold(0.0, f64::max);
+    Beside { cycles: met.len(), slowest, over: (slowest - rest).max(0.0) }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -172,8 +170,8 @@ fn later_footing(answer: f64, laps: &Beside) -> Option<String> {
         Some(format!("Finder took {answer:.0} ms to answer the move, more than {LATER_ANSWER_MS} ms"))
     } else if laps.cycles == 0 {
         Some("the probe's own lap thread ended no cycle beside the wait".to_string())
-    } else if laps.lost > LATER_LOST_MS {
-        Some(format!("the runner held the probe's own lap thread back by {:.0} ms beside the wait, more than {LATER_LOST_MS} ms", laps.lost))
+    } else if laps.over > LATER_STALL_MS {
+        Some(format!("the runner held one cycle of the probe's own lap thread back by {:.0} ms beside the wait, more than {LATER_STALL_MS} ms", laps.over))
     } else {
         None
     }
@@ -689,16 +687,19 @@ mod tests {
     fn a_round_is_judged_only_when_finder_answered_soon_and_the_lap_thread_was_not_held_back() {
         let cycles: Vec<(f64, f64)> = (0..20).map(|step| (100.0 + step as f64 * 0.025, 100.025 + step as f64 * 0.025)).collect();
         let quiet = super::beside(&cycles, 24.0, 100.11, 100.36);
-        assert_eq!((quiet.cycles, quiet.lost), (11, 0.0));
+        assert!(quiet.cycles == 11 && (quiet.over - 1.0).abs() < 0.01, "{quiet:?}");
         assert_eq!(super::later_footing(300.0, &quiet), None);
         assert!(super::later_footing(401.0, &quiet).is_some_and(|why| why.starts_with("Finder took 401 ms")));
         let mut stalled = cycles.clone();
         stalled[6].1 += 0.3;
         let held = super::beside(&stalled, 24.0, 100.11, 100.36);
-        assert!((held.lost - 296.0).abs() < 1.0 && (held.slowest - 325.0).abs() < 1.0, "{held:?}");
-        assert!(super::later_footing(300.0, &held).is_some_and(|why| why.contains("held the probe's own lap thread back by 296 ms")));
+        assert!((held.over - 301.0).abs() < 0.01 && (held.slowest - 325.0).abs() < 0.01, "{held:?}");
+        assert!(super::later_footing(300.0, &held).is_some_and(|why| why.contains("lap thread back by 301 ms")));
+        let mut slowed = cycles.clone();
+        slowed[6].1 += 0.14;
+        assert_eq!(super::later_footing(300.0, &super::beside(&slowed, 24.0, 100.11, 100.36)), None);
         let before = super::beside(&stalled, 24.0, 100.6, 100.9);
-        assert_eq!((before.cycles, before.lost), (0, 0.0));
+        assert_eq!((before.cycles, before.over), (0, 0.0));
         let none = super::beside(&cycles, 24.0, 200.0, 200.4);
         assert!(super::later_footing(300.0, &none).is_some_and(|why| why.contains("ended no cycle")));
         let jitter: Vec<(f64, f64)> = (0..20).map(|step| (100.0 + step as f64 * 0.028, 100.028 + step as f64 * 0.028)).collect();
@@ -1157,7 +1158,7 @@ mod tests {
 
 #[cfg(target_os = "macos")]
 mod probe {
-    use crate::{LAP_SLACK_MS, LATER_ANSWER_MS, LATER_LOST_MS};
+    use crate::{LATER_ANSWER_MS, LATER_STALL_MS};
     use anyhow::{Context, Result};
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
@@ -6482,7 +6483,7 @@ mod probe {
     const LATER_GLIDE_LIMIT_MS: f64 = 500.0;
     const LOOKS_END_MS: f64 = 3300.0;
     const LATER_ROUNDS: usize = 3;
-    const LATER_ROUNDS_MOST: usize = 6;
+    const LATER_ROUNDS_MOST: usize = 5;
     const LATER_JUDGED_LEAST: usize = 2;
     const LAP_PAUSE: Duration = Duration::from_millis(20);
     const LAP_REST_CYCLES: usize = 15;
@@ -6494,16 +6495,18 @@ mod probe {
         handle: std::thread::JoinHandle<Vec<(f64, f64)>>,
     }
 
-    fn lap_cycle() -> (f64, f64) {
+    fn lap_cycle() -> (f64, f64, f64) {
         let began = epoch();
         std::hint::black_box(scooch_core::inside(|| (0..LAP_STEPS).fold(0u64, |sum, step| sum.wrapping_mul(31).wrapping_add(std::hint::black_box(step)))));
+        let worked = epoch();
         std::thread::sleep(LAP_PAUSE);
-        (began, epoch())
+        (began, worked, epoch())
     }
 
-    fn lap_rest() -> Option<f64> {
+    fn lap_rest() -> Option<(f64, f64)> {
         let cycles = std::thread::spawn(|| (0..LAP_REST_CYCLES).map(|_| lap_cycle()).collect::<Vec<_>>()).join().ok()?;
-        crate::median(&cycles.iter().map(|(began, ended)| (ended - began) * 1000.0).collect::<Vec<_>>())
+        let whole = crate::median(&cycles.iter().map(|(began, _, ended)| (ended - began) * 1000.0).collect::<Vec<_>>())?;
+        Some((whole, crate::median(&cycles.iter().map(|(began, worked, _)| (worked - began) * 1000.0).collect::<Vec<_>>())?))
     }
 
     fn start_laps() -> Laps {
@@ -6512,7 +6515,8 @@ mod probe {
         let handle = std::thread::spawn(move || {
             let mut cycles = Vec::new();
             while !stopping.load(Ordering::SeqCst) {
-                cycles.push(lap_cycle());
+                let (began, _, ended) = lap_cycle();
+                cycles.push((began, ended));
             }
             cycles
         });
@@ -6754,9 +6758,9 @@ mod probe {
         let mut bare = Vec::new();
         let rest = lap_rest();
         p.line(format!("- rounds until {LATER_ROUNDS} are judged and {LATER_ROUNDS_MOST} at most, each a mouse drag of one icon and {LATER_AFTER_MS:?} ms after that drop in turn a second icon moved through Finder by Apple Event with no mouse and no poke, so Finder lists the move in two steps"));
-        p.line(format!("- beside each round a thread of the probe runs one fixed loop of {LAP_STEPS} steps on a thread of the pool and then sleeps {} ms, over and over, and one such cycle takes {:?} ms at rest, the median of {LAP_REST_CYCLES}", LAP_PAUSE.as_millis(), rest.map(f64::round)));
-        p.line(format!("- the bound of {LATER_GLIDE_LIMIT_MS} ms is judged in a round when Finder answered the move within {LATER_ANSWER_MS} ms and the cycles that met the wait from Finder's answer to the second glide, {LATER_GLIDE_LIMIT_MS} ms at most, ran no more than {LATER_LOST_MS} ms over their length at rest in sum, each counted past {LAP_SLACK_MS} ms"));
-        let Some(rest) = rest else {
+        p.line(format!("- beside each round a thread of the probe runs one fixed loop of {LAP_STEPS} steps on a thread of the pool and then sleeps {} ms, over and over, and one such cycle takes {:?} ms at rest of which the loop takes {:?} ms, each the median of {LAP_REST_CYCLES}", LAP_PAUSE.as_millis(), rest.map(|(whole, _)| whole.round()), rest.map(|(_, work)| work.round())));
+        p.line(format!("- the bound of {LATER_GLIDE_LIMIT_MS} ms is judged in a round when Finder answered the move within {LATER_ANSWER_MS} ms and the cycles that met the wait from Finder's answer to the second glide, {LATER_GLIDE_LIMIT_MS} ms at most, each took no more than {LATER_STALL_MS} ms longer than a cycle at rest"));
+        let Some((rest, _)) = rest else {
             p.fail("the probe's own lap thread gave no cycle at rest, so the later listing was not judged, which is the footing failing and not a pass");
             chained_end(p, kept);
             put_motion_back(p);
@@ -6793,7 +6797,7 @@ mod probe {
             let waited_until = glides.get(1).copied().unwrap_or(f64::MAX).min(stepped + LATER_GLIDE_LIMIT_MS / 1000.0);
             let met = crate::beside(&cycles, rest, stepped, waited_until);
             let answer = ((stepped - asked) * 1000.0).round();
-            p.line(format!("  - round {}: Finder took {answer:.0} ms to answer the move, and of {} cycles of the probe's lap thread {} met the wait, the slowest of those took {:.0} ms against {rest:.0} ms at rest and they ran {:.0} ms over in sum", round + 1, cycles.len(), met.cycles, met.slowest, met.lost));
+            p.line(format!("  - round {}: Finder took {answer:.0} ms to answer the move, and of {} cycles of the probe's lap thread {} met the wait, the slowest of those took {:.0} ms against {rest:.0} ms at rest", round + 1, cycles.len(), met.cycles, met.slowest));
             if (stepped - dropped) * 1000.0 > LATER_FOOTING_MS {
                 p.line(format!("  - round {} was not judged, Finder answered later than {LATER_FOOTING_MS} ms after the drop", round + 1));
                 continue;
