@@ -6538,6 +6538,36 @@ mod probe {
         Ok(())
     }
 
+    fn idle_drop(p: &mut Probe, name: &str) {
+        let Some(from) = position(p, name) else {
+            p.line("- a drop that moves nothing was not measured, since Finder gave no place for the icon".to_string());
+            return;
+        };
+        quiet_log(p, Duration::from_millis(1000), Duration::from_secs(13));
+        let since = epoch();
+        post(5, from);
+        std::thread::sleep(Duration::from_millis(120));
+        post(1, from);
+        std::thread::sleep(Duration::from_millis(250));
+        for step in (1..=20).chain((0..20).rev()) {
+            post(6, (from.0, from.1 + 3.0 * step as f32));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        post(2, from);
+        let dropped = epoch();
+        let _ = wait_until(Duration::from_secs(6), || lines_since(p, since).iter().any(|line| line.contains("the looks after the drop ended")));
+        quiet_log(p, Duration::from_millis(700), Duration::from_secs(8));
+        let log = lines_since(p, since);
+        let looks: Vec<(f64, f64, bool)> = log.iter().filter(|line| line.contains(" quick look after ")).filter_map(|line| Some((stamp_of(line)?, line.split(" took ").nth(1)?.split_whitespace().next()?.parse().ok()?, line.trim_end().ends_with("moved true")))).collect();
+        let sum: f64 = looks.iter().map(|(_, took, _)| *took).sum();
+        let last = looks.last().map(|(at, _, _)| ((at - dropped) * 1000.0).round());
+        let changed = looks.iter().any(|(_, _, moved)| *moved);
+        let ended = log.iter().any(|line| line.contains("the looks after the drop ended"));
+        let pauses: Vec<f64> = looks.windows(2).map(|pair| ((pair[1].0 - pair[0].0) * 1000.0 - pair[1].1).round()).collect();
+        p.line(format!("- a drop that moves nothing, one icon dragged 60 points away and back to its place: {} looks until {last:?} ms after the drop, {} Apple Events at two a look, the looks took {sum:.0} ms in sum and each {:?} ms, the pauses between them {pauses:?} ms, a look saw a changed listing {changed}, the looks ended on their own {ended}", looks.len(), looks.len() * 2, looks.iter().map(|(_, took, _)| *took).collect::<Vec<_>>()));
+    }
+
     fn later_listing_check(p: &mut Probe) -> Result<()> {
         let Some((screen, _)) = glide_setup(p, "the listing that changes again after the drop")? else { return Ok(()) };
         let (first, second) = (PROBES[0].0, PROBES[1].0);
@@ -6594,6 +6624,7 @@ mod probe {
         }
         sent.sort_by(f64::total_cmp);
         p.line(format!("- a listing that changes again after the drop: the glide for the later listing went out {sent:?} ms after Finder answered"));
+        idle_drop(p, first);
         chained_end(p, kept);
         put_motion_back(p);
         if judged == 0 {
