@@ -6759,7 +6759,7 @@ mod probe {
         let rest = lap_rest();
         p.line(format!("- rounds until {LATER_ROUNDS} are judged and {LATER_ROUNDS_MOST} at most, each a mouse drag of one icon and {LATER_AFTER_MS:?} ms after that drop in turn a second icon moved through Finder by Apple Event with no mouse and no poke, so Finder lists the move in two steps"));
         p.line(format!("- beside each round a thread of the probe runs one fixed loop of {LAP_STEPS} steps on a thread of the pool and then sleeps {} ms, over and over, and one such cycle takes {:?} ms at rest of which the loop takes {:?} ms, each the median of {LAP_REST_CYCLES}", LAP_PAUSE.as_millis(), rest.map(|(whole, _)| whole.round()), rest.map(|(_, work)| work.round())));
-        p.line(format!("- the bound of {LATER_GLIDE_LIMIT_MS} ms is judged in a round when Finder answered the move within {LATER_ANSWER_MS} ms and the cycles that met the wait from Finder's answer to the second glide, {LATER_GLIDE_LIMIT_MS} ms at most, each took no more than {LATER_STALL_MS} ms longer than a cycle at rest"));
+        p.line(format!("- a round whose second glide went out within {LATER_GLIDE_LIMIT_MS} ms is judged and passes that bound, and a round over the bound is judged and fails unless Finder took more than {LATER_ANSWER_MS} ms to answer the move or one cycle of the lap thread beside the wait from Finder's answer to the second glide took more than {LATER_STALL_MS} ms longer than a cycle at rest"));
         let Some((rest, _)) = rest else {
             p.fail("the probe's own lap thread gave no cycle at rest, so the later listing was not judged, which is the footing failing and not a pass");
             chained_end(p, kept);
@@ -6802,9 +6802,10 @@ mod probe {
                 p.line(format!("  - round {} was not judged, Finder answered later than {LATER_FOOTING_MS} ms after the drop", round + 1));
                 continue;
             }
-            let starved = crate::later_footing(answer, &met);
+            let over = glides.len() >= 2 && judged_lag.is_none_or(|lag| lag > LATER_GLIDE_LIMIT_MS);
+            let starved = crate::later_footing(answer, &met).filter(|_| over);
             match &starved {
-                Some(why) => p.line(format!("  - round {}: the bound of {LATER_GLIDE_LIMIT_MS} ms was not judged, {why}, and every other expectation of the round stays", round + 1)),
+                Some(why) => p.line(format!("  - round {}: the second glide went out {judged_lag:?} ms after Finder answered, more than {LATER_GLIDE_LIMIT_MS} ms, and the bound was not judged, {why}, and every other expectation of the round stays", round + 1)),
                 None => {
                     judged += 1;
                     sent.extend(lag);
@@ -6817,9 +6818,11 @@ mod probe {
             }
             if glides.len() < 2 {
                 faults.push(format!("round {} the later listing started no glide of its own, glides sent {}, skipped {skipped:?}", round + 1, glides.len()));
-            } else if starved.is_none() && judged_lag.is_none_or(|lag| lag > LATER_GLIDE_LIMIT_MS) {
+            } else if over {
                 p.line(format!("  - the daemon log of round {} {:?}", round + 1, log_gist(&log)));
                 p.line(format!("  - the ticks of round {} in full {:?}", round + 1, log.iter().filter(|line| line.contains(" tick ")).map(|line| line.chars().take(900).collect::<String>()).collect::<Vec<String>>()));
+            }
+            if over && starved.is_none() {
                 faults.push(format!("round {} the glide for the later listing went out {lag:?} ms after Finder answered and {judged_lag:?} ms without the pause the looks owe Finder, more than {LATER_GLIDE_LIMIT_MS} ms", round + 1));
             }
             if looks.iter().any(|(ms, _)| *ms > LOOKS_END_MS) {
