@@ -929,7 +929,7 @@ impl Daemon {
         let before = *self.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let moved = before.is_some_and(|before| before != now) && (!pure || self.icons.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_deref().is_some_and(|known| pure_move(known, &snapshot.icons)));
         if trace() {
-            eprintln!("{} quick look after {} ms, icons {now:016x} moved {moved}", stamp(), taken.saturating_duration_since(started).as_millis());
+            eprintln!("{} quick look after {} ms took {} ms, icons {now:016x} moved {moved}", stamp(), taken.saturating_duration_since(started).as_millis(), taken.elapsed().as_millis());
         }
         if moved || keep {
             *self.handed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((taken, snapshot));
