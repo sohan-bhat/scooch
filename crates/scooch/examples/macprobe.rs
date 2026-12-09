@@ -2248,7 +2248,7 @@ mod probe {
         let _ = wait_until(Duration::from_millis(glide_ms() + 4000), || new_lines(&daemon_log(p), lines).iter().any(|line| line.contains(" tick ") && !line.contains("Unchanged")) || unmoved(p, lines, poked));
     }
 
-    fn log_age(p: &Probe) -> Option<Duration> {
+    fn log_idle(p: &Probe) -> Option<Duration> {
         fs::metadata(p.home.join("watch.log")).ok()?.modified().ok()?.elapsed().ok()
     }
 
@@ -2256,11 +2256,11 @@ mod probe {
         let log = new_lines(&daemon_log(p), lines);
         let began = |line: &str| Some(stamp_of(line)? - line.split(" tick ").nth(1)?.split(" ms").next()?.trim().parse::<f64>().ok()? / 1000.0);
         let ticks: Vec<&String> = log.iter().filter(|line| line.contains(" tick ")).collect();
-        ticks.iter().all(|line| line.contains("Unchanged")) && ticks.iter().any(|line| began(line.as_str()).is_some_and(|began| began >= poked)) && log_age(p).is_some_and(|age| age >= Duration::from_millis(600))
+        ticks.iter().all(|line| line.contains("Unchanged")) && ticks.iter().any(|line| began(line.as_str()).is_some_and(|began| began >= poked)) && log_idle(p).is_some_and(|age| age >= Duration::from_millis(600))
     }
 
     fn rested_log(p: &Probe, quiet: Duration, limit: Duration) -> bool {
-        log_age(p).is_some_and(|age| age >= quiet) || quiet_log(p, quiet, limit)
+        log_idle(p).is_some_and(|age| age >= quiet) || quiet_log(p, quiet, limit)
     }
 
     fn landed(p: &Probe, lines: usize) {
