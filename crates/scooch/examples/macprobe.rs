@@ -4709,7 +4709,8 @@ mod probe {
         let home = p.home.clone();
         let mut found = None;
         let _ = wait_until(limit, || {
-            found = crate::parked_in(&watch_log(&home.join("watch.log")).split_off(since.min(watch_log(&home.join("watch.log")).len())));
+            let fresh: Vec<String> = watch_log(&home.join("watch.log")).into_iter().skip(since).collect();
+            found = crate::parked_in(&fresh);
             found.is_some()
         });
         found
