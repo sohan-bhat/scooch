@@ -4705,6 +4705,16 @@ mod probe {
         line.contains(" glide primed ")
     }
 
+    fn parked_since(p: &Probe, since: f64, limit: Duration) -> Option<f64> {
+        let home = p.home.clone();
+        let mut found = None;
+        let _ = wait_until(limit, || {
+            found = crate::parked_in(&stamped_since(&fs::read_to_string(home.join("watch.log")).unwrap_or_default(), since));
+            found.is_some()
+        });
+        found
+    }
+
     fn wait_parked(p: &mut Probe, since: usize, limit: Duration) -> Option<f64> {
         let home = p.home.clone();
         let mut found = None;
@@ -5321,25 +5331,25 @@ mod probe {
     const PROBE_LAG_MS: u64 = 8000;
 
     fn back_to_back(p: &mut Probe, screen: &Screen, name: &str, places: ((f32, f32), (f32, f32))) -> Result<()> {
-        let since = daemon_log(p).lines().count();
+        let restarted = epoch();
         if !restart_daemon_with(p, false, Some(PROBE_LAG_MS))? {
             p.line("- the daemon here is the login item, so the read lag hint could not be set and the drag inside the lag was skipped".to_string());
             return Ok(());
         }
-        let parked = wait_parked(p, since, Duration::from_secs(60));
-        let lines = daemon_log(p).lines().count();
+        let parked = parked_since(p, restarted, Duration::from_secs(60));
+        let since = epoch();
         let windows = watch_windows();
         let first = cold_drag(p, screen, name, places);
         let second = cold_drag(p, screen, name, places);
         let samples = stop_windows(windows);
-        let log = new_lines(&daemon_log(p), lines);
+        let log = lines_since(p, since);
         let slid_at = log.iter().position(|line| line.contains(" glide slid, "));
         let primed = slid_at.is_some_and(|slid_at| log[slid_at..].iter().any(|line| line.contains(" glide primed ") && line.ends_with("at the drag start")));
         let checked = left_at_sets(&samples, &log);
-        p.line(format!("- with the daemon told the read lag is {PROBE_LAG_MS} ms, as on Windows, the helper parked {parked:?} ms after its launch, then two drags back to back: the first glided {}, the second glided {} with skip {:?}, the second primed at its drag start {primed}, helper windows on screen within 150 ms of each plain set {checked:?}, over {} window samples", first.glided, second.glided, second.skip, samples.len()));
-        let since = daemon_log(p).lines().count();
+        p.line(format!("- with the daemon told the read lag is {PROBE_LAG_MS} ms, as on Windows, the helper parked {parked:?} ms after its launch, then two drags back to back: the first glided {}, the second glided {} with skip {:?}, the second primed at its drag start {primed}, helper windows on screen within 150 ms of each plain set {checked:?}, over {} window samples and {} lines of the daemon's log read by their time stamps", first.glided, second.glided, second.skip, samples.len(), log.len()));
+        let restarted = epoch();
         restart_daemon(p, false)?;
-        let _ = wait_parked(p, since, Duration::from_secs(60));
+        let _ = parked_since(p, restarted, Duration::from_secs(60));
         if parked.is_none() || !first.glided || second.glided || second.skip.as_deref() != Some("output not shown") || !primed {
             p.fail("the second drag inside the read lag was not a primed move that did not slide, so the window rule was not judged, which is the footing failing and not a pass");
         } else if checked.is_empty() || checked.iter().any(|(_, left)| *left > 0) {
