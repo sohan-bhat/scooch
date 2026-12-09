@@ -1544,7 +1544,7 @@ impl Daemon {
                     watched.iter().any(|(id, _)| !screens.iter().any(|screen| screen.id == *id))
                 };
                 let news = || self.desktop.drops() != drops || self.spot();
-                glider.land(self.desktop.hold(), &interrupted, &news);
+                glider.land_by(self.desktop.hold(), &interrupted, &news, &|| self.next_look());
             }
         }
         self.flip_checks(state, drops);
@@ -7112,6 +7112,34 @@ pub mod tests {
             eprintln!("drop {} of the two steps: {}", drop + 1, slow[slow.len() - 1]);
         }
         panic!("in each of 5 drops {slow:?}");
+    }
+
+    #[test]
+    fn a_look_that_falls_due_while_a_glide_lands_ends_the_wait_for_the_helper() {
+        let (daemon, fake, script, _) = marked_rig("watch-land");
+        fake.place(vec![subject()]);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        let hears = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut script = script.lock().unwrap();
+            script.settle_after = Duration::from_millis(900);
+            script.glided = Some((20, 0));
+            script.glided_after = Duration::from_millis(1000);
+            script.hears = Some(hears.clone());
+        }
+        fake.events.lock().unwrap().clear();
+        fake.place(vec![moved_subject()]);
+        let signal = drag_drop(&daemon, &fake);
+        daemon.gather(&signal);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        let looks = look_marks(&fake.events.lock().unwrap()).len();
+        let waits = hears.lock().unwrap().clone();
+        let short = waits.iter().filter(|wait| **wait < crate::glide::CHECK).count();
+        assert!(looks >= 4, "only {looks} looks came while the glide landed");
+        assert!(short + 1 >= looks, "of {} waits for the helper only {short} ended before the next check, with {looks} looks due meanwhile", waits.len());
+        let none = waits.iter().filter(|wait| wait.is_zero()).count();
+        assert!(waits.iter().all(|wait| wait.is_zero() || *wait >= Duration::from_millis(1)), "a wait for the helper shorter than 1 ms {waits:?}");
+        assert!(none < looks, "{none} waits for the helper had no length with {looks} looks due, so the landing did not wait between its checks");
     }
 
     fn overtaken_rig(name: &str, next: Vec<Rect>) -> (Arc<Daemon>, Arc<Fake>, Signal, PathBuf, Instant) {
