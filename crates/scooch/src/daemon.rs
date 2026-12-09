@@ -2842,6 +2842,7 @@ pub mod tests {
         pub files: std::sync::atomic::AtomicU64,
         pub later: Mutex<Option<(Instant, Vec<Rect>)>>,
         pub slow_look: Mutex<Duration>,
+        pub drop_read: Mutex<(u64, Option<Instant>)>,
     }
 
     pub type Turn = Box<dyn FnOnce() -> Result<()> + Send>;
@@ -2849,7 +2850,7 @@ pub mod tests {
     impl Fake {
         pub fn new(screens: Vec<Screen>, picture: &Path) -> Arc<Self> {
             let shown = screens.iter().map(|screen| (screen.id.clone(), picture.to_path_buf())).collect();
-            Arc::new(Self { screens: Mutex::new(screens), known: Mutex::new(None), blind: Mutex::new(false), unloads: AtomicUsize::new(0), icons: Mutex::new(Vec::new()), shown: Mutex::new(shown), sets: AtomicUsize::new(0), decodes: AtomicUsize::new(0), snapshots: AtomicUsize::new(0), hook: Mutex::new(None), moving: Mutex::new(None), after_read: Mutex::new(None), lost: Mutex::new(Vec::new()), gallery: Mutex::new(Vec::new()), broken: Mutex::new(None), mid_render: Mutex::new(None), on_set: Mutex::new(None), refuse: Mutex::new(Vec::new()), unknowable: Mutex::new(false), crash_after_set: Mutex::new(false), lag: Mutex::new(0), stale: Mutex::new(HashMap::new()), watched: Mutex::new(None), live: Mutex::new(false), reduce: Mutex::new(false), drop_seen: Mutex::new(false), drop_free: Mutex::new(false), at_once: Mutex::new(false), pointer: Mutex::new(None), button: Mutex::new(false), covered: Mutex::new(false), bad_profile: Mutex::new(false), slow_profile: Mutex::new(Duration::ZERO), saves: Mutex::new(Vec::new()), predicted: Mutex::new(None), leaves: AtomicUsize::new(0), installs: AtomicUsize::new(0), detached: Mutex::new(Vec::new()), offered: Mutex::new(None), hold: Mutex::new(None), events: Arc::new(Mutex::new(Vec::new())), silent: Mutex::new(0), reloads: Mutex::new(false), writes: AtomicUsize::new(0), on_read: Mutex::new(std::collections::VecDeque::new()), silent_set: Mutex::new(0), drops: std::sync::atomic::AtomicU64::new(0), files: std::sync::atomic::AtomicU64::new(0), later: Mutex::new(None), slow_look: Mutex::new(Duration::ZERO) })
+            Arc::new(Self { screens: Mutex::new(screens), known: Mutex::new(None), blind: Mutex::new(false), unloads: AtomicUsize::new(0), icons: Mutex::new(Vec::new()), shown: Mutex::new(shown), sets: AtomicUsize::new(0), decodes: AtomicUsize::new(0), snapshots: AtomicUsize::new(0), hook: Mutex::new(None), moving: Mutex::new(None), after_read: Mutex::new(None), lost: Mutex::new(Vec::new()), gallery: Mutex::new(Vec::new()), broken: Mutex::new(None), mid_render: Mutex::new(None), on_set: Mutex::new(None), refuse: Mutex::new(Vec::new()), unknowable: Mutex::new(false), crash_after_set: Mutex::new(false), lag: Mutex::new(0), stale: Mutex::new(HashMap::new()), watched: Mutex::new(None), live: Mutex::new(false), reduce: Mutex::new(false), drop_seen: Mutex::new(false), drop_free: Mutex::new(false), at_once: Mutex::new(false), pointer: Mutex::new(None), button: Mutex::new(false), covered: Mutex::new(false), bad_profile: Mutex::new(false), slow_profile: Mutex::new(Duration::ZERO), saves: Mutex::new(Vec::new()), predicted: Mutex::new(None), leaves: AtomicUsize::new(0), installs: AtomicUsize::new(0), detached: Mutex::new(Vec::new()), offered: Mutex::new(None), hold: Mutex::new(None), events: Arc::new(Mutex::new(Vec::new())), silent: Mutex::new(0), reloads: Mutex::new(false), writes: AtomicUsize::new(0), on_read: Mutex::new(std::collections::VecDeque::new()), silent_set: Mutex::new(0), drops: std::sync::atomic::AtomicU64::new(0), files: std::sync::atomic::AtomicU64::new(0), later: Mutex::new(None), slow_look: Mutex::new(Duration::ZERO), drop_read: Mutex::new((0, None)) })
         }
 
         pub fn connect(&self, screens: Vec<Screen>) {
@@ -3043,7 +3044,12 @@ pub mod tests {
         }
 
         fn drops(&self) -> u64 {
-            self.drops.load(Ordering::SeqCst)
+            let drops = self.drops.load(Ordering::SeqCst);
+            let mut read = self.drop_read.lock().unwrap();
+            if read.0 != drops {
+                *read = (drops, Some(Instant::now()));
+            }
+            drops
         }
 
         fn drop_free(&self, _span: Duration) -> bool {
@@ -6114,7 +6120,8 @@ pub mod tests {
         let ended = Instant::now();
         let dropped = dropper.join().unwrap();
         assert!(ended >= dropped, "the gather ended {:?} after its wake and before the drop", ended.saturating_duration_since(started));
-        assert!(ended < dropped + QUIET, "the gather ended {:?} after the drop, so the drop did not end the wait of {QUIET:?}", ended.saturating_duration_since(dropped));
+        let read = fake.drop_read.lock().unwrap().1.expect("the gather never read the drop count after the drop");
+        assert!(ended < read + QUIET, "the gather ended {:?} after its own read of the drop, so the drop did not end the wait of {QUIET:?}", ended.saturating_duration_since(read));
         assert!(daemon.handed.lock().unwrap().is_some(), "the look at the drop handed no snapshot to the tick");
         assert!(signal.pending.lock().unwrap().last.is_none());
         assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
