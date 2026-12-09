@@ -864,7 +864,7 @@ impl Daemon {
     }
 
     fn drag_dropped(&self, dropped: bool) -> bool {
-        let dragged = dropped && self.dragging.swap(false, std::sync::atomic::Ordering::SeqCst) && false;
+        let dragged = dropped && self.dragging.swap(false, std::sync::atomic::Ordering::SeqCst);
         if dragged {
             let since = Instant::now();
             *self.watch.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Watch { since, next: 0, free: since });
