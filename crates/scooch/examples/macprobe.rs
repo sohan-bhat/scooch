@@ -6663,7 +6663,7 @@ mod probe {
             let on = log.iter().any(|line| line.contains(&format!(" glide slid, {}", scooch::live::ON_SCREEN)));
             let late: Vec<f64> = looks.iter().filter(|(ms, moved)| *moved && *ms >= LATE_LOOK_MS).map(|(ms, _)| *ms).collect();
             let lag = glides.get(1).map(|glide| ((glide - stepped) * 1000.0).round());
-            let owed = timed_looks(&log).windows(2).find(|pair| pair[1].2 && (pair[1].0 - dropped) * 1000.0 >= LATE_LOOK_MS).map_or(0.0, |pair| ((pair[1].0 - pair[0].1.max(stepped)).min((pair[0].1 - pair[0].0) * 2.0).max(0.0) * 1000.0).round());
+            let owed = timed_looks(&log).windows(2).find(|pair| pair[1].2 && (pair[1].0 - dropped) * 1000.0 >= LATE_LOOK_MS).map_or(0.0, |pair| ((pair[1].0.min(pair[0].1 + (pair[0].1 - pair[0].0) * 2.0) - pair[0].1.max(stepped)).max(0.0) * 1000.0).round());
             let judged_lag = lag.map(|lag| lag - owed);
             let skipped: Vec<String> = log.iter().filter(|line| line.contains(" glide skipped, ") && line.contains(" times from the ")).map(|line| line.chars().take(160).collect()).collect();
             p.line(format!("- round {}: Finder was asked to move the second icon {:.0} ms after the drop and had answered at {:.0} ms, looks after the drop at {:?} ms of which these saw a changed listing {:?}, glides were sent {:?} ms and the wallpaper was set {:?} ms after the drop, the second glide went out {lag:?} ms after Finder answered and glided on from the frame on screen {on}, ticks {:?}", round + 1, (asked - dropped) * 1000.0, (stepped - dropped) * 1000.0, looks.iter().map(|(ms, _)| *ms).collect::<Vec<_>>(), looks.iter().filter(|(_, moved)| *moved).map(|(ms, _)| *ms).collect::<Vec<_>>(), since_ms(&glides, dropped), since_ms(&sets, dropped), ticks_in(&log)));
@@ -6682,6 +6682,7 @@ mod probe {
                 faults.push(format!("round {} the later listing started no glide of its own, glides sent {}, skipped {skipped:?}", round + 1, glides.len()));
             } else if judged_lag.is_none_or(|lag| lag > LATER_GLIDE_LIMIT_MS) {
                 p.line(format!("  - the daemon log of round {} {:?}", round + 1, log_gist(&log)));
+                p.line(format!("  - the ticks of round {} in full {:?}", round + 1, log.iter().filter(|line| line.contains(" tick ")).map(|line| line.chars().take(900).collect::<String>()).collect::<Vec<String>>()));
                 faults.push(format!("round {} the glide for the later listing went out {lag:?} ms after Finder answered and {judged_lag:?} ms without the pause the looks owe Finder, more than {LATER_GLIDE_LIMIT_MS} ms", round + 1));
             }
             if looks.iter().any(|(ms, _)| *ms > LOOKS_END_MS) {
