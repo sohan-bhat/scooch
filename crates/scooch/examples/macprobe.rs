@@ -144,6 +144,42 @@ fn median(values: &[f64]) -> Option<f64> {
 }
 
 #[cfg(any(target_os = "macos", test))]
+const LATER_ANSWER_MS: f64 = 400.0;
+
+#[cfg(any(target_os = "macos", test))]
+const LATER_LOST_MS: f64 = 100.0;
+
+#[cfg(any(target_os = "macos", test))]
+const LAP_SLACK_MS: f64 = 5.0;
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Debug, PartialEq)]
+struct Beside {
+    cycles: usize,
+    slowest: f64,
+    lost: f64,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn beside(cycles: &[(f64, f64)], rest: f64, from: f64, to: f64) -> Beside {
+    let met: Vec<f64> = cycles.iter().filter(|(began, ended)| *ended > from && *began < to).map(|(began, ended)| (ended - began) * 1000.0).collect();
+    Beside { cycles: met.len(), slowest: met.iter().copied().fold(0.0, f64::max), lost: met.iter().map(|length| (length - rest - LAP_SLACK_MS).max(0.0)).sum() }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn later_footing(answer: f64, laps: &Beside) -> Option<String> {
+    if answer > LATER_ANSWER_MS {
+        Some(format!("Finder took {answer:.0} ms to answer the move, more than {LATER_ANSWER_MS} ms"))
+    } else if laps.cycles == 0 {
+        Some("the probe's own lap thread ended no cycle beside the wait".to_string())
+    } else if laps.lost > LATER_LOST_MS {
+        Some(format!("the runner held the probe's own lap thread back by {:.0} ms beside the wait, more than {LATER_LOST_MS} ms", laps.lost))
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
 #[path = "judge/slides.rs"]
 mod slides;
 
@@ -650,6 +686,26 @@ mod tests {
     }
 
     #[test]
+    fn a_round_is_judged_only_when_finder_answered_soon_and_the_lap_thread_was_not_held_back() {
+        let cycles: Vec<(f64, f64)> = (0..20).map(|step| (100.0 + step as f64 * 0.025, 100.025 + step as f64 * 0.025)).collect();
+        let quiet = super::beside(&cycles, 24.0, 100.11, 100.36);
+        assert_eq!((quiet.cycles, quiet.lost), (11, 0.0));
+        assert_eq!(super::later_footing(300.0, &quiet), None);
+        assert!(super::later_footing(401.0, &quiet).is_some_and(|why| why.starts_with("Finder took 401 ms")));
+        let mut stalled = cycles.clone();
+        stalled[6].1 += 0.3;
+        let held = super::beside(&stalled, 24.0, 100.11, 100.36);
+        assert!((held.lost - 296.0).abs() < 1.0 && (held.slowest - 325.0).abs() < 1.0, "{held:?}");
+        assert!(super::later_footing(300.0, &held).is_some_and(|why| why.contains("held the probe's own lap thread back by 296 ms")));
+        let before = super::beside(&stalled, 24.0, 100.6, 100.9);
+        assert_eq!((before.cycles, before.lost), (0, 0.0));
+        let none = super::beside(&cycles, 24.0, 200.0, 200.4);
+        assert!(super::later_footing(300.0, &none).is_some_and(|why| why.contains("ended no cycle")));
+        let jitter: Vec<(f64, f64)> = (0..20).map(|step| (100.0 + step as f64 * 0.028, 100.028 + step as f64 * 0.028)).collect();
+        assert_eq!(super::later_footing(300.0, &super::beside(&jitter, 24.0, 100.0, 100.5)), None);
+    }
+
+    #[test]
     fn a_skip_the_daemon_counts_as_normal_is_tried_again_and_any_other_fails() {
         let hidden = log(&["1795266235.131 glide open after snapshot 2 on /out/a.jpg", "1795266237.229 glide skipped, hidden, macOS never reported the live layer as visible, so Scooch keeps the plain swap.", "1795266237.777 tick 2663 ms"]);
         assert_eq!(glide_try(&hidden, false), Try::Skipped("hidden".into()));
@@ -1101,6 +1157,7 @@ mod tests {
 
 #[cfg(target_os = "macos")]
 mod probe {
+    use crate::{LAP_SLACK_MS, LATER_ANSWER_MS, LATER_LOST_MS};
     use anyhow::{Context, Result};
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
@@ -6420,12 +6477,52 @@ mod probe {
     const STILL_LAG_MS: u64 = 2000;
     const CHAINED_ROUNDS: usize = 2;
     const SECOND_GLIDE_LIMIT_MS: f64 = 1000.0;
-    const LATER_AFTER_MS: u64 = 600;
+    const LATER_AFTER_MS: [u64; 3] = [600, 450, 750];
     const LATE_LOOK_MS: f64 = 400.0;
     const LATER_GLIDE_LIMIT_MS: f64 = 500.0;
     const LOOKS_END_MS: f64 = 3300.0;
     const LATER_ROUNDS: usize = 3;
+    const LATER_ROUNDS_MOST: usize = 6;
+    const LATER_JUDGED_LEAST: usize = 2;
+    const LAP_PAUSE: Duration = Duration::from_millis(20);
+    const LAP_REST_CYCLES: usize = 15;
+    const LAP_STEPS: u64 = 2_000_000;
     const LATER_FOOTING_MS: f64 = 2400.0;
+
+    struct Laps {
+        stop: Arc<AtomicBool>,
+        handle: std::thread::JoinHandle<Vec<(f64, f64)>>,
+    }
+
+    fn lap_cycle() -> (f64, f64) {
+        let began = epoch();
+        std::hint::black_box(scooch_core::inside(|| (0..LAP_STEPS).fold(0u64, |sum, step| sum.wrapping_mul(31).wrapping_add(std::hint::black_box(step)))));
+        std::thread::sleep(LAP_PAUSE);
+        (began, epoch())
+    }
+
+    fn lap_rest() -> Option<f64> {
+        let cycles = std::thread::spawn(|| (0..LAP_REST_CYCLES).map(|_| lap_cycle()).collect::<Vec<_>>()).join().ok()?;
+        crate::median(&cycles.iter().map(|(began, ended)| (ended - began) * 1000.0).collect::<Vec<_>>())
+    }
+
+    fn start_laps() -> Laps {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let mut cycles = Vec::new();
+            while !stopping.load(Ordering::SeqCst) {
+                cycles.push(lap_cycle());
+            }
+            cycles
+        });
+        Laps { stop, handle }
+    }
+
+    fn stop_laps(laps: Laps) -> Vec<(f64, f64)> {
+        laps.stop.store(true, Ordering::SeqCst);
+        laps.handle.join().unwrap_or_default()
+    }
 
     fn moves_done(p: &Probe, since: f64, expected: usize, limit: Duration) -> Vec<String> {
         let started = Instant::now();
@@ -6653,10 +6750,23 @@ mod probe {
         let at = |x: f32, y: f32| (screen.frame.x + screen.frame.w * x, screen.frame.y + screen.frame.h * y);
         let lanes = [(at(0.18, 0.3), at(0.18, 0.72)), (at(0.78, 0.3), at(0.78, 0.72))];
         let kept = chained_ground(p, &screen);
-        let (mut faults, mut sent, mut judged) = (Vec::new(), Vec::new(), 0usize);
+        let (mut faults, mut sent, mut judged, mut ran) = (Vec::new(), Vec::new(), 0usize, 0usize);
         let mut bare = Vec::new();
-        p.line(format!("- {LATER_ROUNDS} rounds, each a mouse drag of one icon and {LATER_AFTER_MS} ms after that drop a second icon moved through Finder by Apple Event with no mouse and no poke, so Finder lists the move in two steps"));
-        for round in 0..LATER_ROUNDS {
+        let rest = lap_rest();
+        p.line(format!("- rounds until {LATER_ROUNDS} are judged and {LATER_ROUNDS_MOST} at most, each a mouse drag of one icon and {LATER_AFTER_MS:?} ms after that drop in turn a second icon moved through Finder by Apple Event with no mouse and no poke, so Finder lists the move in two steps"));
+        p.line(format!("- beside each round a thread of the probe runs one fixed loop of {LAP_STEPS} steps on a thread of the pool and then sleeps {} ms, over and over, and one such cycle takes {:?} ms at rest, the median of {LAP_REST_CYCLES}", LAP_PAUSE.as_millis(), rest.map(f64::round)));
+        p.line(format!("- the bound of {LATER_GLIDE_LIMIT_MS} ms is judged in a round when Finder answered the move within {LATER_ANSWER_MS} ms and the cycles that met the wait from Finder's answer to the second glide, {LATER_GLIDE_LIMIT_MS} ms at most, ran no more than {LATER_LOST_MS} ms over their length at rest in sum, each counted past {LAP_SLACK_MS} ms"));
+        let Some(rest) = rest else {
+            p.fail("the probe's own lap thread gave no cycle at rest, so the later listing was not judged, which is the footing failing and not a pass");
+            chained_end(p, kept);
+            put_motion_back(p);
+            return Ok(());
+        };
+        for round in 0..LATER_ROUNDS_MOST {
+            if judged >= LATER_ROUNDS {
+                break;
+            }
+            ran += 1;
             let back = round % 2 == 1;
             let lane = |index: usize| if back { (lanes[index].1, lanes[index].0) } else { lanes[index] };
             let ((a_from, a_to), (b_from, b_to)) = (lane(0), lane(1));
@@ -6664,11 +6774,13 @@ mod probe {
             let since = epoch();
             drag(a_from, a_to);
             let dropped = epoch();
-            std::thread::sleep(Duration::from_millis(LATER_AFTER_MS));
+            std::thread::sleep(Duration::from_millis(LATER_AFTER_MS[round % LATER_AFTER_MS.len()]));
+            let laps = start_laps();
             let asked = epoch();
             let _ = place(p, second, b_to);
             let stepped = epoch();
             let log = moves_done(p, since, 2, Duration::from_secs(16));
+            let cycles = stop_laps(laps);
             let (glides, sets) = (glides_in(&log), sets_in(&log));
             let looks: Vec<(f64, bool)> = looks_in(&log).into_iter().map(|(at, moved)| (((at - dropped) * 1000.0).round(), moved)).collect();
             let on = log.iter().any(|line| line.contains(&format!(" glide slid, {}", scooch::live::ON_SCREEN)));
@@ -6678,20 +6790,30 @@ mod probe {
             let judged_lag = lag.map(|lag| lag - owed);
             let skipped: Vec<String> = log.iter().filter(|line| line.contains(" glide skipped, ") && line.contains(" times from the ")).map(|line| line.chars().take(160).collect()).collect();
             p.line(format!("- round {}: Finder was asked to move the second icon {:.0} ms after the drop and had answered at {:.0} ms, looks after the drop at {:?} ms of which these saw a changed listing {:?}, glides were sent {:?} ms and the wallpaper was set {:?} ms after the drop, the second glide went out {lag:?} ms after Finder answered and glided on from the frame on screen {on}, ticks {:?}", round + 1, (asked - dropped) * 1000.0, (stepped - dropped) * 1000.0, looks.iter().map(|(ms, _)| *ms).collect::<Vec<_>>(), looks.iter().filter(|(_, moved)| *moved).map(|(ms, _)| *ms).collect::<Vec<_>>(), since_ms(&glides, dropped), since_ms(&sets, dropped), ticks_in(&log)));
+            let waited_until = glides.get(1).copied().unwrap_or(f64::MAX).min(stepped + LATER_GLIDE_LIMIT_MS / 1000.0);
+            let met = crate::beside(&cycles, rest, stepped, waited_until);
+            let answer = ((stepped - asked) * 1000.0).round();
+            p.line(format!("  - round {}: Finder took {answer:.0} ms to answer the move, and of {} cycles of the probe's lap thread {} met the wait, the slowest of those took {:.0} ms against {rest:.0} ms at rest and they ran {:.0} ms over in sum", round + 1, cycles.len(), met.cycles, met.slowest, met.lost));
             if (stepped - dropped) * 1000.0 > LATER_FOOTING_MS {
                 p.line(format!("  - round {} was not judged, Finder answered later than {LATER_FOOTING_MS} ms after the drop", round + 1));
                 continue;
             }
-            judged += 1;
-            sent.extend(lag);
-            bare.extend(judged_lag);
-            p.line(format!("  - round {}: of the {lag:?} ms from Finder's answer to the second glide {owed:.0} ms were the pause of twice the look before, in which the daemon leaves Finder alone, so {judged_lag:?} ms are judged against {LATER_GLIDE_LIMIT_MS} ms", round + 1));
+            let starved = crate::later_footing(answer, &met);
+            match &starved {
+                Some(why) => p.line(format!("  - round {}: the bound of {LATER_GLIDE_LIMIT_MS} ms was not judged, {why}, and every other expectation of the round stays", round + 1)),
+                None => {
+                    judged += 1;
+                    sent.extend(lag);
+                    bare.extend(judged_lag);
+                    p.line(format!("  - round {}: of the {lag:?} ms from Finder's answer to the second glide {owed:.0} ms were the pause of twice the look before, in which the daemon leaves Finder alone, so {judged_lag:?} ms are judged against {LATER_GLIDE_LIMIT_MS} ms", round + 1));
+                }
+            }
             if late.is_empty() {
                 faults.push(format!("round {} no look later than {LATE_LOOK_MS} ms after the drop saw the listing that changed again", round + 1));
             }
             if glides.len() < 2 {
                 faults.push(format!("round {} the later listing started no glide of its own, glides sent {}, skipped {skipped:?}", round + 1, glides.len()));
-            } else if judged_lag.is_none_or(|lag| lag > LATER_GLIDE_LIMIT_MS) {
+            } else if starved.is_none() && judged_lag.is_none_or(|lag| lag > LATER_GLIDE_LIMIT_MS) {
                 p.line(format!("  - the daemon log of round {} {:?}", round + 1, log_gist(&log)));
                 p.line(format!("  - the ticks of round {} in full {:?}", round + 1, log.iter().filter(|line| line.contains(" tick ")).map(|line| line.chars().take(900).collect::<String>()).collect::<Vec<String>>()));
                 faults.push(format!("round {} the glide for the later listing went out {lag:?} ms after Finder answered and {judged_lag:?} ms without the pause the looks owe Finder, more than {LATER_GLIDE_LIMIT_MS} ms", round + 1));
@@ -6712,8 +6834,9 @@ mod probe {
         idle_drop(p, first);
         chained_end(p, kept);
         put_motion_back(p);
-        if judged == 0 {
-            p.fail(format!("in none of {LATER_ROUNDS} rounds Finder answered within {LATER_FOOTING_MS} ms of the drop, so the later listing was not judged, which is the footing failing and not a pass"));
+        p.line(format!("- the bound of {LATER_GLIDE_LIMIT_MS} ms was judged in {judged} of {ran} rounds"));
+        if judged < LATER_JUDGED_LEAST {
+            p.fail(format!("only {judged} of {ran} rounds had footing, fewer than {LATER_JUDGED_LEAST}, so the later listing was not judged, which is the footing failing and not a pass"));
         }
         for fault in faults {
             p.fail(fault);
