@@ -2329,7 +2329,7 @@ pub fn merge(mine: &State, before: &State, fresh: &State) -> State {
 }
 
 pub const QUICK: Duration = Duration::from_millis(60);
-pub const LOOKS: [u64; 22] = [0, 60, 160, 320, 395, 470, 545, 620, 695, 770, 845, 920, 995, 1100, 1250, 1400, 1600, 1800, 2050, 2350, 2650, 3000];
+pub const LOOKS: [u64; 6] = [0, 600, 1200, 1800, 2400, 3000];
 const STILL_POLL: Duration = Duration::from_millis(4);
 
 pub fn holds(rect: &Rect, (x, y): (f32, f32)) -> bool {
