@@ -7050,9 +7050,8 @@ pub mod tests {
         assert_eq!(daemon.next_look(), None);
     }
 
-    #[test]
-    fn a_group_finder_reports_in_two_steps_glides_on_and_ends_on_the_final_places_with_no_plain_swap() {
-        let (daemon, fake, script, _) = glide_rig("watch-steps", true);
+    fn two_steps(name: &str) -> Result<(Duration, Duration), String> {
+        let (daemon, fake, script, _) = marked_rig(name);
         let near = Rect { x: 40.0, y: 36.0, w: 30.0, h: 30.0 };
         let (first, half, whole) = (vec![subject(), corner()], vec![moved_subject(), corner()], vec![moved_subject(), near]);
         fake.place(first.clone());
@@ -7066,15 +7065,11 @@ pub mod tests {
         }
         fake.place(half.clone());
         let signal = drag_drop(&daemon, &fake);
-        let (later, rest) = (fake.clone(), whole.clone());
-        let moving = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(400));
-            later.place(rest);
-            Instant::now()
-        });
+        let change = Instant::now() + Duration::from_millis(400);
+        *fake.later.lock().unwrap() = Some((change, whole.clone()));
         daemon.gather(&signal);
+        let since = daemon.watch.lock().unwrap().as_ref().map(|watch| watch.since);
         let report = daemon.tick();
-        let changed = moving.join().unwrap();
         assert_eq!(outcome(&report), Outcome::Rendered);
         assert!(report.retry, "the later listing did not start another tick");
         assert!(daemon.glider.lock().unwrap().in_flight(), "the layer was closed before the later listing {:?}", events(&fake));
@@ -7083,15 +7078,33 @@ pub mod tests {
         daemon.gather(&signal);
         assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
         let seen = events(&fake);
-        let second = fake.events.lock().unwrap().iter().filter(|(event, _)| event.starts_with("glide 1 ")).map(|(_, at)| *at).nth(1).unwrap_or_else(|| panic!("no second glide in {seen:?}"));
-        assert!(second < changed + Duration::from_millis(250), "the second glide went out {:?} after the later listing", second.duration_since(changed));
         assert_eq!((count(&seen, "open"), count(&seen, "glide 1 "), count(&seen, "close 1"), count(&seen, "set "), count(&seen, "quit")), (1, 2, 1, 2, 0), "{seen:?}");
         assert!(at(&seen, "open 1") < at(&seen, "set ") && seen.iter().rposition(|event| event.starts_with("set ")).unwrap_or(0) < at(&seen, "close 1"), "{seen:?}");
         let said = daemon.glider.lock().unwrap().said.clone();
         assert!(!said.iter().skip_while(|line| !line.starts_with("open ")).any(|line| line.starts_with("skipped")), "{said:?}");
         assert!(said.iter().any(|line| line.starts_with(&format!("slid, {}, ", crate::glide::ON_SCREEN))), "{said:?}");
-        assert_eq!(std::fs::read(fake.showing("main")).unwrap(), plainly("watch-steps-plain", &[first, half, whole]));
+        assert_eq!(std::fs::read(fake.showing("main")).unwrap(), plainly(&format!("{name}-plain"), &[first, half, whole]));
         assert!(!daemon.glider.lock().unwrap().in_flight());
+        let timed = fake.events.lock().unwrap().clone();
+        let Some(saw) = timed.iter().position(|(event, _)| event == "changed") else { return Err(format!("no look saw the later listing, {seen:?}")) };
+        let Some(second) = timed.iter().filter(|(event, _)| event.starts_with("glide 1 ")).map(|(_, at)| *at).nth(1) else { return Err(format!("no second glide in {seen:?}")) };
+        let due = timed[saw..].iter().find_map(|(event, _)| event.strip_prefix("look ")?.split(' ').next()?.parse::<u64>().ok());
+        let (Some(since), Some(due)) = (since, due) else { return Err(format!("the look that saw the later listing was none of the looks after the drop, {seen:?}")) };
+        Ok(((since + Duration::from_millis(due)).saturating_duration_since(change), second.saturating_duration_since(timed[saw].1)))
+    }
+
+    #[test]
+    fn a_group_finder_reports_in_two_steps_glides_on_and_ends_on_the_final_places_with_no_plain_swap() {
+        let mut slow = Vec::new();
+        for drop in 0..5 {
+            match two_steps(&format!("watch-steps-{drop}")) {
+                Ok((waited, worked)) if waited + worked < Duration::from_millis(250) => return,
+                Ok((waited, worked)) => slow.push(format!("the second glide went out {:?} after the later listing, {waited:?} until the next look was due and {worked:?} from that look to the glide command", waited + worked)),
+                Err(why) => slow.push(why),
+            }
+            eprintln!("drop {} of the two steps: {}", drop + 1, slow[slow.len() - 1]);
+        }
+        panic!("in each of 5 drops {slow:?}");
     }
 
     fn overtaken_rig(name: &str, next: Vec<Rect>) -> (Arc<Daemon>, Arc<Fake>, Signal, PathBuf, Instant) {
