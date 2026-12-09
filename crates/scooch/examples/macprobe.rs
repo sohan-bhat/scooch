@@ -2061,7 +2061,10 @@ mod probe {
     }
 
     fn dismiss_prompt(p: &mut Probe) -> Option<u128> {
-        if let Some(answers) = finder_answers(p) {
+        let open = windows().iter().any(|(owner, _, _)| owner == "UserNotificationCenter");
+        if open {
+            p.line("- a consent window of UserNotificationCenter is on screen, so Finder is asked only after that window is closed".to_string());
+        } else if let Some(answers) = finder_answers(p) {
             p.line(format!("- Finder answers Apple Events in {answers} ms"));
             return Some(answers);
         }
@@ -2234,10 +2237,30 @@ mod probe {
         let lines = daemon_log(p).lines().count();
         let _ = place(p, name, calm);
         std::thread::sleep(Duration::from_millis(300));
+        let poked = epoch();
         poke(p);
-        let _ = wait_until(Duration::from_secs(6), || desktop.as_ref().ok().zip(screen.as_ref().ok()).and_then(|(desktop, screen)| desktop.wallpaper(screen).ok().flatten()) != before);
-        landed(p, lines);
+        let _ = wait_until(Duration::from_secs(6), || desktop.as_ref().ok().zip(screen.as_ref().ok()).and_then(|(desktop, screen)| desktop.wallpaper(screen).ok().flatten()) != before || unmoved(p, lines, poked));
+        landed_after(p, lines, poked);
         std::thread::sleep(Duration::from_millis(400));
+    }
+
+    fn landed_after(p: &Probe, lines: usize, poked: f64) {
+        let _ = wait_until(Duration::from_millis(glide_ms() + 4000), || new_lines(&daemon_log(p), lines).iter().any(|line| line.contains(" tick ") && !line.contains("Unchanged")) || unmoved(p, lines, poked));
+    }
+
+    fn log_age(p: &Probe) -> Option<Duration> {
+        fs::metadata(p.home.join("watch.log")).ok()?.modified().ok()?.elapsed().ok()
+    }
+
+    fn unmoved(p: &Probe, lines: usize, poked: f64) -> bool {
+        let log = new_lines(&daemon_log(p), lines);
+        let began = |line: &str| Some(stamp_of(line)? - line.split(" tick ").nth(1)?.split(" ms").next()?.trim().parse::<f64>().ok()? / 1000.0);
+        let ticks: Vec<&String> = log.iter().filter(|line| line.contains(" tick ")).collect();
+        ticks.iter().all(|line| line.contains("Unchanged")) && ticks.iter().any(|line| began(line.as_str()).is_some_and(|began| began >= poked)) && log_age(p).is_some_and(|age| age >= Duration::from_millis(600))
+    }
+
+    fn rested_log(p: &Probe, quiet: Duration, limit: Duration) -> bool {
+        log_age(p).is_some_and(|age| age >= quiet) || quiet_log(p, quiet, limit)
     }
 
     fn landed(p: &Probe, lines: usize) {
@@ -5709,7 +5732,7 @@ mod probe {
         let (mut firsts, mut sets, mut probed, mut glided, mut during) = (Vec::new(), Vec::new(), Vec::new(), 0, Vec::new());
         let mut worst = None;
         for index in 0..SLIM_MOVES {
-            quiet_log(p, Duration::from_millis(800), Duration::from_secs(10));
+            rested_log(p, Duration::from_millis(800), Duration::from_secs(10));
             let desktop = platform::current().ok();
             let before = desktop.as_ref().and_then(|desktop| desktop.wallpaper(&screen).ok().flatten());
             let from = position(p, name).unwrap_or(subject);
@@ -5927,7 +5950,7 @@ mod probe {
         let mut previous = start.clone();
         let (mut sizes, mut zooms, mut answered) = (Vec::new(), Vec::new(), 0);
         for index in OWNER_MOVERS..names.len() {
-            quiet_log(p, Duration::from_millis(800), Duration::from_secs(10));
+            rested_log(p, Duration::from_millis(800), Duration::from_secs(10));
             let name = &names[index];
             let from = position(p, name).unwrap_or(owner_start(screen, index));
             let to = owner_target(screen, index);
@@ -6003,7 +6026,7 @@ mod probe {
         let (mut skipped, mut faults, mut each, mut firsts) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut worst = None;
         for index in 0..count {
-            quiet_log(p, Duration::from_millis(800), Duration::from_secs(10));
+            rested_log(p, Duration::from_millis(800), Duration::from_secs(10));
             let from = position(p, name).unwrap_or(subject);
             let to = if (from.0 - subject.0).abs() < 5.0 { aside } else { subject };
             let lines = daemon_log(p).lines().count();
@@ -6262,9 +6285,10 @@ mod probe {
             let lines = daemon_log(p).lines().count();
             let _ = place(p, first, a_from);
             let _ = place(p, second, b_from);
+            let poked = epoch();
             poke(p);
-            landed(p, lines);
-            quiet_log(p, Duration::from_millis(800), Duration::from_secs(10));
+            landed_after(p, lines, poked);
+            rested_log(p, Duration::from_millis(800), Duration::from_secs(10));
             let icons = finder::named(&finder::view()).unwrap_or_default();
             let rect_of = |name: &str| icons.iter().find(|(found, _)| found == name).map(|(_, rect)| *rect);
             let (Some(a_rect), Some(b_rect)) = (rect_of(first), rect_of(second)) else {
@@ -6344,9 +6368,17 @@ mod probe {
             let under = |rects: &[Rect], ring: &[usize]| ring_of(rects, &[], &screen, size, 70.0).len() - ring.len();
             p.line(format!("  - the measure leaves out what lies under the {} other icons on the desktop, {} of {} pixels around the first icon and {} of {} around the second", others.len(), under(&a_rects, &a_ring), a_ring.len() + under(&a_rects, &a_ring), under(&b_rects, &b_ring), b_ring.len() + under(&b_rects, &b_ring)));
             let first_rise = rise(&watched.seen, first_drop, &a_ring, (&a_still, &c_still), crate::CARRIED);
-            let second_rise = rise(&watched.seen, second_at.unwrap_or(first_drop), &b_ring, (&a_still, &c_still), crate::taking_over());
+            let sent = glides.get(1).copied().filter(|sent| second_at.is_none_or(|drop| *sent >= drop));
+            let early: Vec<f32> = sent.zip(second_at).map(|(sent, drop)| watched.seen.iter().filter(|(began, ended, _)| *began >= drop && *ended < sent).filter_map(|(_, _, shot)| {
+                let (a, b) = (mean_gap(shot, &a_still, &b_ring), mean_gap(shot, &c_still, &b_ring));
+                (a + b > 0.0 && a.is_finite() && b.is_finite()).then(|| a / (a + b))
+            }).collect()).unwrap_or_default();
+            let second_rise = rise(&watched.seen, sent.or(second_at).unwrap_or(first_drop), &b_ring, (&a_still, &c_still), crate::taking_over());
             p.line(format!("  - around the first icon, from the first still to the last, {}", rose(&first_rise)));
-            p.line(format!("  - around the second icon from its drop, from the first still to the last, {}", rose(&second_rise)));
+            p.line(format!("  - around the second icon from the moment its glide was sent, from the first still to the last, {}, and from its drop until that moment the ground there stood at {:?} percent of the way", rose(&second_rise), early.iter().map(|value| (value * 100.0).round()).collect::<Vec<_>>()));
+            if early.iter().any(|value| *value >= 0.5) {
+                faults.push(format!("round {} the ground around the second icon was nearer the last still than the first before its glide was sent, {early:?}", round + 1));
+            }
             if first_rise.apart > 2.0 && (!first_rise.steady || first_rise.steps.over.is_some()) {
                 faults.push(format!("round {} the first icon's banks jumped or went back when the second drop came, {}", round + 1, rose(&first_rise)));
             }
@@ -6414,6 +6446,36 @@ mod probe {
         log.iter().filter(|line| line.split_whitespace().nth(1) == Some("tick")).map(|line| line.split('[').nth(1).and_then(|rest| rest.split(']').next()).unwrap_or_default().to_string()).collect()
     }
 
+    fn timed_looks(log: &[String]) -> Vec<(f64, f64, bool)> {
+        log.iter().filter(|line| line.contains(" quick look after ")).filter_map(|line| {
+            let (ended, took) = (stamp_of(line)?, line.split(" took ").nth(1)?.split_whitespace().next()?.parse::<f64>().ok()?);
+            Some((ended - took / 1000.0, ended, line.trim_end().ends_with("moved true")))
+        }).collect()
+    }
+
+    const PAUSE_SLACK_MS: f64 = 5.0;
+
+    fn short_pauses(log: &[String]) -> (usize, Vec<String>) {
+        let (mut before, mut woken, mut paired, mut short) = (None::<(f64, f64)>, false, 0usize, Vec::new());
+        for line in log {
+            if line.contains(" quick look after ") {
+                let Some((at, took)) = stamp_of(line).zip(line.split(" took ").nth(1).and_then(|rest| rest.split_whitespace().next()).and_then(|took| took.parse::<f64>().ok())) else { continue };
+                if let Some((last, length)) = before.filter(|_| !woken) {
+                    paired += 1;
+                    let pause = (at - last) * 1000.0 - took;
+                    if pause + PAUSE_SLACK_MS < length * 2.0 {
+                        short.push(format!("{pause:.0} ms after a look of {length:.0} ms"));
+                    }
+                }
+                before = Some((at, took));
+                woken = false;
+            } else if line.contains(" wake ") || line.contains(" tick ") {
+                woken = true;
+            }
+        }
+        (paired, short)
+    }
+
     fn looks_in(log: &[String]) -> Vec<(f64, bool)> {
         log.iter().filter(|line| line.contains(" quick look after ")).filter_map(|line| Some((stamp_of(line)?, line.trim_end().ends_with("moved true")))).collect()
     }
@@ -6438,8 +6500,9 @@ mod probe {
         let lines = daemon_log(p).lines().count();
         let _ = place(p, names.0, places.0);
         let _ = place(p, names.1, places.1);
+        let poked = epoch();
         poke(p);
-        landed(p, lines);
+        landed_after(p, lines, poked);
         quiet_log(p, quiet, quiet + Duration::from_secs(12));
         (position(p, names.0).unwrap_or(places.0), position(p, names.1).unwrap_or(places.1))
     }
@@ -6566,6 +6629,11 @@ mod probe {
         let ended = log.iter().any(|line| line.contains("the looks after the drop ended"));
         let pauses: Vec<f64> = looks.windows(2).map(|pair| ((pair[1].0 - pair[0].0) * 1000.0 - pair[1].1).round()).collect();
         p.line(format!("- a drop that moves nothing, one icon dragged 60 points away and back to its place: {} looks until {last:?} ms after the drop, {} Apple Events at two a look, the looks took {sum:.0} ms in sum and each {:?} ms, the pauses between them {pauses:?} ms, a look saw a changed listing {changed}, the looks ended on their own {ended}", looks.len(), looks.len() * 2, looks.iter().map(|(_, took, _)| *took).collect::<Vec<_>>()));
+        let (paired, short) = short_pauses(&log);
+        p.line(format!("  - of the pauses {paired} lay between two looks with no wake and no tick between them, and these began sooner than twice the length of the look before less {PAUSE_SLACK_MS} ms {short:?}"));
+        if !short.is_empty() {
+            p.fail(format!("after a drop that moved nothing a look began sooner than twice the length of the look before, {short:?}"));
+        }
     }
 
     fn later_listing_check(p: &mut Probe) -> Result<()> {
@@ -6575,6 +6643,7 @@ mod probe {
         let lanes = [(at(0.18, 0.3), at(0.18, 0.72)), (at(0.78, 0.3), at(0.78, 0.72))];
         let kept = chained_ground(p, &screen);
         let (mut faults, mut sent, mut judged) = (Vec::new(), Vec::new(), 0usize);
+        let mut bare = Vec::new();
         p.line(format!("- {LATER_ROUNDS} rounds, each a mouse drag of one icon and {LATER_AFTER_MS} ms after that drop a second icon moved through Finder by Apple Event with no mouse and no poke, so Finder lists the move in two steps"));
         for round in 0..LATER_ROUNDS {
             let back = round % 2 == 1;
@@ -6594,6 +6663,8 @@ mod probe {
             let on = log.iter().any(|line| line.contains(&format!(" glide slid, {}", scooch::live::ON_SCREEN)));
             let late: Vec<f64> = looks.iter().filter(|(ms, moved)| *moved && *ms >= LATE_LOOK_MS).map(|(ms, _)| *ms).collect();
             let lag = glides.get(1).map(|glide| ((glide - stepped) * 1000.0).round());
+            let owed = timed_looks(&log).windows(2).find(|pair| pair[1].2 && (pair[1].0 - dropped) * 1000.0 >= LATE_LOOK_MS).map_or(0.0, |pair| ((pair[1].0 - pair[0].1.max(stepped)).min((pair[0].1 - pair[0].0) * 2.0).max(0.0) * 1000.0).round());
+            let judged_lag = lag.map(|lag| lag - owed);
             let skipped: Vec<String> = log.iter().filter(|line| line.contains(" glide skipped, ") && line.contains(" times from the ")).map(|line| line.chars().take(160).collect()).collect();
             p.line(format!("- round {}: Finder was asked to move the second icon {:.0} ms after the drop and had answered at {:.0} ms, looks after the drop at {:?} ms of which these saw a changed listing {:?}, glides were sent {:?} ms and the wallpaper was set {:?} ms after the drop, the second glide went out {lag:?} ms after Finder answered and glided on from the frame on screen {on}, ticks {:?}", round + 1, (asked - dropped) * 1000.0, (stepped - dropped) * 1000.0, looks.iter().map(|(ms, _)| *ms).collect::<Vec<_>>(), looks.iter().filter(|(_, moved)| *moved).map(|(ms, _)| *ms).collect::<Vec<_>>(), since_ms(&glides, dropped), since_ms(&sets, dropped), ticks_in(&log)));
             if (stepped - dropped) * 1000.0 > LATER_FOOTING_MS {
@@ -6602,14 +6673,16 @@ mod probe {
             }
             judged += 1;
             sent.extend(lag);
+            bare.extend(judged_lag);
+            p.line(format!("  - round {}: of the {lag:?} ms from Finder's answer to the second glide {owed:.0} ms were the pause of twice the look before, in which the daemon leaves Finder alone, so {judged_lag:?} ms are judged against {LATER_GLIDE_LIMIT_MS} ms", round + 1));
             if late.is_empty() {
                 faults.push(format!("round {} no look later than {LATE_LOOK_MS} ms after the drop saw the listing that changed again", round + 1));
             }
             if glides.len() < 2 {
                 faults.push(format!("round {} the later listing started no glide of its own, glides sent {}, skipped {skipped:?}", round + 1, glides.len()));
-            } else if lag.is_none_or(|lag| lag > LATER_GLIDE_LIMIT_MS) {
+            } else if judged_lag.is_none_or(|lag| lag > LATER_GLIDE_LIMIT_MS) {
                 p.line(format!("  - the daemon log of round {} {:?}", round + 1, log_gist(&log)));
-                faults.push(format!("round {} the glide for the later listing went out {lag:?} ms after Finder answered, more than {LATER_GLIDE_LIMIT_MS} ms", round + 1));
+                faults.push(format!("round {} the glide for the later listing went out {lag:?} ms after Finder answered and {judged_lag:?} ms without the pause the looks owe Finder, more than {LATER_GLIDE_LIMIT_MS} ms", round + 1));
             }
             if looks.iter().any(|(ms, _)| *ms > LOOKS_END_MS) {
                 faults.push(format!("round {} Finder was still looked at later than {LOOKS_END_MS} ms after the drop, looks {:?}", round + 1, looks.iter().map(|(ms, _)| *ms).collect::<Vec<_>>()));
@@ -6623,7 +6696,7 @@ mod probe {
             }
         }
         sent.sort_by(f64::total_cmp);
-        p.line(format!("- a listing that changes again after the drop: the glide for the later listing went out {sent:?} ms after Finder answered"));
+        p.line(format!("- a listing that changes again after the drop: the glide for the later listing went out {sent:?} ms after Finder answered, {bare:?} ms without the pause of twice the look before"));
         idle_drop(p, first);
         chained_end(p, kept);
         put_motion_back(p);
@@ -6910,9 +6983,10 @@ mod probe {
         let lines = daemon_log(p).lines().count();
         let _ = place(p, names[0], one);
         let _ = place(p, names[1], two);
+        let poked = epoch();
         poke(p);
-        landed(p, lines);
-        quiet_log(p, Duration::from_millis(800), Duration::from_secs(10));
+        landed_after(p, lines, poked);
+        rested_log(p, Duration::from_millis(800), Duration::from_secs(10));
         drag((one.0 - 95.0, one.1 - 85.0), (two.0 + 95.0, two.1 + 95.0));
         std::thread::sleep(Duration::from_millis(400));
         let start = (position(p, names[0]), position(p, names[1]));
@@ -7043,7 +7117,7 @@ mod probe {
         let mut each = Vec::new();
         let mut firsts = Vec::new();
         for index in 0..count {
-            quiet_log(p, Duration::from_millis(800), Duration::from_secs(10));
+            rested_log(p, Duration::from_millis(800), Duration::from_secs(10));
             let from = position(p, name).unwrap_or(subject);
             let to = if (from.0 - subject.0).abs() < 5.0 { aside } else { subject };
             let Some(dragged) = watch_drag(p, display, &screen, from, to, &[]) else { continue };
@@ -7295,7 +7369,7 @@ mod probe {
         let calm_b = (screen.frame.x + screen.frame.w * 0.25, screen.frame.y + screen.frame.h * 0.75);
         let mut laps = Vec::new();
         for (index, target) in [calm_a, calm_b, calm_a, calm_b].into_iter().enumerate() {
-            quiet_log(p, Duration::from_millis(800), Duration::from_secs(10));
+            rested_log(p, Duration::from_millis(800), Duration::from_secs(10));
             let from = position(p, name).unwrap_or(subject);
             let (time, log) = wallpaper_after(p, &screen, |_| drag(from, target));
             let render = log.iter().find(|line| line.contains(" tick ") && line.contains("Rendered")).map(|line| line.chars().take(260).collect::<String>());
@@ -7305,7 +7379,7 @@ mod probe {
         let (mut looked, mut moved, mut right, mut half) = (0, 0, 0, 0);
         let mut seen = Vec::new();
         for index in 0..12 {
-            quiet_log(p, Duration::from_millis(800), Duration::from_secs(10));
+            rested_log(p, Duration::from_millis(800), Duration::from_secs(10));
             let lines = daemon_log(p).lines().count();
             let from = position(p, name).unwrap_or(subject);
             let target = if index % 2 == 0 { aside } else { subject };
@@ -7451,9 +7525,14 @@ mod probe {
         if pids.len() != 1 || pids != before {
             p.fail("the parked helper was not one steady process through the rest");
         }
-        quiet_minute(p, daemon, "the daemon with glide on, 35 s after its last glide")?;
+        let rested = quiet_minute(p, daemon, "the daemon with glide on, 35 s after its last glide")?;
         if let Some(helper) = pids.first().copied() {
-            let woke = quiet_minute(p, helper, "the parked helper, 35 s after its last glide")?;
+            let woke = if helper == daemon {
+                p.line(format!("- the parked helper is the daemon's own process {helper}, so that minute is the helper's minute as well and no second minute measures the same process"));
+                rested
+            } else {
+                quiet_minute(p, helper, "the parked helper, 35 s after its last glide")?
+            };
             if woke.0 > crate::SPARE_WAKEUPS {
                 p.fail(format!("the parked helper woke {} times at rest over a quiet minute", woke.0));
             }
