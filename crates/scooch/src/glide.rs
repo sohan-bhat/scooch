@@ -1104,7 +1104,7 @@ impl Glider {
             return None;
         }
         let started = Instant::now();
-        if let Some(id) = self.open_on(&plan.screen.id, plan.size).filter(|_| cfg!(test)) {
+        if let Some(id) = self.open_on(&plan.screen.id, plan.size) {
             self.close_early_for(&plan.screen.id);
             trail.opened = Some(started);
             trail.shown = Some(started);
