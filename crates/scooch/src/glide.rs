@@ -1184,7 +1184,6 @@ impl Glider {
         let Some(prepared) = self.prepared.take().filter(|prepared| prepared.id == id) else { return Err(Box::new(trail)) };
         if prepared.kept {
             self.absorb();
-            std::thread::sleep(Duration::from_millis(300));
         }
         let result = match self.link.as_mut() {
             Some(link) => link.glide(id, from, to, GLIDE_MS),
