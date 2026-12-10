@@ -191,8 +191,8 @@ fn first_answer(log: &[String]) -> Option<f64> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn chained_footing(answered: Option<f64>, second_began: f64) -> Option<String> {
-    answered.filter(|answered| *answered > second_began).map(|answered| format!("Finder's first answer after the first drop came {:.0} ms after the second drag began", (answered - second_began) * 1000.0))
+fn chained_footing(answered: Option<f64>, second_drop: f64) -> Option<String> {
+    answered.filter(|answered| *answered > second_drop).map(|answered| format!("Finder's first answer after the first drop came {:.0} ms after the second drop", (answered - second_drop) * 1000.0))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -805,13 +805,14 @@ mod tests {
     }
 
     #[test]
-    fn a_round_of_two_drops_is_judged_unless_finders_first_answer_came_after_the_second_drag_began() {
+    fn a_round_of_two_drops_is_judged_unless_finders_first_answer_came_after_the_second_drop() {
         let soon = log(&["1796851372.829 drag start at 346,324 found 180 ms after the down", "1796851374.009 mouse up, Finder in front true", "1796851374.052 quick look after 3 ms took 40 ms, icons 01 moved true", "1796851374.900 quick look after 325 ms took 547 ms, icons cc moved true"]);
         assert_eq!(super::first_answer(&soon), Some(1796851374.052));
-        assert_eq!(super::chained_footing(super::first_answer(&soon), 1796851374.19), None);
+        assert_eq!(super::chained_footing(super::first_answer(&soon), 1796851374.886), None);
+        assert_eq!(super::chained_footing(Some(1796851374.077), 1796851374.886), None);
         let late = log(&["1796851374.009 mouse up, Finder in front true", "1796851374.886 mouse up, Finder in front true", "1796851374.927 quick look after 161 ms took 752 ms, icons 01 moved true"]);
-        assert!(super::chained_footing(super::first_answer(&late), 1796851374.19).is_some_and(|why| why.contains("737 ms after the second drag began")));
-        assert_eq!(super::chained_footing(None, 1796851374.19), None);
+        assert!(super::chained_footing(super::first_answer(&late), 1796851374.886).is_some_and(|why| why.contains("41 ms after the second drop")));
+        assert_eq!(super::chained_footing(None, 1796851374.886), None);
         assert_eq!(super::first_answer(&log(&["1796851374.927 quick look after 161 ms took 752 ms, icons 01 moved true"])), None);
     }
 
@@ -6843,7 +6844,7 @@ mod probe {
         let kept = chained_ground(p, screen);
         let (mut faults, mut sent, mut frames, mut judged, mut ran) = (Vec::new(), Vec::new(), Vec::new(), 0usize, 0usize);
         p.line(format!("- the daemon runs with the still of every move held back by {STILL_LAG_MS} ms, rounds until {CHAINED_ROUNDS} are judged and {CHAINED_ROUNDS_MOST} at most, each a mouse drag of one icon and right after that drop a quick mouse drag of a second icon, so the second drop comes while the still of the first move is drawn"));
-        p.line("- the second glide of a round is judged unless Finder's first answer after the first drop came later than the second drag began, since one look of the daemon can see both moves then, and the wallpaper sets, the skipped moves and the final picture are judged in every round".to_string());
+        p.line("- the second glide of a round is judged unless Finder's first answer after the first drop came later than the second drop, since Finder holds an answer back while a drag goes on and one look of the daemon holds both moves then, and the wallpaper sets, the skipped moves and the final picture are judged in every round".to_string());
         for round in 0..CHAINED_ROUNDS_MOST {
             if judged >= CHAINED_ROUNDS {
                 break;
@@ -6867,7 +6868,7 @@ mod probe {
             let skipped: Vec<String> = log.iter().filter(|line| line.contains(" glide skipped, ") && line.contains(" times from the ")).map(|line| line.chars().take(160).collect()).collect();
             let answered = crate::first_answer(&log);
             p.line(format!("- round {}: the second drag began {:.0} ms and the second drop came {:.0} ms after the first drop, Finder's first answer came {:?} ms after the first drop, glides were sent {:?} ms and the wallpaper was set {:?} ms after the first drop, the glide of the second move went out {lag:?} ms after its drop, its first moving frame came {frame:?} ms after its drop, ticks {:?}", round + 1, (second_began - first_drop) * 1000.0, (second_drop - first_drop) * 1000.0, answered.map(|at| ((at - first_drop) * 1000.0).round()), since_ms(&glides, first_drop), since_ms(&sets, first_drop), ticks_in(&log)));
-            if let Some(why) = crate::chained_footing(answered, second_began) {
+            if let Some(why) = crate::chained_footing(answered, second_drop) {
                 p.line(format!("  - the second glide of round {} was not judged, {why}", round + 1));
             } else {
                 judged += 1;
