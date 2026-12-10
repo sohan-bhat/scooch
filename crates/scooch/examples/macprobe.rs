@@ -4747,6 +4747,36 @@ mod probe {
         recorded: crate::Recorded,
     }
 
+    type Fits = Arc<Vec<(f32, RgbImage)>>;
+
+    const FITS_KEPT: usize = 4;
+    static FITS: Mutex<Vec<(u64, Fits)>> = Mutex::new(Vec::new());
+
+    fn fit_frames(old_tables: &[u8], new_tables: &[u8], subject: &Path, width: usize, height: usize) -> Fits {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let file = fs::metadata(subject).ok().map(|file| (file.len(), file.modified().ok()));
+        (old_tables, new_tables, subject, width, height, file).hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some(held) = FITS.lock().ok().and_then(|fits| fits.iter().find(|(made, _)| *made == key).map(|(_, frames)| frames.clone())) {
+            return held;
+        }
+        let made: Fits = Arc::new(objc2::rc::autoreleasepool(|_| picture::decode(subject)).ok().map_or(Vec::new(), |image| {
+            let canvas = scooch_core::canvas(&image, (width * 2) as u32, (height * 2) as u32);
+            match (scooch_core::Bundle::tables_from_bytes(old_tables, canvas.clone()), scooch_core::Bundle::tables_from_bytes(new_tables, canvas)) {
+                (Ok(a), Ok(b)) => (0..=20).map(|step| step as f32 / 20.0).map(|s| (s, halved(&scooch_core::frame(&a, &b, s)))).collect(),
+                _ => Vec::new(),
+            }
+        }));
+        if let Some(mut fits) = FITS.lock().ok().filter(|_| !made.is_empty()) {
+            if fits.len() >= FITS_KEPT {
+                fits.remove(0);
+            }
+            fits.push((key, made.clone()));
+        }
+        made
+    }
+
     fn judge_glide(p: &mut Probe, dragged: &Dragged, screen: &Screen, label: &str, evidence: Option<&str>, quiet: bool) -> Judged {
         let desktop = platform::current().ok();
         let new = desktop.as_ref().and_then(|desktop| desktop.wallpaper(screen).ok().flatten());
@@ -4771,15 +4801,9 @@ mod probe {
         let apart: Vec<usize> = keep.iter().copied().filter(|index| (0..3).any(|channel| o[index * 3 + channel].abs_diff(n[index * 3 + channel]) > 24)).collect();
         let new_tables = new.as_deref().and_then(|new| tables_of(p, new));
         let source = state(p)["screens"].as_object().and_then(|screens| screens.values().next().and_then(|entry| entry["source"].as_str().map(PathBuf::from))).or_else(|| p.subject.clone());
-        let frames: Vec<(f32, RgbImage)> = match (&dragged.old_tables, &new_tables, source) {
-            (Some(old_tables), Some(new_tables), Some(subject)) => objc2::rc::autoreleasepool(|_| picture::decode(&subject)).ok().map_or(Vec::new(), |image| {
-                let canvas = scooch_core::canvas(&image, (width * 2) as u32, (height * 2) as u32);
-                match (scooch_core::Bundle::tables_from_bytes(old_tables, canvas.clone()), scooch_core::Bundle::tables_from_bytes(new_tables, canvas)) {
-                    (Ok(a), Ok(b)) => (0..=20).map(|step| step as f32 / 20.0).map(|s| (s, halved(&scooch_core::frame(&a, &b, s)))).collect(),
-                    _ => Vec::new(),
-                }
-            }),
-            _ => Vec::new(),
+        let frames: Fits = match (&dragged.old_tables, &new_tables, source) {
+            (Some(old_tables), Some(new_tables), Some(subject)) => fit_frames(old_tables, new_tables, &subject, width, height),
+            _ => Fits::default(),
         };
         let classes: Vec<char> = dragged.seen.iter().map(|seen| side(&seen.half, &old_still, &new_still, &apart)).collect();
         let fitted: Vec<Option<(f32, f32)>> = dragged.seen.iter().map(|seen| frames.iter().map(|(s, frame)| (*s, mean_gap(&seen.half, frame, &keep))).min_by(|a, b| a.1.total_cmp(&b.1))).collect();
