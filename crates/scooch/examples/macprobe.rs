@@ -243,6 +243,11 @@ fn later_footing(answer: f64, laps: &Beside) -> Option<String> {
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn looks_held(held: &Beside) -> Option<String> {
+    (held.over > LATER_STALL_MS).then(|| format!("the runner held one cycle of the probe's own lap thread back by {:.0} ms between the drop and that look, more than {LATER_STALL_MS} ms", held.over))
+}
+
+#[cfg(any(target_os = "macos", test))]
 #[path = "judge/slides.rs"]
 mod slides;
 
@@ -802,6 +807,20 @@ mod tests {
         assert_eq!(super::after("1796800005.000 tick 3 ms\n1796800006.000 wake keys\n", gone).0.len(), 2);
         assert_eq!(super::after("a line with no stamp\n1796800006.000 wake keys\n", super::Mark::default()).0.len(), 2);
         assert_ne!(super::mark_of("1796800000.000 wake desktop\n"), super::mark_of("1796800000.000 wake desktop\n1796800000.001 wake keys\n"));
+    }
+
+    #[test]
+    fn the_end_of_the_looks_is_not_judged_when_the_runner_held_the_lap_thread_before_the_late_look() {
+        let cycles: Vec<(f64, f64)> = (0..60).map(|at| (100.0 + at as f64 * 0.072, 100.07 + at as f64 * 0.072)).collect();
+        assert_eq!(super::looks_held(&super::beside(&cycles, 72.0, 100.0, 104.34)), None);
+        let mut stalled = cycles.clone();
+        stalled[30] = (102.16, 103.56);
+        assert!(super::looks_held(&super::beside(&stalled, 72.0, 100.0, 104.34)).is_some_and(|why| why.contains("back by 1328 ms")));
+        assert_eq!(super::looks_held(&super::beside(&stalled, 72.0, 100.0, 102.1)), None);
+        assert_eq!(super::looks_held(&super::beside(&[], 72.0, 100.0, 104.34)), None);
+        let mut slowed = cycles.clone();
+        slowed[30] = (102.16, 102.38);
+        assert_eq!(super::looks_held(&super::beside(&slowed, 72.0, 100.0, 104.34)), None);
     }
 
     #[test]
@@ -6969,12 +6988,13 @@ mod probe {
         let lanes = [(at(0.18, 0.3), at(0.18, 0.72)), (at(0.78, 0.3), at(0.78, 0.72))];
         let kept = chained_ground(p, &screen);
         let (mut faults, mut sent, mut judged, mut ran) = (Vec::new(), Vec::new(), 0usize, 0usize);
-        let (mut bare, mut spans) = (Vec::new(), Vec::new());
+        let (mut bare, mut spans, mut ends) = (Vec::new(), Vec::new(), 0usize);
         let rest = lap_rest();
         p.line(format!("- rounds until {LATER_ROUNDS} are judged and {LATER_ROUNDS_MOST} at most, each a mouse drag of one icon and {LATER_AFTER_MS:?} ms after that drop in turn a second icon moved through Finder by Apple Event with no mouse and no poke, so Finder lists the move in two steps"));
         p.line(format!("- beside each round a thread of the probe runs one fixed loop of {LAP_STEPS} steps on a thread of the pool and then sleeps {} ms, over and over, and one such cycle takes {:?} ms at rest of which the loop takes {:?} ms, each the median of {LAP_REST_CYCLES}", LAP_PAUSE.as_millis(), rest.map(|(whole, _)| whole.round()), rest.map(|(_, work)| work.round())));
         p.line(format!("- a round whose second glide went out within {LATER_GLIDE_LIMIT_MS} ms is judged and passes that bound, and a round over the bound is judged and fails unless Finder took more than {LATER_ANSWER_MS} ms to answer the move or one cycle of the lap thread beside the wait from Finder's answer to the second glide took more than {LATER_STALL_MS} ms longer than a cycle at rest"));
         p.line(format!("- over the judged rounds the median time from the end of the look that first saw the later listing to the second glide is judged against {LATER_SEEN_MEDIAN_MS} ms"));
+        p.line(format!("- the last look of a round is judged against {LOOKS_END_MS} ms after the drop unless that look came later and one cycle of the lap thread between the drop and that look took more than {LATER_STALL_MS} ms longer than a cycle at rest, and the end of the looks must be judged in at least {LATER_JUDGED_LEAST} rounds"));
         let Some((rest, _)) = rest else {
             p.fail("the probe's own lap thread gave no cycle at rest, so the later listing was not judged, which is the footing failing and not a pass");
             chained_end(p, kept);
@@ -7042,8 +7062,17 @@ mod probe {
             if over && starved.is_none() {
                 faults.push(format!("round {} the glide for the later listing went out {lag:?} ms after Finder answered and {judged_lag:?} ms without the pause the looks owe Finder, more than {LATER_GLIDE_LIMIT_MS} ms", round + 1));
             }
-            if looks.iter().any(|(ms, _)| *ms > LOOKS_END_MS) {
-                faults.push(format!("round {} Finder was still looked at later than {LOOKS_END_MS} ms after the drop, looks {:?}", round + 1, looks.iter().map(|(ms, _)| *ms).collect::<Vec<_>>()));
+            let last_look = looks.iter().map(|(ms, _)| *ms).fold(0.0, f64::max);
+            let late = last_look > LOOKS_END_MS;
+            let held = if late { crate::looks_held(&crate::beside(&cycles, rest, dropped, dropped + last_look / 1000.0)) } else { None };
+            match held {
+                Some(why) => p.line(format!("  - round {}: the end of the looks was not judged, a look came {last_look:.0} ms after the drop and {why}, and every other expectation of the round stays", round + 1)),
+                None => {
+                    ends += 1;
+                    if late {
+                        faults.push(format!("round {} Finder was still looked at later than {LOOKS_END_MS} ms after the drop, looks {:?}", round + 1, looks.iter().map(|(ms, _)| *ms).collect::<Vec<_>>()));
+                    }
+                }
             }
             if sets.is_empty() || !skipped.is_empty() {
                 faults.push(format!("round {} ended with {} wallpaper sets and these skipped moves {skipped:?}", round + 1, sets.len()));
@@ -7060,6 +7089,10 @@ mod probe {
         put_motion_back(p);
         p.line(format!("- the bound of {LATER_GLIDE_LIMIT_MS} ms was judged in {judged} of {ran} rounds, and in those rounds the second glide went out {spans:?} ms after the end of the look that first saw the later listing, a median of {:?} ms against {LATER_SEEN_MEDIAN_MS} ms", crate::median(&spans).map(f64::round)));
         faults.extend(crate::slow_after_seen(&spans));
+        p.line(format!("- the end of the looks was judged in {ends} of {ran} rounds"));
+        if ends < LATER_JUDGED_LEAST {
+            faults.push(format!("the end of the looks had footing in only {ends} of {ran} rounds, fewer than {LATER_JUDGED_LEAST}, which is the footing failing and not a pass"));
+        }
         if judged < LATER_JUDGED_LEAST {
             p.fail(format!("only {judged} of {ran} rounds had footing, fewer than {LATER_JUDGED_LEAST}, so the later listing was not judged, which is the footing failing and not a pass"));
         }
