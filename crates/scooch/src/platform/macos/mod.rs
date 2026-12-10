@@ -251,6 +251,10 @@ impl Desktop for Mac {
         self.dropped().then(|| watch::last_drop().unwrap_or_else(Instant::now))
     }
 
+    fn drop_time(&self) -> Option<Instant> {
+        watch::last_drop()
+    }
+
     fn drops(&self) -> u64 {
         watch::DROPS.load(std::sync::atomic::Ordering::SeqCst)
     }

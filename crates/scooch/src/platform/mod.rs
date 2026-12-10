@@ -138,6 +138,9 @@ pub trait Desktop: Send + Sync {
     fn dropped_at(&self) -> Option<Instant> {
         self.dropped().then(Instant::now)
     }
+    fn drop_time(&self) -> Option<Instant> {
+        None
+    }
     fn drops(&self) -> u64 {
         0
     }
