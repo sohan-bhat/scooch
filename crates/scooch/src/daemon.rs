@@ -866,7 +866,8 @@ impl Daemon {
     fn drag_dropped(&self, dropped: bool) -> bool {
         let dragged = dropped && self.dragging.swap(false, std::sync::atomic::Ordering::SeqCst);
         if dragged {
-            let since = Instant::now();
+            let now = Instant::now();
+            let since = self.desktop.drop_time().filter(|at| *at <= now).unwrap_or(now);
             *self.watch.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Watch { since, next: 0, free: since });
         }
         dragged
@@ -2843,6 +2844,7 @@ pub mod tests {
         pub later: Mutex<Option<(Instant, Vec<Rect>)>>,
         pub slow_look: Mutex<Duration>,
         pub drop_read: Mutex<(u64, Option<Instant>)>,
+        pub drop_time: Mutex<Option<Instant>>,
     }
 
     pub type Turn = Box<dyn FnOnce() -> Result<()> + Send>;
@@ -2850,7 +2852,7 @@ pub mod tests {
     impl Fake {
         pub fn new(screens: Vec<Screen>, picture: &Path) -> Arc<Self> {
             let shown = screens.iter().map(|screen| (screen.id.clone(), picture.to_path_buf())).collect();
-            Arc::new(Self { screens: Mutex::new(screens), known: Mutex::new(None), blind: Mutex::new(false), unloads: AtomicUsize::new(0), icons: Mutex::new(Vec::new()), shown: Mutex::new(shown), sets: AtomicUsize::new(0), decodes: AtomicUsize::new(0), snapshots: AtomicUsize::new(0), hook: Mutex::new(None), moving: Mutex::new(None), after_read: Mutex::new(None), lost: Mutex::new(Vec::new()), gallery: Mutex::new(Vec::new()), broken: Mutex::new(None), mid_render: Mutex::new(None), on_set: Mutex::new(None), refuse: Mutex::new(Vec::new()), unknowable: Mutex::new(false), crash_after_set: Mutex::new(false), lag: Mutex::new(0), stale: Mutex::new(HashMap::new()), watched: Mutex::new(None), live: Mutex::new(false), reduce: Mutex::new(false), drop_seen: Mutex::new(false), drop_free: Mutex::new(false), at_once: Mutex::new(false), pointer: Mutex::new(None), button: Mutex::new(false), covered: Mutex::new(false), bad_profile: Mutex::new(false), slow_profile: Mutex::new(Duration::ZERO), saves: Mutex::new(Vec::new()), predicted: Mutex::new(None), leaves: AtomicUsize::new(0), installs: AtomicUsize::new(0), detached: Mutex::new(Vec::new()), offered: Mutex::new(None), hold: Mutex::new(None), events: Arc::new(Mutex::new(Vec::new())), silent: Mutex::new(0), reloads: Mutex::new(false), writes: AtomicUsize::new(0), on_read: Mutex::new(std::collections::VecDeque::new()), silent_set: Mutex::new(0), drops: std::sync::atomic::AtomicU64::new(0), files: std::sync::atomic::AtomicU64::new(0), later: Mutex::new(None), slow_look: Mutex::new(Duration::ZERO), drop_read: Mutex::new((0, None)) })
+            Arc::new(Self { screens: Mutex::new(screens), known: Mutex::new(None), blind: Mutex::new(false), unloads: AtomicUsize::new(0), icons: Mutex::new(Vec::new()), shown: Mutex::new(shown), sets: AtomicUsize::new(0), decodes: AtomicUsize::new(0), snapshots: AtomicUsize::new(0), hook: Mutex::new(None), moving: Mutex::new(None), after_read: Mutex::new(None), lost: Mutex::new(Vec::new()), gallery: Mutex::new(Vec::new()), broken: Mutex::new(None), mid_render: Mutex::new(None), on_set: Mutex::new(None), refuse: Mutex::new(Vec::new()), unknowable: Mutex::new(false), crash_after_set: Mutex::new(false), lag: Mutex::new(0), stale: Mutex::new(HashMap::new()), watched: Mutex::new(None), live: Mutex::new(false), reduce: Mutex::new(false), drop_seen: Mutex::new(false), drop_free: Mutex::new(false), at_once: Mutex::new(false), pointer: Mutex::new(None), button: Mutex::new(false), covered: Mutex::new(false), bad_profile: Mutex::new(false), slow_profile: Mutex::new(Duration::ZERO), saves: Mutex::new(Vec::new()), predicted: Mutex::new(None), leaves: AtomicUsize::new(0), installs: AtomicUsize::new(0), detached: Mutex::new(Vec::new()), offered: Mutex::new(None), hold: Mutex::new(None), events: Arc::new(Mutex::new(Vec::new())), silent: Mutex::new(0), reloads: Mutex::new(false), writes: AtomicUsize::new(0), on_read: Mutex::new(std::collections::VecDeque::new()), silent_set: Mutex::new(0), drops: std::sync::atomic::AtomicU64::new(0), files: std::sync::atomic::AtomicU64::new(0), later: Mutex::new(None), slow_look: Mutex::new(Duration::ZERO), drop_read: Mutex::new((0, None)), drop_time: Mutex::new(None) })
         }
 
         pub fn connect(&self, screens: Vec<Screen>) {
@@ -3041,6 +3043,10 @@ pub mod tests {
 
         fn dropped(&self) -> bool {
             std::mem::take(&mut *self.drop_seen.lock().unwrap())
+        }
+
+        fn drop_time(&self) -> Option<Instant> {
+            *self.drop_time.lock().unwrap()
         }
 
         fn drops(&self) -> u64 {
@@ -7043,6 +7049,26 @@ pub mod tests {
         assert_eq!(daemon.next_look(), None);
         assert_eq!(count(&events(&fake), "prime "), primes, "a look after the drop primed the helper {:?}", events(&fake));
         assert!(daemon.wake_early(), "a wake from the desktop after the looks did not prime");
+    }
+
+    #[test]
+    fn the_looks_after_a_drop_count_from_the_mouse_up_when_the_first_look_comes_late() {
+        let (daemon, fake, _) = rig("watch-late", vec![screen("main", 0.0, 1.0)]);
+        fake.place(vec![subject()]);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        let before = fake.snapshots.load(Ordering::SeqCst);
+        *fake.drop_time.lock().unwrap() = Some(Instant::now() - Duration::from_millis(LOOKS[LOOKS.len() - 1] - 100));
+        fake.drops.fetch_add(1, Ordering::SeqCst);
+        daemon.dragging.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        assert!(!daemon.spot());
+        while let Some(wait) = daemon.next_look() {
+            assert!(started.elapsed() < Duration::from_secs(1), "the looks went on {:?} after a first look that came 100 ms before their end", started.elapsed());
+            std::thread::sleep(wait);
+            assert!(!daemon.spot());
+        }
+        let looks = fake.snapshots.load(Ordering::SeqCst) - before;
+        assert!((1..=2).contains(&looks), "{looks} looks in the last 100 ms");
     }
 
     #[test]
