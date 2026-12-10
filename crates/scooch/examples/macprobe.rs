@@ -1838,6 +1838,17 @@ mod probe {
         None
     }
 
+    fn wait_whole(limit: Duration, mut done: impl FnMut() -> bool) -> Option<Duration> {
+        let started = Instant::now();
+        while started.elapsed() < limit {
+            if done() {
+                return Some(started.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        None
+    }
+
     fn filled(width: u32, height: u32, color: [u8; 3]) -> RgbImage {
         RgbImage::from_raw(width, height, color.repeat((width * height) as usize)).unwrap_or_default()
     }
@@ -8396,7 +8407,7 @@ mod probe {
         std::thread::sleep(Duration::from_secs(2));
         p.line(format!("- closed {closed:?} unanswered again, job B's consent lines since the poke {:?}", consent_lines(p, poked_from)));
         let _ = Command::new("/bin/launchctl").args(["bootout", &target()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-        let gone = wait_until(STOP_LIMIT, || !pid_lives(b));
+        let gone = wait_whole(STOP_LIMIT, || !pid_lives(b));
         let closed = close_consent(p);
         p.line(format!("- job B booted out, gone after {gone:?}, closed {closed:?}"));
         if gone.is_none() {
