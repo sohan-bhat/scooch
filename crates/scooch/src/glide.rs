@@ -17,6 +17,7 @@ const SETTLE_AFTER_GLIDE: Duration = Duration::from_secs(3);
 const UNPRIME_WAIT: Duration = Duration::from_millis(150);
 const FORGOTTEN: Duration = Duration::from_secs(crate::live::helper::IDLE_EXIT.as_secs() - 5);
 pub const CHECK: Duration = Duration::from_millis(50);
+const SOONEST: Duration = Duration::from_millis(1);
 pub const PATIENCE: Duration = Duration::from_millis(150);
 pub const SHOWN_AFTER_WAKE: Duration = Duration::from_millis(450);
 pub const UNHURRIED: Duration = Duration::from_millis(1000);
@@ -1435,7 +1436,12 @@ impl Glider {
         self.flights.iter().any(|flight| flight.trail.glide.is_some() && !flight.handed && !flight.settled)
     }
 
+    #[cfg(test)]
     pub fn land(&mut self, hold: Duration, interrupted: &dyn Fn() -> bool, news: &dyn Fn() -> bool) {
+        self.land_by(hold, interrupted, news, &|| None);
+    }
+
+    pub fn land_by(&mut self, hold: Duration, interrupted: &dyn Fn() -> bool, news: &dyn Fn() -> bool, soon: &dyn Fn() -> Option<Duration>) {
         if self.flights.is_empty() {
             return;
         }
@@ -1466,6 +1472,10 @@ impl Glider {
                 self.give_up(None, &anyhow!("the helper did not settle within {waited} ms"));
                 break;
             }
+            let wait = match soon().filter(|_| self.moving()) {
+                Some(next) => CHECK.min(next.max(SOONEST)),
+                None => CHECK,
+            };
             let Some(link) = self.link.as_mut() else {
                 for flight in std::mem::take(&mut self.flights) {
                     let mut trail = flight.trail;
@@ -1476,7 +1486,7 @@ impl Glider {
                 self.reap();
                 return;
             };
-            match link.hear(CHECK.min(Self::left(deadline))) {
+            match link.hear(wait.min(Self::left(deadline))) {
                 Ok(heard @ Heard::Glided { .. }) => {
                     deadline = deadline.max(Instant::now() + SETTLE_AFTER_GLIDE);
                     self.apply(heard);
@@ -1854,6 +1864,7 @@ pub mod tests {
         pub shown_after: Duration,
         pub ready_after: Duration,
         pub unmarked: bool,
+        pub hears: Option<Arc<Mutex<Vec<Duration>>>>,
     }
 
     pub type Waits = Arc<Mutex<Vec<(&'static str, Duration)>>>;
@@ -2040,6 +2051,9 @@ pub mod tests {
         fn hear(&mut self, timeout: Duration) -> Result<Heard> {
             self.living()?;
             let script = self.script();
+            if let Some(hears) = script.hears.as_ref() {
+                hears.lock().unwrap().push(timeout);
+            }
             if script.settle_never || script.held.as_ref().is_some_and(|held| held.load(std::sync::atomic::Ordering::SeqCst)) {
                 std::thread::sleep(timeout.min(Duration::from_millis(5)));
                 return Ok(Heard::Nothing);

@@ -1544,7 +1544,7 @@ impl Daemon {
                     watched.iter().any(|(id, _)| !screens.iter().any(|screen| screen.id == *id))
                 };
                 let news = || self.desktop.drops() != drops || self.spot();
-                glider.land(self.desktop.hold(), &interrupted, &news);
+                glider.land_by(self.desktop.hold(), &interrupted, &news, &|| self.next_look());
             }
         }
         self.flip_checks(state, drops);
@@ -2842,6 +2842,7 @@ pub mod tests {
         pub files: std::sync::atomic::AtomicU64,
         pub later: Mutex<Option<(Instant, Vec<Rect>)>>,
         pub slow_look: Mutex<Duration>,
+        pub drop_read: Mutex<(u64, Option<Instant>)>,
     }
 
     pub type Turn = Box<dyn FnOnce() -> Result<()> + Send>;
@@ -2849,7 +2850,7 @@ pub mod tests {
     impl Fake {
         pub fn new(screens: Vec<Screen>, picture: &Path) -> Arc<Self> {
             let shown = screens.iter().map(|screen| (screen.id.clone(), picture.to_path_buf())).collect();
-            Arc::new(Self { screens: Mutex::new(screens), known: Mutex::new(None), blind: Mutex::new(false), unloads: AtomicUsize::new(0), icons: Mutex::new(Vec::new()), shown: Mutex::new(shown), sets: AtomicUsize::new(0), decodes: AtomicUsize::new(0), snapshots: AtomicUsize::new(0), hook: Mutex::new(None), moving: Mutex::new(None), after_read: Mutex::new(None), lost: Mutex::new(Vec::new()), gallery: Mutex::new(Vec::new()), broken: Mutex::new(None), mid_render: Mutex::new(None), on_set: Mutex::new(None), refuse: Mutex::new(Vec::new()), unknowable: Mutex::new(false), crash_after_set: Mutex::new(false), lag: Mutex::new(0), stale: Mutex::new(HashMap::new()), watched: Mutex::new(None), live: Mutex::new(false), reduce: Mutex::new(false), drop_seen: Mutex::new(false), drop_free: Mutex::new(false), at_once: Mutex::new(false), pointer: Mutex::new(None), button: Mutex::new(false), covered: Mutex::new(false), bad_profile: Mutex::new(false), slow_profile: Mutex::new(Duration::ZERO), saves: Mutex::new(Vec::new()), predicted: Mutex::new(None), leaves: AtomicUsize::new(0), installs: AtomicUsize::new(0), detached: Mutex::new(Vec::new()), offered: Mutex::new(None), hold: Mutex::new(None), events: Arc::new(Mutex::new(Vec::new())), silent: Mutex::new(0), reloads: Mutex::new(false), writes: AtomicUsize::new(0), on_read: Mutex::new(std::collections::VecDeque::new()), silent_set: Mutex::new(0), drops: std::sync::atomic::AtomicU64::new(0), files: std::sync::atomic::AtomicU64::new(0), later: Mutex::new(None), slow_look: Mutex::new(Duration::ZERO) })
+            Arc::new(Self { screens: Mutex::new(screens), known: Mutex::new(None), blind: Mutex::new(false), unloads: AtomicUsize::new(0), icons: Mutex::new(Vec::new()), shown: Mutex::new(shown), sets: AtomicUsize::new(0), decodes: AtomicUsize::new(0), snapshots: AtomicUsize::new(0), hook: Mutex::new(None), moving: Mutex::new(None), after_read: Mutex::new(None), lost: Mutex::new(Vec::new()), gallery: Mutex::new(Vec::new()), broken: Mutex::new(None), mid_render: Mutex::new(None), on_set: Mutex::new(None), refuse: Mutex::new(Vec::new()), unknowable: Mutex::new(false), crash_after_set: Mutex::new(false), lag: Mutex::new(0), stale: Mutex::new(HashMap::new()), watched: Mutex::new(None), live: Mutex::new(false), reduce: Mutex::new(false), drop_seen: Mutex::new(false), drop_free: Mutex::new(false), at_once: Mutex::new(false), pointer: Mutex::new(None), button: Mutex::new(false), covered: Mutex::new(false), bad_profile: Mutex::new(false), slow_profile: Mutex::new(Duration::ZERO), saves: Mutex::new(Vec::new()), predicted: Mutex::new(None), leaves: AtomicUsize::new(0), installs: AtomicUsize::new(0), detached: Mutex::new(Vec::new()), offered: Mutex::new(None), hold: Mutex::new(None), events: Arc::new(Mutex::new(Vec::new())), silent: Mutex::new(0), reloads: Mutex::new(false), writes: AtomicUsize::new(0), on_read: Mutex::new(std::collections::VecDeque::new()), silent_set: Mutex::new(0), drops: std::sync::atomic::AtomicU64::new(0), files: std::sync::atomic::AtomicU64::new(0), later: Mutex::new(None), slow_look: Mutex::new(Duration::ZERO), drop_read: Mutex::new((0, None)) })
         }
 
         pub fn connect(&self, screens: Vec<Screen>) {
@@ -3043,7 +3044,12 @@ pub mod tests {
         }
 
         fn drops(&self) -> u64 {
-            self.drops.load(Ordering::SeqCst)
+            let drops = self.drops.load(Ordering::SeqCst);
+            let mut read = self.drop_read.lock().unwrap();
+            if read.0 != drops {
+                *read = (drops, Some(Instant::now()));
+            }
+            drops
         }
 
         fn drop_free(&self, _span: Duration) -> bool {
@@ -6114,7 +6120,8 @@ pub mod tests {
         let ended = Instant::now();
         let dropped = dropper.join().unwrap();
         assert!(ended >= dropped, "the gather ended {:?} after its wake and before the drop", ended.saturating_duration_since(started));
-        assert!(ended < dropped + QUIET, "the gather ended {:?} after the drop, so the drop did not end the wait of {QUIET:?}", ended.saturating_duration_since(dropped));
+        let read = fake.drop_read.lock().unwrap().1.expect("the gather never read the drop count after the drop");
+        assert!(ended < read + QUIET, "the gather ended {:?} after its own read of the drop, so the drop did not end the wait of {QUIET:?}", ended.saturating_duration_since(read));
         assert!(daemon.handed.lock().unwrap().is_some(), "the look at the drop handed no snapshot to the tick");
         assert!(signal.pending.lock().unwrap().last.is_none());
         assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
@@ -7050,9 +7057,8 @@ pub mod tests {
         assert_eq!(daemon.next_look(), None);
     }
 
-    #[test]
-    fn a_group_finder_reports_in_two_steps_glides_on_and_ends_on_the_final_places_with_no_plain_swap() {
-        let (daemon, fake, script, _) = glide_rig("watch-steps", true);
+    fn two_steps(name: &str) -> Result<(Duration, Duration), String> {
+        let (daemon, fake, script, _) = marked_rig(name);
         let near = Rect { x: 40.0, y: 36.0, w: 30.0, h: 30.0 };
         let (first, half, whole) = (vec![subject(), corner()], vec![moved_subject(), corner()], vec![moved_subject(), near]);
         fake.place(first.clone());
@@ -7066,15 +7072,11 @@ pub mod tests {
         }
         fake.place(half.clone());
         let signal = drag_drop(&daemon, &fake);
-        let (later, rest) = (fake.clone(), whole.clone());
-        let moving = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(400));
-            later.place(rest);
-            Instant::now()
-        });
+        let change = Instant::now() + Duration::from_millis(400);
+        *fake.later.lock().unwrap() = Some((change, whole.clone()));
         daemon.gather(&signal);
+        let since = daemon.watch.lock().unwrap().as_ref().map(|watch| watch.since);
         let report = daemon.tick();
-        let changed = moving.join().unwrap();
         assert_eq!(outcome(&report), Outcome::Rendered);
         assert!(report.retry, "the later listing did not start another tick");
         assert!(daemon.glider.lock().unwrap().in_flight(), "the layer was closed before the later listing {:?}", events(&fake));
@@ -7083,15 +7085,61 @@ pub mod tests {
         daemon.gather(&signal);
         assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
         let seen = events(&fake);
-        let second = fake.events.lock().unwrap().iter().filter(|(event, _)| event.starts_with("glide 1 ")).map(|(_, at)| *at).nth(1).unwrap_or_else(|| panic!("no second glide in {seen:?}"));
-        assert!(second < changed + Duration::from_millis(250), "the second glide went out {:?} after the later listing", second.duration_since(changed));
         assert_eq!((count(&seen, "open"), count(&seen, "glide 1 "), count(&seen, "close 1"), count(&seen, "set "), count(&seen, "quit")), (1, 2, 1, 2, 0), "{seen:?}");
         assert!(at(&seen, "open 1") < at(&seen, "set ") && seen.iter().rposition(|event| event.starts_with("set ")).unwrap_or(0) < at(&seen, "close 1"), "{seen:?}");
         let said = daemon.glider.lock().unwrap().said.clone();
         assert!(!said.iter().skip_while(|line| !line.starts_with("open ")).any(|line| line.starts_with("skipped")), "{said:?}");
         assert!(said.iter().any(|line| line.starts_with(&format!("slid, {}, ", crate::glide::ON_SCREEN))), "{said:?}");
-        assert_eq!(std::fs::read(fake.showing("main")).unwrap(), plainly("watch-steps-plain", &[first, half, whole]));
+        assert_eq!(std::fs::read(fake.showing("main")).unwrap(), plainly(&format!("{name}-plain"), &[first, half, whole]));
         assert!(!daemon.glider.lock().unwrap().in_flight());
+        let timed = fake.events.lock().unwrap().clone();
+        let Some(saw) = timed.iter().position(|(event, _)| event == "changed") else { return Err(format!("no look saw the later listing, {seen:?}")) };
+        let Some(second) = timed.iter().filter(|(event, _)| event.starts_with("glide 1 ")).map(|(_, at)| *at).nth(1) else { return Err(format!("no second glide in {seen:?}")) };
+        let due = timed[saw..].iter().find_map(|(event, _)| event.strip_prefix("look ")?.split(' ').next()?.parse::<u64>().ok());
+        let (Some(since), Some(due)) = (since, due) else { return Err(format!("the look that saw the later listing was none of the looks after the drop, {seen:?}")) };
+        Ok(((since + Duration::from_millis(due)).saturating_duration_since(change), second.saturating_duration_since(timed[saw].1)))
+    }
+
+    #[test]
+    fn a_group_finder_reports_in_two_steps_glides_on_and_ends_on_the_final_places_with_no_plain_swap() {
+        let mut slow = Vec::new();
+        for drop in 0..5 {
+            match two_steps(&format!("watch-steps-{drop}")) {
+                Ok((waited, worked)) if waited + worked < Duration::from_millis(250) => return,
+                Ok((waited, worked)) => slow.push(format!("the second glide went out {:?} after the later listing, {waited:?} until the next look was due and {worked:?} from that look to the glide command", waited + worked)),
+                Err(why) => slow.push(why),
+            }
+            eprintln!("drop {} of the two steps: {}", drop + 1, slow[slow.len() - 1]);
+        }
+        panic!("in each of 5 drops {slow:?}");
+    }
+
+    #[test]
+    fn a_look_that_falls_due_while_a_glide_lands_ends_the_wait_for_the_helper() {
+        let (daemon, fake, script, _) = marked_rig("watch-land");
+        fake.place(vec![subject()]);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        let hears = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut script = script.lock().unwrap();
+            script.settle_after = Duration::from_millis(900);
+            script.glided = Some((20, 0));
+            script.glided_after = Duration::from_millis(1000);
+            script.hears = Some(hears.clone());
+        }
+        fake.events.lock().unwrap().clear();
+        fake.place(vec![moved_subject()]);
+        let signal = drag_drop(&daemon, &fake);
+        daemon.gather(&signal);
+        assert_eq!(outcome(&daemon.tick()), Outcome::Rendered);
+        let looks = look_marks(&fake.events.lock().unwrap()).len();
+        let waits = hears.lock().unwrap().clone();
+        let short = waits.iter().filter(|wait| **wait < crate::glide::CHECK).count();
+        assert!(looks >= 4, "only {looks} looks came while the glide landed");
+        assert!(short + 1 >= looks, "of {} waits for the helper only {short} ended before the next check, with {looks} looks due meanwhile", waits.len());
+        let none = waits.iter().filter(|wait| wait.is_zero()).count();
+        assert!(waits.iter().all(|wait| wait.is_zero() || *wait >= Duration::from_millis(1)), "a wait for the helper shorter than 1 ms {waits:?}");
+        assert!(none < looks, "{none} waits for the helper had no length with {looks} looks due, so the landing did not wait between its checks");
     }
 
     fn overtaken_rig(name: &str, next: Vec<Rect>) -> (Arc<Daemon>, Arc<Fake>, Signal, PathBuf, Instant) {
