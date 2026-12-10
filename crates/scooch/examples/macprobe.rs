@@ -196,6 +196,19 @@ fn chained_footing(answered: Option<f64>, second_began: f64) -> Option<String> {
 }
 
 #[cfg(any(target_os = "macos", test))]
+const LATER_SEEN_MEDIAN_MS: f64 = 300.0;
+
+#[cfg(any(target_os = "macos", test))]
+fn seen_to_glide(late: &[f64], glides: &[f64]) -> Option<f64> {
+    late.first().zip(glides.get(1)).map(|(seen, glide)| glide - seen).filter(|span| *span >= 0.0)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn slow_after_seen(spans: &[f64]) -> Option<String> {
+    median(spans).filter(|middle| *middle > LATER_SEEN_MEDIAN_MS).map(|middle| format!("the glides for the later listing went out a median of {middle:.0} ms after the look that first saw that listing, more than {LATER_SEEN_MEDIAN_MS} ms, in the judged rounds {spans:?}"))
+}
+
+#[cfg(any(target_os = "macos", test))]
 const LATER_ANSWER_MS: f64 = 400.0;
 
 #[cfg(any(target_os = "macos", test))]
@@ -803,6 +816,20 @@ mod tests {
     }
 
     #[test]
+    fn the_glides_for_a_later_listing_fail_when_their_median_time_after_the_seeing_look_is_over_the_bound() {
+        assert_eq!(super::seen_to_glide(&[720.0, 1250.0], &[140.0, 849.0]), Some(129.0));
+        assert_eq!(super::seen_to_glide(&[], &[140.0, 849.0]), None);
+        assert_eq!(super::seen_to_glide(&[720.0], &[140.0]), None);
+        assert_eq!(super::seen_to_glide(&[900.0], &[140.0, 849.0]), None);
+        assert_eq!(super::slow_after_seen(&[116.0, 151.0, 343.0]), None);
+        assert_eq!(super::slow_after_seen(&[268.0, 300.0]), None);
+        assert_eq!(super::slow_after_seen(&[]), None);
+        assert!(super::slow_after_seen(&[327.0, 421.0, 404.0]).is_some_and(|why| why.contains("a median of 404 ms")));
+        assert!(super::slow_after_seen(&[410.0, 511.0, 413.0]).is_some());
+        assert!(super::slow_after_seen(&[320.0, 20.0, 321.0]).is_some());
+    }
+
+    #[test]
     fn a_skip_the_daemon_counts_as_normal_is_tried_again_and_any_other_fails() {
         let hidden = log(&["1795266235.131 glide open after snapshot 2 on /out/a.jpg", "1795266237.229 glide skipped, hidden, macOS never reported the live layer as visible, so Scooch keeps the plain swap.", "1795266237.777 tick 2663 ms"]);
         assert_eq!(glide_try(&hidden, false), Try::Skipped("hidden".into()));
@@ -1254,7 +1281,7 @@ mod tests {
 
 #[cfg(target_os = "macos")]
 mod probe {
-    use crate::{LATER_ANSWER_MS, LATER_STALL_MS};
+    use crate::{LATER_ANSWER_MS, LATER_SEEN_MEDIAN_MS, LATER_STALL_MS};
     use anyhow::{Context, Result};
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
@@ -6917,11 +6944,12 @@ mod probe {
         let lanes = [(at(0.18, 0.3), at(0.18, 0.72)), (at(0.78, 0.3), at(0.78, 0.72))];
         let kept = chained_ground(p, &screen);
         let (mut faults, mut sent, mut judged, mut ran) = (Vec::new(), Vec::new(), 0usize, 0usize);
-        let mut bare = Vec::new();
+        let (mut bare, mut spans) = (Vec::new(), Vec::new());
         let rest = lap_rest();
         p.line(format!("- rounds until {LATER_ROUNDS} are judged and {LATER_ROUNDS_MOST} at most, each a mouse drag of one icon and {LATER_AFTER_MS:?} ms after that drop in turn a second icon moved through Finder by Apple Event with no mouse and no poke, so Finder lists the move in two steps"));
         p.line(format!("- beside each round a thread of the probe runs one fixed loop of {LAP_STEPS} steps on a thread of the pool and then sleeps {} ms, over and over, and one such cycle takes {:?} ms at rest of which the loop takes {:?} ms, each the median of {LAP_REST_CYCLES}", LAP_PAUSE.as_millis(), rest.map(|(whole, _)| whole.round()), rest.map(|(_, work)| work.round())));
         p.line(format!("- a round whose second glide went out within {LATER_GLIDE_LIMIT_MS} ms is judged and passes that bound, and a round over the bound is judged and fails unless Finder took more than {LATER_ANSWER_MS} ms to answer the move or one cycle of the lap thread beside the wait from Finder's answer to the second glide took more than {LATER_STALL_MS} ms longer than a cycle at rest"));
+        p.line(format!("- over the judged rounds the median time from the end of the look that first saw the later listing to the second glide is judged against {LATER_SEEN_MEDIAN_MS} ms"));
         let Some((rest, _)) = rest else {
             p.fail("the probe's own lap thread gave no cycle at rest, so the later listing was not judged, which is the footing failing and not a pass");
             chained_end(p, kept);
@@ -6972,7 +7000,9 @@ mod probe {
                     judged += 1;
                     sent.extend(lag);
                     bare.extend(judged_lag);
-                    p.line(format!("  - round {}: of the {lag:?} ms from Finder's answer to the second glide {owed:.0} ms were the pause of twice the look before, in which the daemon leaves Finder alone, so {judged_lag:?} ms are judged against {LATER_GLIDE_LIMIT_MS} ms", round + 1));
+                    let seen = crate::seen_to_glide(&late, &since_ms(&glides, dropped));
+                    spans.extend(seen);
+                    p.line(format!("  - round {}: of the {lag:?} ms from Finder's answer to the second glide {owed:.0} ms were the pause of twice the look before, in which the daemon leaves Finder alone, so {judged_lag:?} ms are judged against {LATER_GLIDE_LIMIT_MS} ms, and the second glide went out {seen:?} ms after the end of the look that first saw the later listing", round + 1));
                 }
             }
             if late.is_empty() {
@@ -7003,7 +7033,8 @@ mod probe {
         idle_drop(p, first);
         chained_end(p, kept);
         put_motion_back(p);
-        p.line(format!("- the bound of {LATER_GLIDE_LIMIT_MS} ms was judged in {judged} of {ran} rounds"));
+        p.line(format!("- the bound of {LATER_GLIDE_LIMIT_MS} ms was judged in {judged} of {ran} rounds, and in those rounds the second glide went out {spans:?} ms after the end of the look that first saw the later listing, a median of {:?} ms against {LATER_SEEN_MEDIAN_MS} ms", crate::median(&spans).map(f64::round)));
+        faults.extend(crate::slow_after_seen(&spans));
         if judged < LATER_JUDGED_LEAST {
             p.fail(format!("only {judged} of {ran} rounds had footing, fewer than {LATER_JUDGED_LEAST}, so the later listing was not judged, which is the footing failing and not a pass"));
         }
