@@ -186,6 +186,16 @@ fn after(text: &str, mark: Mark) -> (Vec<String>, bool) {
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn first_answer(log: &[String]) -> Option<f64> {
+    log.iter().skip_while(|line| !line.contains(" mouse up")).find(|line| line.contains(" quick look after ")).and_then(|line| line.split_whitespace().next()?.parse().ok())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn chained_footing(answered: Option<f64>, second_began: f64) -> Option<String> {
+    answered.filter(|answered| *answered > second_began).map(|answered| format!("Finder's first answer after the first drop came {:.0} ms after the second drag began", (answered - second_began) * 1000.0))
+}
+
+#[cfg(any(target_os = "macos", test))]
 const LATER_ANSWER_MS: f64 = 400.0;
 
 #[cfg(any(target_os = "macos", test))]
@@ -779,6 +789,17 @@ mod tests {
         assert_eq!(super::after("1796800005.000 tick 3 ms\n1796800006.000 wake keys\n", gone).0.len(), 2);
         assert_eq!(super::after("a line with no stamp\n1796800006.000 wake keys\n", super::Mark::default()).0.len(), 2);
         assert_ne!(super::mark_of("1796800000.000 wake desktop\n"), super::mark_of("1796800000.000 wake desktop\n1796800000.001 wake keys\n"));
+    }
+
+    #[test]
+    fn a_round_of_two_drops_is_judged_unless_finders_first_answer_came_after_the_second_drag_began() {
+        let soon = log(&["1796851372.829 drag start at 346,324 found 180 ms after the down", "1796851374.009 mouse up, Finder in front true", "1796851374.052 quick look after 3 ms took 40 ms, icons 01 moved true", "1796851374.900 quick look after 325 ms took 547 ms, icons cc moved true"]);
+        assert_eq!(super::first_answer(&soon), Some(1796851374.052));
+        assert_eq!(super::chained_footing(super::first_answer(&soon), 1796851374.19), None);
+        let late = log(&["1796851374.009 mouse up, Finder in front true", "1796851374.886 mouse up, Finder in front true", "1796851374.927 quick look after 161 ms took 752 ms, icons 01 moved true"]);
+        assert!(super::chained_footing(super::first_answer(&late), 1796851374.19).is_some_and(|why| why.contains("737 ms after the second drag began")));
+        assert_eq!(super::chained_footing(None, 1796851374.19), None);
+        assert_eq!(super::first_answer(&log(&["1796851374.927 quick look after 161 ms took 752 ms, icons 01 moved true"])), None);
     }
 
     #[test]
@@ -6603,6 +6624,7 @@ mod probe {
 
     const STILL_LAG_MS: u64 = 2000;
     const CHAINED_ROUNDS: usize = 2;
+    const CHAINED_ROUNDS_MOST: usize = 4;
     const SECOND_GLIDE_LIMIT_MS: f64 = 1000.0;
     const LATER_AFTER_MS: [u64; 3] = [600, 450, 750];
     const LATE_LOOK_MS: f64 = 400.0;
@@ -6768,9 +6790,14 @@ mod probe {
         let at = |x: f32, y: f32| (screen.frame.x + screen.frame.w * x, screen.frame.y + screen.frame.h * y);
         let lanes = [(at(0.18, 0.3), at(0.18, 0.72)), (at(0.78, 0.3), at(0.78, 0.72))];
         let kept = chained_ground(p, screen);
-        let (mut faults, mut sent, mut frames) = (Vec::new(), Vec::new(), Vec::new());
-        p.line(format!("- the daemon runs with the still of every move held back by {STILL_LAG_MS} ms, {CHAINED_ROUNDS} rounds, each a mouse drag of one icon and right after that drop a quick mouse drag of a second icon, so the second drop comes while the still of the first move is drawn"));
-        for round in 0..CHAINED_ROUNDS {
+        let (mut faults, mut sent, mut frames, mut judged, mut ran) = (Vec::new(), Vec::new(), Vec::new(), 0usize, 0usize);
+        p.line(format!("- the daemon runs with the still of every move held back by {STILL_LAG_MS} ms, rounds until {CHAINED_ROUNDS} are judged and {CHAINED_ROUNDS_MOST} at most, each a mouse drag of one icon and right after that drop a quick mouse drag of a second icon, so the second drop comes while the still of the first move is drawn"));
+        p.line("- the second glide of a round is judged unless Finder's first answer after the first drop came later than the second drag began, since one look of the daemon can see both moves then, and the wallpaper sets, the skipped moves and the final picture are judged in every round".to_string());
+        for round in 0..CHAINED_ROUNDS_MOST {
+            if judged >= CHAINED_ROUNDS {
+                break;
+            }
+            ran += 1;
             let back = round % 2 == 1;
             let lane = |index: usize| if back { (lanes[index].1, lanes[index].0) } else { lanes[index] };
             let ((a_from, a_to), (b_from, b_to)) = (lane(0), lane(1));
@@ -6778,7 +6805,7 @@ mod probe {
             let since = epoch();
             drag(a_from, a_to);
             let first_drop = epoch();
-            quick_drag(b_from, b_to);
+            let second_began = quick_drag(b_from, b_to);
             let second_drop = epoch();
             let log = moves_done(p, since, 2, Duration::from_secs(16));
             let (glides, sets) = (glides_in(&log), sets_in(&log));
@@ -6787,18 +6814,24 @@ mod probe {
             let lag = glides.get(1).map(|glide| ((glide - second_drop) * 1000.0).round());
             let before_set = glides.get(1).is_some_and(|glide| sets.first().is_none_or(|set| glide < set));
             let skipped: Vec<String> = log.iter().filter(|line| line.contains(" glide skipped, ") && line.contains(" times from the ")).map(|line| line.chars().take(160).collect()).collect();
-            p.line(format!("- round {}: the second drop came {:.0} ms after the first, glides were sent {:?} ms and the wallpaper was set {:?} ms after the first drop, the glide of the second move went out {lag:?} ms after its drop, its first moving frame came {frame:?} ms after its drop, ticks {:?}", round + 1, (second_drop - first_drop) * 1000.0, since_ms(&glides, first_drop), since_ms(&sets, first_drop), ticks_in(&log)));
-            sent.extend(lag);
-            frames.extend(frame);
-            if glides.len() < 2 || on.is_none() {
-                faults.push(format!("round {} the second drop did not glide on from the frame on screen, glides sent {}, skipped {skipped:?}", round + 1, glides.len()));
-                continue;
-            }
-            if !before_set {
-                faults.push(format!("round {} the glide of the second drop waited for the still of the first move, it went out {:?} ms after the first drop and the first move was set at {:?} ms", round + 1, since_ms(&glides[1..2], first_drop), since_ms(&sets[..1], first_drop)));
-            }
-            if lag.is_none_or(|lag| lag > SECOND_GLIDE_LIMIT_MS) {
-                faults.push(format!("round {} the glide of the second drop went out {lag:?} ms after that drop, more than {SECOND_GLIDE_LIMIT_MS} ms", round + 1));
+            let answered = crate::first_answer(&log);
+            p.line(format!("- round {}: the second drag began {:.0} ms and the second drop came {:.0} ms after the first drop, Finder's first answer came {:?} ms after the first drop, glides were sent {:?} ms and the wallpaper was set {:?} ms after the first drop, the glide of the second move went out {lag:?} ms after its drop, its first moving frame came {frame:?} ms after its drop, ticks {:?}", round + 1, (second_began - first_drop) * 1000.0, (second_drop - first_drop) * 1000.0, answered.map(|at| ((at - first_drop) * 1000.0).round()), since_ms(&glides, first_drop), since_ms(&sets, first_drop), ticks_in(&log)));
+            if let Some(why) = crate::chained_footing(answered, second_began) {
+                p.line(format!("  - the second glide of round {} was not judged, {why}", round + 1));
+            } else {
+                judged += 1;
+                sent.extend(lag);
+                frames.extend(frame);
+                if glides.len() < 2 || on.is_none() {
+                    faults.push(format!("round {} the second drop did not glide on from the frame on screen, glides sent {}, skipped {skipped:?}", round + 1, glides.len()));
+                    continue;
+                }
+                if !before_set {
+                    faults.push(format!("round {} the glide of the second drop waited for the still of the first move, it went out {:?} ms after the first drop and the first move was set at {:?} ms", round + 1, since_ms(&glides[1..2], first_drop), since_ms(&sets[..1], first_drop)));
+                }
+                if lag.is_none_or(|lag| lag > SECOND_GLIDE_LIMIT_MS) {
+                    faults.push(format!("round {} the glide of the second drop went out {lag:?} ms after that drop, more than {SECOND_GLIDE_LIMIT_MS} ms", round + 1));
+                }
             }
             if sets.is_empty() || !skipped.is_empty() {
                 faults.push(format!("round {} ended with {} wallpaper sets and these skipped moves {skipped:?}", round + 1, sets.len()));
@@ -6810,8 +6843,11 @@ mod probe {
         }
         sent.sort_by(f64::total_cmp);
         frames.sort_by(f64::total_cmp);
-        p.line(format!("- drops during the still of the move before: the glide of the second move went out {sent:?} ms after its drop, its first moving frame came {frames:?} ms after its drop"));
+        p.line(format!("- drops during the still of the move before: the glide of the second move went out {sent:?} ms after its drop, its first moving frame came {frames:?} ms after its drop, and the second glide was judged in {judged} of {ran} rounds"));
         chained_end(p, kept);
+        if judged < CHAINED_ROUNDS {
+            p.fail(format!("only {judged} of {ran} rounds had footing, fewer than {CHAINED_ROUNDS}, so the drops during the still were not judged, which is the footing failing and not a pass"));
+        }
         for fault in faults {
             p.fail(fault);
         }
@@ -7053,9 +7089,10 @@ mod probe {
         Ok(())
     }
 
-    fn quick_drag(from: (f32, f32), to: (f32, f32)) {
+    fn quick_drag(from: (f32, f32), to: (f32, f32)) -> f64 {
         post(5, from);
         std::thread::sleep(Duration::from_millis(60));
+        let began = epoch();
         post(1, from);
         std::thread::sleep(Duration::from_millis(160));
         for step in 1..=8 {
@@ -7065,6 +7102,7 @@ mod probe {
         }
         std::thread::sleep(Duration::from_millis(80));
         post(2, to);
+        began
     }
 
     fn menu_spot(p: &mut Probe, item: &str) -> Option<(f32, f32)> {
