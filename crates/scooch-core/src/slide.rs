@@ -266,3 +266,270 @@ impl Plates {
     }
 }
 
+struct View {
+    width: i32,
+    height: i32,
+    room: i32,
+    top: i32,
+}
+
+fn view(plates: &Plates, width: u32, height: u32) -> View {
+    let (width, height) = (
+        width.min(plates.width) as i32,
+        height.min(plates.height) as i32,
+    );
+    View {
+        width,
+        height,
+        room: (plates.width as i32 - width) / 2,
+        top: (plates.height as i32 - height) / 2,
+    }
+}
+
+fn held(plates: &Plates, view: &View, state: &State) -> State {
+    let shift = |k: usize| {
+        let cut = &plates.cuts[k];
+        state
+            .shifts
+            .get(k)
+            .copied()
+            .unwrap_or(0)
+            .clamp(-(cut.left as i32), cut.right as i32)
+    };
+    State {
+        pan: state.pan.clamp(-view.room, view.room),
+        shifts: (0..plates.cuts.len()).map(shift).collect(),
+    }
+}
+
+fn boxes(scene: &Scene, view: &View) -> Vec<[i32; 4]> {
+    let edge = |v: f32, most: i32| (v.round() as i32).clamp(0, most);
+    scene
+        .icons
+        .iter()
+        .map(|r| {
+            [
+                edge(r.x, view.width),
+                edge(r.y, view.height),
+                edge(r.x + r.w, view.width),
+                edge(r.y + r.h, view.height),
+            ]
+        })
+        .collect()
+}
+
+fn on_things(plates: &Plates, view: &View, b: &[i32; 4], state: &State) -> u32 {
+    (0..plates.cuts.len())
+        .map(|k| {
+            let moved = view.room - state.pan - state.shifts[k];
+            plates.covered(
+                k,
+                b[0] + moved,
+                b[1] + view.top,
+                b[2] + moved,
+                b[3] + view.top,
+            )
+        })
+        .sum()
+}
+
+fn is_clear(covered: u32, b: &[i32; 4]) -> bool {
+    covered as i64 * 10 <= (b[2] - b[0]) as i64 * (b[3] - b[1]) as i64
+}
+
+/// Whether each icon of the scene is clear in a state. A box is clear when at most 10 % of the box lies on a thing.
+pub fn slide_clear(plates: &Plates, scene: &Scene, state: &State) -> Vec<bool> {
+    let view = view(plates, scene.width, scene.height);
+    let state = held(plates, &view, state);
+    boxes(scene, &view)
+        .iter()
+        .map(|b| is_clear(on_things(plates, &view, b, &state), b))
+        .collect()
+}
+
+/// The pan and the shift per cut that clear the most icons inside the caps and the pan room, with the least total movement among those. `prev` stays unless another state clears at least one more icon.
+pub fn slide_solve(plates: &Plates, scene: &Scene, prev: Option<&State>) -> State {
+    let view = view(plates, scene.width, scene.height);
+    let boxes = boxes(scene, &view);
+    let n = plates.cuts.len();
+    let count = |state: &State| {
+        boxes
+            .iter()
+            .filter(|b| is_clear(on_things(plates, &view, b, state), b))
+            .count()
+    };
+    let prev = prev
+        .filter(|p| p.shifts.len() == n)
+        .map(|p| held(plates, &view, p));
+    let rest = State {
+        pan: 0,
+        shifts: vec![0; n],
+    };
+    if n == 0 || boxes.is_empty() {
+        return prev.unwrap_or(rest);
+    }
+    let reach = view.room / STEP * STEP;
+    let caps: Vec<(i32, i32)> = plates
+        .cuts
+        .iter()
+        .map(|c| (c.left as i32 / STEP * STEP, c.right as i32 / STEP * STEP))
+        .collect();
+    let tables: Vec<Vec<Vec<u32>>> = (0..n)
+        .map(|k| {
+            (-reach - caps[k].0..=reach + caps[k].1)
+                .step_by(STEP as usize)
+                .map(|moved| {
+                    let x = view.room - moved;
+                    boxes
+                        .iter()
+                        .map(|b| {
+                            plates.covered(k, b[0] + x, b[1] + view.top, b[2] + x, b[3] + view.top)
+                        })
+                        .collect()
+                })
+                .collect()
+        })
+        .collect();
+    let row = |k: usize, moved: i32| &tables[k][((moved + reach + caps[k].0) / STEP) as usize];
+    let moving: Vec<usize> = (0..n).rev().filter(|&k| plates.slides(k)).collect();
+    let snapped = |s: i32, k: usize| (s / STEP * STEP).clamp(-caps[k].0, caps[k].1);
+    let mut starts = vec![vec![0; n]];
+    if let Some(p) = &prev {
+        starts.push((0..n).map(|k| snapped(p.shifts[k], k)).collect());
+    }
+    let clear = |total: &[u32], add: &[u32]| {
+        boxes
+            .iter()
+            .enumerate()
+            .filter(|(b, bx)| is_clear(total[*b] + add[*b], bx))
+            .count()
+    };
+    let none = vec![0u32; boxes.len()];
+    let mut best: Option<(usize, i32, State)> = None;
+    let pans = (0..=reach / STEP).flat_map(|i| {
+        if i == 0 {
+            vec![0]
+        } else {
+            vec![i * STEP, -i * STEP]
+        }
+    });
+    for pan in pans {
+        for start in &starts {
+            let mut shifts = start.clone();
+            let mut total = vec![0u32; boxes.len()];
+            for k in 0..n {
+                row(k, pan + shifts[k])
+                    .iter()
+                    .zip(&mut total)
+                    .for_each(|(c, t)| *t += c);
+            }
+            for round in 0..7 {
+                let tidy = round >= 4;
+                let mut changed = false;
+                for &k in &moving {
+                    let floor = clear(&total, &none);
+                    row(k, pan + shifts[k])
+                        .iter()
+                        .zip(&mut total)
+                        .for_each(|(c, t)| *t -= c);
+                    let mut pick = (shifts[k], (0usize, 0u64, 0i32));
+                    let mut first = true;
+                    for s in (-caps[k].0..=caps[k].1).step_by(STEP as usize) {
+                        let add = row(k, pan + s);
+                        let cleared = clear(&total, add);
+                        let key = if tidy {
+                            ((cleared >= floor) as usize, 0, -s.abs())
+                        } else {
+                            (
+                                cleared,
+                                u64::MAX - add.iter().map(|&v| v as u64).sum::<u64>(),
+                                -s.abs(),
+                            )
+                        };
+                        if first || key > pick.1 {
+                            pick = (s, key);
+                            first = false;
+                        }
+                    }
+                    changed |= pick.0 != shifts[k];
+                    shifts[k] = pick.0;
+                    row(k, pan + shifts[k])
+                        .iter()
+                        .zip(&mut total)
+                        .for_each(|(c, t)| *t += c);
+                }
+                if !changed && tidy {
+                    break;
+                }
+            }
+            let cleared = clear(&total, &none);
+            let moved = pan.abs() + shifts.iter().map(|s| s.abs()).sum::<i32>();
+            if best
+                .as_ref()
+                .is_none_or(|b| (cleared, -moved) > (b.0, -b.1))
+            {
+                best = Some((cleared, moved, State { pan, shifts }));
+            }
+        }
+    }
+    let Some((cleared, _, state)) = best else {
+        return prev.unwrap_or(rest);
+    };
+    match prev {
+        Some(prev) if cleared <= count(&prev) => prev,
+        _ => state,
+    }
+}
+
+/// The frame at `s` from 0 to 1 between two states, as wide and as high as the screen. Every part moves on a straight line in whole pixels, and `s` 1 is the still of `b`.
+pub fn slide_frame(plates: &Plates, screen: (u32, u32), a: &State, b: &State, s: f32) -> RgbImage {
+    let view = view(plates, screen.0, screen.1);
+    let (a, b) = (held(plates, &view, a), held(plates, &view, b));
+    let s = if s.is_nan() { 1.0 } else { s.clamp(0.0, 1.0) };
+    let between = |from: i32, to: i32| from + ((to - from) as f32 * s).round() as i32;
+    let x0 = view.room - between(a.pan, b.pan);
+    let (w, sw) = (plates.width as usize, view.width as usize);
+    let parts: Vec<(usize, i32)> = (0..plates.cuts.len())
+        .filter(|&k| plates.slides(k))
+        .map(|k| {
+            (
+                k,
+                plates.cuts[k].x as i32 + between(a.shifts[k], b.shifts[k]) - x0,
+            )
+        })
+        .collect();
+    let mut out = vec![0u8; sw * view.height as usize * 3];
+    out.par_chunks_mut((sw * 3).max(1))
+        .enumerate()
+        .for_each(|(y, line)| {
+            let y = y + view.top as usize;
+            let from = (y * w + x0 as usize) * 3;
+            line.copy_from_slice(&plates.ground[from..from + sw * 3]);
+            for &(k, left) in &parts {
+                let cut = &plates.cuts[k];
+                let Some(row) = y
+                    .checked_sub(cut.y as usize)
+                    .filter(|r| *r < cut.height as usize)
+                else {
+                    continue;
+                };
+                let (first, last) = (left.max(0), (left + cut.width as i32).min(sw as i32));
+                for x in first..last {
+                    let source = (row * cut.width as usize + (x - left) as usize) * 4;
+                    let alpha = cut.rgba[source + 3] as u32;
+                    if alpha == 0 {
+                        continue;
+                    }
+                    let target = &mut line[x as usize * 3..x as usize * 3 + 3];
+                    for c in 0..3 {
+                        target[c] = ((target[c] as u32 * (255 - alpha)
+                            + cut.rgba[source + c] as u32 * alpha
+                            + 127)
+                            / 255) as u8;
+                    }
+                }
+            }
+        });
+    RgbImage::from_raw(sw as u32, view.height as u32, out).unwrap_or_default()
+}
+
