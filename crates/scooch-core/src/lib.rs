@@ -51,6 +51,7 @@ mod sat;
 mod scenery;
 mod session;
 mod shape;
+pub mod slide;
 mod solver;
 mod surface;
 mod table;

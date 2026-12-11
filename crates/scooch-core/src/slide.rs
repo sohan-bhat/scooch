@@ -650,3 +650,383 @@ pub fn decode(bytes: &[u8]) -> Result<Plates, TablesError> {
     Ok(Plates::new(width, height, ground.into_raw(), cuts))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Rect;
+
+    fn made(w: u32, h: u32, bars: &[(u32, u32, f32)]) -> (RgbImage, Vec<f32>, u32, u32) {
+        let (gw, gh) = (w / 4, h / 4);
+        let picture = RgbImage::from_fn(w, h, |x, y| {
+            match bars.iter().position(|b| x >= b.0 && x < b.1) {
+                Some(i) => image::Rgb([120 + 30 * i as u8, 70 + (y % 16) as u8, 40]),
+                None => image::Rgb([
+                    30 + ((x * 7 + y * 13) % 40) as u8,
+                    90 + ((x * 3 + y * 5) % 50) as u8,
+                    60,
+                ]),
+            }
+        });
+        let depth = (0..gw * gh)
+            .map(|i| {
+                let (x, y) = (i % gw * 4, i / gw);
+                bars.iter()
+                    .find(|b| x >= b.0 && x < b.1)
+                    .map_or(0.1 + 0.1 * y as f32 / gh as f32, |b| b.2)
+            })
+            .collect();
+        (picture, depth, gw, gh)
+    }
+
+    fn plates_of(picture: &RgbImage, depth: &[f32], gw: u32, gh: u32) -> Plates {
+        let plan = plan(picture, depth, gw, gh);
+        let healed: Vec<Vec<u8>> = plan.windows.iter().map(Window::blur).collect();
+        finish(plan, &healed)
+    }
+
+    fn bar(caps: (u32, u32)) -> Plates {
+        let ground: Vec<u8> = (0..400 * 100)
+            .flat_map(|i| [(i % 400) as u8, (i % 400 >> 8) as u8, 7])
+            .collect();
+        let rgba: Vec<u8> = (0..50 * 100).flat_map(|_| [250, 251, 252, 255]).collect();
+        let cut = Cut {
+            x: 150,
+            y: 0,
+            width: 50,
+            height: 100,
+            depth: 0.9,
+            left: caps.0,
+            right: caps.1,
+            rgba,
+        };
+        Plates::new(400, 100, ground, vec![cut])
+    }
+
+    fn icons(at: &[u32]) -> Scene {
+        let icons = at
+            .iter()
+            .map(|&x| Rect {
+                x: x as f32,
+                y: 10.0,
+                w: 40.0,
+                h: 40.0,
+            })
+            .collect();
+        Scene {
+            width: 360,
+            height: 100,
+            icons,
+        }
+    }
+
+    #[test]
+    fn near_bars_become_things_and_an_edge_bar_stays() {
+        let (picture, depth, gw, gh) = made(960, 540, &[(0, 120, 0.5), (400, 580, 0.9)]);
+        let plan = plan(&picture, &depth, gw, gh);
+        assert!(!plan.windows.is_empty());
+        for window in &plan.windows {
+            assert_eq!(
+                (window.rgb.len(), window.mask.len()),
+                (512 * 512 * 3, 512 * 512)
+            );
+            assert!(window.mask.contains(&255));
+        }
+        let plates = finish(plan, &[]);
+        assert_eq!(plates.cuts.len(), 2);
+        let (edge, near) = (&plates.cuts[0], &plates.cuts[1]);
+        assert!(edge.depth < near.depth);
+        assert_eq!((edge.x, edge.left, edge.right), (0, 0, 0));
+        assert!(
+            near.x.abs_diff(400) <= 8 && (near.x + near.width).abs_diff(580) <= 8,
+            "{} {}",
+            near.x,
+            near.width
+        );
+        assert!(
+            near.left >= 32 && near.right >= 32,
+            "{} {}",
+            near.left,
+            near.right
+        );
+        let raw = picture.as_raw();
+        let same = |x: usize, y: usize| {
+            plates.ground[(y * 960 + x) * 3..][..3] == raw[(y * 960 + x) * 3..][..3]
+        };
+        assert!((0..540).all(|y| (0..340).chain(640..960).all(|x| same(x, y))));
+        assert!((0..540).any(|y| (400..580).any(|x| !same(x, y))));
+    }
+
+    #[test]
+    fn caps_stay_inside_the_room() {
+        let (picture, depth, gw, gh) = made(960, 540, &[(300, 480, 0.6), (560, 740, 0.6)]);
+        let plates = plates_of(&picture, &depth, gw, gh);
+        assert_eq!(plates.cuts.len(), 2);
+        let (a, b) = if plates.cuts[0].x < plates.cuts[1].x {
+            (0, 1)
+        } else {
+            (1, 0)
+        };
+        let gap = plates.cuts[b].x - (plates.cuts[a].x + plates.cuts[a].width);
+        assert!(
+            plates.cuts[a].right <= gap && plates.cuts[b].left <= gap,
+            "{gap}"
+        );
+        assert!(plates.cuts[a].left >= 32 && plates.cuts[b].right >= 32);
+        let (picture, depth, gw, gh) = made(960, 540, &[(820, 920, 0.9)]);
+        let plates = plates_of(&picture, &depth, gw, gh);
+        let cut = &plates.cuts[0];
+        assert!(cut.right <= 960 - (cut.x + cut.width) && cut.left <= cut.x);
+        assert!(cut.left >= 32, "{}", cut.left);
+    }
+
+    #[test]
+    fn a_thing_with_no_real_background_stays() {
+        let (picture, depth, gw, gh) = made(
+            960,
+            540,
+            &[(300, 440, 0.5), (460, 620, 0.9), (640, 780, 0.7)],
+        );
+        let plates = plates_of(&picture, &depth, gw, gh);
+        assert_eq!(plates.cuts.len(), 3);
+        let near = &plates.cuts[2];
+        assert_eq!((near.left, near.right), (0, 0));
+        assert!(plates.cuts[0].left >= 32);
+        let raw = picture.as_raw();
+        assert!(
+            (0..540).all(|y| plates.ground[(y * 960 + 500) * 3..(y * 960 + 580) * 3]
+                == raw[(y * 960 + 500) * 3..(y * 960 + 580) * 3])
+        );
+    }
+
+    #[test]
+    fn no_thing_gives_back_the_input() {
+        let (picture, _, gw, gh) = made(640, 360, &[]);
+        for depth in [
+            vec![0.3f32; (gw * gh) as usize],
+            (0..gw * gh).map(|i| (i / gw) as f32).collect(),
+        ] {
+            let plan = plan(&picture, &depth, gw, gh);
+            assert!(plan.windows.is_empty());
+            let plates = finish(plan, &[]);
+            assert!(plates.cuts.is_empty());
+            assert_eq!(&plates.ground, picture.as_raw());
+            let scene = Scene {
+                width: 600,
+                height: 360,
+                icons: vec![Rect {
+                    x: 9.0,
+                    y: 9.0,
+                    w: 50.0,
+                    h: 50.0,
+                }],
+            };
+            let state = slide_solve(&plates, &scene, None);
+            assert_eq!(state, State::default());
+            let frame = slide_frame(&plates, (600, 360), &state, &state, 1.0);
+            assert_eq!(frame.get_pixel(0, 0), picture.get_pixel(20, 0));
+        }
+    }
+
+    #[cfg(feature = "codecs")]
+    #[test]
+    fn plates_survive_their_bytes() {
+        let (picture, depth, gw, gh) = made(960, 540, &[(0, 120, 0.5), (400, 580, 0.9)]);
+        let plates = plates_of(&picture, &depth, gw, gh);
+        let bytes = encode(&plates);
+        assert_eq!(&bytes[..8], b"SCSL\x01\x00\x00\x00");
+        assert_eq!(decode(&bytes).as_ref(), Ok(&plates));
+        let mut broken = bytes.clone();
+        broken[bytes.len() / 2] ^= 1;
+        assert_eq!(decode(&broken).err(), Some(TablesError::Checksum));
+        for cut in [0, 3, 11, bytes.len() - 1] {
+            assert!(decode(&bytes[..cut]).is_err());
+        }
+        let mut other = bytes[..bytes.len() - 8].to_vec();
+        other[4] = 2;
+        let sum = fingerprint(0, 0, &other);
+        other.extend_from_slice(&sum.to_le_bytes());
+        assert_eq!(decode(&other).err(), Some(TablesError::Version));
+    }
+
+    #[test]
+    fn the_solve_clears_what_a_hand_count_clears() {
+        let plates = bar((40, 40));
+        let one = icons(&[130]);
+        assert_eq!(
+            slide_clear(
+                &plates,
+                &one,
+                &State {
+                    pan: 0,
+                    shifts: vec![0]
+                }
+            ),
+            [false]
+        );
+        let state = slide_solve(&plates, &one, None);
+        assert_eq!(
+            state,
+            State {
+                pan: 0,
+                shifts: vec![40]
+            }
+        );
+        assert_eq!(slide_clear(&plates, &one, &state), [true]);
+        let two = icons(&[130, 200]);
+        let state = slide_solve(&plates, &two, None);
+        assert_eq!(
+            state,
+            State {
+                pan: -8,
+                shifts: vec![-40]
+            }
+        );
+        assert_eq!(slide_clear(&plates, &two, &state), [true, true]);
+        let fixed = bar((0, 0));
+        let state = slide_solve(&fixed, &two, None);
+        assert_eq!(
+            state,
+            State {
+                pan: 0,
+                shifts: vec![0]
+            }
+        );
+        assert_eq!(slide_clear(&fixed, &two, &state), [false, true]);
+        let wide = icons(&[100, 160]);
+        let state = slide_solve(&plates, &wide, None);
+        assert_eq!(
+            slide_clear(&plates, &wide, &state)
+                .iter()
+                .filter(|c| **c)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn the_solve_matches_a_search_of_every_state() {
+        let plates = bar((40, 24));
+        for at in [
+            [60u32, 130, 250],
+            [110, 170, 215],
+            [20, 150, 300],
+            [140, 190, 240],
+        ] {
+            let scene = icons(&at);
+            let count = |state: &State| {
+                slide_clear(&plates, &scene, state)
+                    .iter()
+                    .filter(|c| **c)
+                    .count()
+            };
+            let mut best = (0, 0);
+            for pan in (-16..=16).step_by(8) {
+                for shift in (-40..=24).step_by(8) {
+                    let cleared = count(&State {
+                        pan,
+                        shifts: vec![shift],
+                    });
+                    best = best.max((cleared, -(pan.abs() + shift.abs())));
+                }
+            }
+            let state = slide_solve(&plates, &scene, None);
+            assert_eq!(
+                (count(&state), -(state.pan.abs() + state.shifts[0].abs())),
+                best,
+                "{at:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_last_state_holds_until_another_clears_more() {
+        let plates = bar((40, 40));
+        let two = icons(&[130, 200]);
+        let held = State {
+            pan: -16,
+            shifts: vec![-32],
+        };
+        assert_eq!(slide_clear(&plates, &two, &held), [true, true]);
+        assert_eq!(slide_solve(&plates, &two, Some(&held)), held);
+        let rest = State {
+            pan: 0,
+            shifts: vec![0],
+        };
+        assert_eq!(
+            slide_solve(&plates, &two, Some(&rest)),
+            State {
+                pan: -8,
+                shifts: vec![-40]
+            }
+        );
+        let far = State {
+            pan: 900,
+            shifts: vec![-900],
+        };
+        assert_eq!(
+            slide_solve(&plates, &icons(&[]), Some(&far)),
+            State {
+                pan: 20,
+                shifts: vec![-40]
+            }
+        );
+    }
+
+    #[test]
+    fn a_frame_moves_in_whole_pixels_between_two_stills() {
+        let plates = bar((40, 40));
+        let (a, b) = (
+            State {
+                pan: 0,
+                shifts: vec![0],
+            },
+            State {
+                pan: -8,
+                shifts: vec![-40],
+            },
+        );
+        let frame =
+            |from: &State, to: &State, s: f32| slide_frame(&plates, (360, 100), from, to, s);
+        assert_eq!(frame(&a, &b, 0.0), frame(&a, &a, 0.5));
+        assert_eq!(frame(&a, &b, 1.0), frame(&b, &b, 0.3));
+        let mid = frame(&a, &b, 0.5);
+        assert_eq!(mid.dimensions(), (360, 100));
+        assert_eq!(mid.get_pixel(0, 5).0, [24, 0, 7]);
+        assert_eq!(mid.get_pixel(105, 5).0, [129, 0, 7]);
+        assert_eq!(mid.get_pixel(106, 5).0, [250, 251, 252]);
+        assert_eq!(mid.get_pixel(155, 5).0, [250, 251, 252]);
+        assert_eq!(mid.get_pixel(156, 5).0, [180, 0, 7]);
+    }
+
+    #[test]
+    fn a_frame_never_leaves_the_picture() {
+        let plates = bar((40, 40));
+        for (pan, first, last) in [
+            (900, [0, 0, 7], [103, 1, 7]),
+            (-900, [40, 0, 7], [143, 1, 7]),
+        ] {
+            let state = State {
+                pan,
+                shifts: vec![pan],
+            };
+            let frame = slide_frame(&plates, (360, 100), &state, &state, 1.0);
+            assert_eq!(
+                (frame.get_pixel(0, 99).0, frame.get_pixel(359, 0).0),
+                (first, last)
+            );
+            let inside = |p: &image::Rgb<u8>| {
+                p.0 == [250, 251, 252]
+                    || (p.0[2] == 7 && p.0[0] as u32 + 256 * (p.0[1] as u32) < 400)
+            };
+            assert!(frame.pixels().all(inside));
+        }
+        let tall = slide_frame(
+            &plates,
+            (9000, 9000),
+            &State::default(),
+            &State::default(),
+            f32::NAN,
+        );
+        assert_eq!(tall.dimensions(), (400, 100));
+    }
+}
