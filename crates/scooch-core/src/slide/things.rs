@@ -330,3 +330,224 @@ fn skirt(labels: &mut [u32], near: &[f32], depths: &[f32], w: usize, h: usize, m
     }
 }
 
+fn sample(grid: &[f32], w: usize, h: usize, x: f32, y: f32) -> f32 {
+    let (x, y) = (x.clamp(0.0, (w - 1) as f32), y.clamp(0.0, (h - 1) as f32));
+    let (xi, yi) = ((x as usize).min(w - 1), (y as usize).min(h - 1));
+    let (xj, yj) = ((xi + 1).min(w - 1), (yi + 1).min(h - 1));
+    let (tx, ty) = (x - xi as f32, y - yi as f32);
+    let top = grid[yi * w + xi] + (grid[yi * w + xj] - grid[yi * w + xi]) * tx;
+    let low = grid[yj * w + xi] + (grid[yj * w + xj] - grid[yj * w + xi]) * tx;
+    top + (low - top) * ty
+}
+
+fn guided(guide: &[Vec<f32>; 3], source: &[f32], w: usize, h: usize) -> [Vec<f32>; 4] {
+    const RADIUS: usize = 6;
+    const EPS: f32 = 2e-4;
+    let mean = |plane: &[f32]| box_mean(plane, w, h, RADIUS);
+    let product = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(p, q)| p * q).collect::<Vec<f32>>();
+    let means: Vec<Vec<f32>> = guide.iter().map(|g| mean(g)).collect();
+    let mean_source = mean(source);
+    let with_source: Vec<Vec<f32>> = guide.iter().map(|g| mean(&product(g, source))).collect();
+    let pairs = [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)];
+    let spread: Vec<Vec<f32>> = pairs
+        .iter()
+        .map(|&(i, j)| mean(&product(&guide[i], &guide[j])))
+        .collect();
+    let mut gain = [
+        vec![0.0f32; w * h],
+        vec![0.0f32; w * h],
+        vec![0.0f32; w * h],
+        vec![0.0f32; w * h],
+    ];
+    for at in 0..w * h {
+        let m = [means[0][at], means[1][at], means[2][at]];
+        let cov: Vec<f32> = (0..3)
+            .map(|c| with_source[c][at] - m[c] * mean_source[at])
+            .collect();
+        let var = |k: usize| spread[k][at] - m[pairs[k].0] * m[pairs[k].1];
+        let (a11, a12, a13) = (var(0) + EPS, var(1), var(2));
+        let (a22, a23, a33) = (var(3) + EPS, var(4), var(5) + EPS);
+        let (c11, c12, c13) = (
+            a22 * a33 - a23 * a23,
+            a13 * a23 - a12 * a33,
+            a12 * a23 - a13 * a22,
+        );
+        let (c22, c23, c33) = (
+            a11 * a33 - a13 * a13,
+            a12 * a13 - a11 * a23,
+            a11 * a22 - a12 * a12,
+        );
+        let det = a11 * c11 + a12 * c12 + a13 * c13;
+        let det = if det.abs() < 1e-12 { 1e-12 } else { det };
+        let a = [
+            (c11 * cov[0] + c12 * cov[1] + c13 * cov[2]) / det,
+            (c12 * cov[0] + c22 * cov[1] + c23 * cov[2]) / det,
+            (c13 * cov[0] + c23 * cov[1] + c33 * cov[2]) / det,
+        ];
+        for c in 0..3 {
+            gain[c][at] = a[c];
+        }
+        gain[3][at] = mean_source[at] - a[0] * m[0] - a[1] * m[1] - a[2] * m[2];
+    }
+    gain.map(|plane| mean(&plane))
+}
+
+/// The matte of one label at picture size, sharpened with a colour guided filter at a quarter of the size. A thing whose base ends above the picture's lower edge fades out over its last 50 pixels.
+pub fn matte(
+    picture: &RgbImage,
+    labels: &[u32],
+    gw: usize,
+    gh: usize,
+    thing: u32,
+    depth: f32,
+) -> Option<Thing> {
+    let (pw, ph) = (picture.width() as usize, picture.height() as usize);
+    let cells: Vec<usize> = (0..gw * gh).filter(|&i| labels[i] == thing).collect();
+    let (gx0, gx1) = cells
+        .iter()
+        .fold((gw, 0), |(l, g), &i| (l.min(i % gw), g.max(i % gw + 1)));
+    let (gy0, gy1) = (cells.first()? / gw, cells.last()? / gw + 1);
+    let x0 = (gx0 * pw / gw).saturating_sub(PAD) / SUB * SUB;
+    let y0 = (gy0 * ph / gh).saturating_sub(PAD) / SUB * SUB;
+    let x1 = pw.min((gx1 * pw / gw + PAD).div_ceil(SUB) * SUB);
+    let y1 = ph.min((gy1 * ph / gh + PAD).div_ceil(SUB) * SUB);
+    let (cw, ch) = (x1 - x0, y1 - y0);
+    let (lw, lh) = (cw / SUB, ch / SUB);
+    if lw == 0 || lh == 0 {
+        return None;
+    }
+    let mask: Vec<f32> = labels.iter().map(|&l| (l == thing) as u8 as f32).collect();
+    let (sx, sy) = (gw as f32 / pw as f32, gh as f32 / ph as f32);
+    let mut coarse = vec![0.0f32; cw * ch];
+    for y in 0..ch {
+        for x in 0..cw {
+            let (gx, gy) = (
+                ((x0 + x) as f32 + 0.5) * sx - 0.5,
+                ((y0 + y) as f32 + 0.5) * sy - 0.5,
+            );
+            coarse[y * cw + x] = sample(&mask, gw, gh, gx, gy);
+        }
+    }
+    let raw = picture.as_raw();
+    let colour =
+        |x: usize, y: usize, c: usize| raw[((y0 + y) * pw + x0 + x) * 3 + c] as f32 / 255.0;
+    let mut small = [
+        vec![0.0f32; lw * lh],
+        vec![0.0f32; lw * lh],
+        vec![0.0f32; lw * lh],
+    ];
+    let mut small_mask = vec![0.0f32; lw * lh];
+    for y in 0..lh {
+        for x in 0..lw {
+            let (xa, xb) = (x * cw / lw, ((x + 1) * cw / lw).max(x * cw / lw + 1));
+            let (ya, yb) = (y * ch / lh, ((y + 1) * ch / lh).max(y * ch / lh + 1));
+            let mut total = [0.0f32; 4];
+            for yy in ya..yb {
+                for xx in xa..xb {
+                    for (c, slot) in total.iter_mut().take(3).enumerate() {
+                        *slot += colour(xx, yy, c);
+                    }
+                    total[3] += coarse[yy * cw + xx];
+                }
+            }
+            let n = ((xb - xa) * (yb - ya)) as f32;
+            for c in 0..3 {
+                small[c][y * lw + x] = total[c] / n;
+            }
+            small_mask[y * lw + x] = total[3] / n;
+        }
+    }
+    let gain = guided(&small, &small_mask, lw, lh);
+    let spread = box_mean(&coarse, cw, ch, SPREAD);
+    let (fx, fy) = (lw as f32 / cw as f32, lh as f32 / ch as f32);
+    let mut alpha = vec![0u8; cw * ch];
+    for y in 0..ch {
+        for x in 0..cw {
+            let at = y * cw + x;
+            if spread[at] <= 0.03 {
+                continue;
+            }
+            let (u, v) = ((x as f32 + 0.5) * fx - 0.5, (y as f32 + 0.5) * fy - 0.5);
+            let mut a = sample(&gain[3], lw, lh, u, v);
+            for (c, plane) in gain.iter().take(3).enumerate() {
+                a += sample(plane, lw, lh, u, v) * colour(x, y, c);
+            }
+            let a = if spread[at] > 0.97 {
+                1.0
+            } else {
+                ((a - 0.3) / 0.4).clamp(0.0, 1.0)
+            };
+            alpha[at] = (a * 255.0 + 0.5) as u8;
+        }
+    }
+    let solid = |x: usize, y: usize| alpha[y * cw + x] > 127;
+    let columns: Vec<usize> = (0..cw).filter(|&x| (0..ch).any(|y| solid(x, y))).collect();
+    let low = (0..ch).rev().find(|&y| (0..cw).any(|x| solid(x, y)))? + 1;
+    let pinned = x0 + columns.first()? == 0 || x0 + columns.last()? + 1 >= pw;
+    if y0 + low + 5 < ph {
+        fade_base(&mut alpha, cw, ch);
+    }
+    let seen = |x: usize, y: usize| alpha[y * cw + x] > 0;
+    let wide: Vec<usize> = (0..cw).filter(|&x| (0..ch).any(|y| seen(x, y))).collect();
+    let tall: Vec<usize> = (0..ch).filter(|&y| (0..cw).any(|x| seen(x, y))).collect();
+    let (ax0, ax1, ay0, ay1) = (
+        *wide.first()?,
+        wide.last()? + 1,
+        *tall.first()?,
+        tall.last()? + 1,
+    );
+    let (width, height) = (ax1 - ax0, ay1 - ay0);
+    let mut cut = Vec::with_capacity(width * height);
+    for y in ay0..ay1 {
+        cut.extend_from_slice(&alpha[y * cw + ax0..y * cw + ax1]);
+    }
+    Some(Thing {
+        x: x0 + ax0,
+        y: y0 + ay0,
+        width,
+        height,
+        alpha: cut,
+        depth,
+        pinned,
+    })
+}
+
+fn fade_base(alpha: &mut [u8], w: usize, h: usize) {
+    let mut base: Vec<f32> = (0..w)
+        .map(|x| {
+            (0..h)
+                .rev()
+                .find(|&y| alpha[y * w + x] > 127)
+                .map_or(0.0, |y| y as f32 + 1.0)
+        })
+        .collect();
+    let even: Vec<f32> = (0..w)
+        .map(|x| {
+            let total: f32 = (0..17)
+                .map(|k| base[(x + k).saturating_sub(8).min(w - 1)])
+                .sum();
+            total / 17.0 + 4.0
+        })
+        .collect();
+    for (b, e) in base.iter_mut().zip(&even) {
+        *b = b.min(*e);
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let ramp = ((base[x] - y as f32) / BASE).clamp(0.0, 1.0);
+            alpha[y * w + x] = (alpha[y * w + x] as f32 * ramp) as u8;
+        }
+    }
+}
+
+/// Every thing of the picture, farthest first.
+pub fn things(picture: &RgbImage, depth: &[f32], gw: usize, gh: usize) -> Vec<Thing> {
+    let (labels, depths) = find(depth, gw, gh);
+    let mut out: Vec<Thing> = depths
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &d)| matte(picture, &labels, gw, gh, index as u32 + 1, d))
+        .collect();
+    out.sort_by(|a, b| a.depth.total_cmp(&b.depth));
+    out
+}
