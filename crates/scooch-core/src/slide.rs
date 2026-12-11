@@ -533,3 +533,120 @@ pub fn slide_frame(plates: &Plates, screen: (u32, u32), a: &State, b: &State, s:
     RgbImage::from_raw(sw as u32, view.height as u32, out).unwrap_or_default()
 }
 
+#[cfg(feature = "codecs")]
+const MAGIC: [u8; 4] = *b"SCSL";
+
+#[cfg(feature = "codecs")]
+fn png(pixels: &[u8], width: u32, height: u32, colour: image::ExtendedColorType) -> Vec<u8> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::ImageEncoder;
+    let mut out = Vec::new();
+    let encoder =
+        PngEncoder::new_with_quality(&mut out, CompressionType::Default, FilterType::Adaptive);
+    if encoder.write_image(pixels, width, height, colour).is_err() {
+        out.clear();
+    }
+    out
+}
+
+/// The plates as bytes: `SCSL`, the version, the sizes, the ground and each cut as PNG data and a checksum at the end.
+#[cfg(feature = "codecs")]
+pub fn encode(plates: &Plates) -> Vec<u8> {
+    let mut out = Vec::with_capacity(plates.ground.len() / 2);
+    out.extend_from_slice(&MAGIC);
+    let word = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+    for v in [
+        FORMAT,
+        plates.width,
+        plates.height,
+        plates.cuts.len() as u32,
+    ] {
+        word(&mut out, v);
+    }
+    let ground = png(
+        &plates.ground,
+        plates.width,
+        plates.height,
+        image::ExtendedColorType::Rgb8,
+    );
+    word(&mut out, ground.len() as u32);
+    out.extend_from_slice(&ground);
+    for cut in &plates.cuts {
+        for v in [
+            cut.x,
+            cut.y,
+            cut.width,
+            cut.height,
+            cut.depth.to_bits(),
+            cut.left,
+            cut.right,
+        ] {
+            word(&mut out, v);
+        }
+        let pixels = png(
+            &cut.rgba,
+            cut.width,
+            cut.height,
+            image::ExtendedColorType::Rgba8,
+        );
+        word(&mut out, pixels.len() as u32);
+        out.extend_from_slice(&pixels);
+    }
+    let sum = fingerprint(0, 0, &out);
+    out.extend_from_slice(&sum.to_le_bytes());
+    out
+}
+
+/// The plates of [`encode`], or why the bytes are not plates.
+#[cfg(feature = "codecs")]
+pub fn decode(bytes: &[u8]) -> Result<Plates, TablesError> {
+    let body = bytes.len().checked_sub(8).ok_or(TablesError::Short)?;
+    if bytes.len() < 4 || bytes[..4] != MAGIC {
+        return Err(TablesError::Magic);
+    }
+    if fingerprint(0, 0, &bytes[..body]).to_le_bytes() != bytes[body..] {
+        return Err(TablesError::Checksum);
+    }
+    let mut reader = Reader {
+        bytes: &bytes[..body],
+        at: 4,
+    };
+    if reader.u32()? != FORMAT {
+        return Err(TablesError::Version);
+    }
+    let (width, height, count) = (reader.u32()?, reader.u32()?, reader.u32()?);
+    let picture = |data: &[u8]| {
+        image::load_from_memory_with_format(data, image::ImageFormat::Png)
+            .map_err(|_| TablesError::Shape)
+    };
+    let length = reader.u32()? as usize;
+    let ground = picture(reader.take(length)?)?.into_rgb8();
+    if (ground.width(), ground.height()) != (width, height) {
+        return Err(TablesError::Shape);
+    }
+    let mut cuts = Vec::new();
+    for _ in 0..count {
+        let mut words = [0u32; 8];
+        for slot in &mut words {
+            *slot = reader.u32()?;
+        }
+        let [x, y, w, h, depth, left, right, length] = words;
+        let rgba = picture(reader.take(length as usize)?)?.into_rgba8();
+        if (rgba.width(), rgba.height()) != (w, h) {
+            return Err(TablesError::Shape);
+        }
+        let depth = f32::from_bits(depth);
+        cuts.push(Cut {
+            x,
+            y,
+            width: w,
+            height: h,
+            depth,
+            left,
+            right,
+            rgba: rgba.into_raw(),
+        });
+    }
+    Ok(Plates::new(width, height, ground.into_raw(), cuts))
+}
+

@@ -240,20 +240,20 @@ impl Analysis {
     }
 }
 
-struct Reader<'a> {
-    bytes: &'a [u8],
-    at: usize,
+pub(crate) struct Reader<'a> {
+    pub(crate) bytes: &'a [u8],
+    pub(crate) at: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], TablesError> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], TablesError> {
         let end = self.at.checked_add(n).filter(|e| *e <= self.bytes.len()).ok_or(TablesError::Short)?;
         let out = &self.bytes[self.at..end];
         self.at = end;
         Ok(out)
     }
 
-    fn u32(&mut self) -> Result<u32, TablesError> {
+    pub(crate) fn u32(&mut self) -> Result<u32, TablesError> {
         self.take(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
