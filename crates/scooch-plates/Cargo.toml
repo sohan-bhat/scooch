@@ -1,0 +1,12 @@
+[package]
+name = "scooch-plates"
+description = "Runs the depth model and the fill model once per wallpaper and returns the slide plates of Scooch."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+scooch-core = { path = "../scooch-core" }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-17"] }

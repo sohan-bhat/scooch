@@ -1,0 +1,10 @@
+[package]
+name = "ndarray"
+description = "An empty stand in. ort names ndarray behind a feature that Scooch leaves off, and this crate keeps the real one and its three dependencies out of the lock file and off the disk."
+version = "0.17.2"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[features]
+std = []
