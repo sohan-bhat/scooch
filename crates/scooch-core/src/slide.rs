@@ -60,7 +60,7 @@ impl Window {
     }
 }
 
-/// One thing cut out of the picture. `left` and `right` are the largest clean shifts in pixels, and a thing that stays put has both at 0 and black colour under its matte.
+/// One thing cut out of the picture. `left` and `right` are the largest clean shifts in pixels. The box of a thing that slides holds every pixel its strips change, with the picture's own colour under the matte and at every changed pixel. A thing that stays put has both shifts at 0 and black colour under its matte.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cut {
     pub x: u32,
@@ -77,6 +77,8 @@ pub struct Cut {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
     pub windows: Vec<Window>,
+    /// How many things the depth holds, sliding or not.
+    pub things: u32,
     width: u32,
     height: u32,
     ground: Vec<u8>,
@@ -105,8 +107,9 @@ pub struct State {
 pub fn plan(picture: &RgbImage, depth: &[f32], depth_width: u32, depth_height: u32) -> Plan {
     let (w, h) = (picture.width() as usize, picture.height() as usize);
     let mut ground = picture.as_raw().clone();
-    let still = |ground: Vec<u8>| Plan {
+    let still = |ground: Vec<u8>, things: usize| Plan {
         windows: Vec::new(),
+        things: things as u32,
         width: w as u32,
         height: h as u32,
         ground,
@@ -114,7 +117,7 @@ pub fn plan(picture: &RgbImage, depth: &[f32], depth_width: u32, depth_height: u
         cuts: Vec::new(),
     };
     if w == 0 || h == 0 {
-        return still(ground);
+        return still(ground, 0);
     }
     let found = things::things(picture, depth, depth_width as usize, depth_height as usize);
     let pairs: Vec<(things::Thing, Hole)> = found
@@ -130,30 +133,55 @@ pub fn plan(picture: &RgbImage, depth: &[f32], depth_width: u32, depth_height: u
         fills.push(fill);
     }
     if fills.iter().all(|fill| fill.0 == Mode::Stay) {
-        return still(ground);
+        return still(ground, holes.len());
     }
     let mut heal = vec![0u8; w * h];
-    for (hole, fill) in holes.iter().zip(&fills) {
-        carve::carve(&mut ground, &mut heal, w, h, hole, fill.0);
-    }
+    let changed: Vec<Option<[usize; 4]>> = holes
+        .iter()
+        .zip(&fills)
+        .map(|(hole, fill)| carve::carve(&mut ground, &mut heal, w, h, hole, fill.0))
+        .collect();
     let raw = picture.as_raw();
     let cuts = found
         .iter()
         .zip(&fills)
-        .map(|(thing, &(mode, left, right))| {
-            let mut rgba = vec![0u8; thing.width * thing.height * 4];
-            for (k, pixel) in rgba.chunks_exact_mut(4).enumerate() {
-                let at = ((thing.y + k / thing.width) * w + thing.x + k % thing.width) * 3;
-                if mode != Mode::Stay {
-                    pixel[..3].copy_from_slice(&raw[at..at + 3]);
+        .zip(&changed)
+        .map(|((thing, &(mode, left, right)), changed)| {
+            let own = [
+                thing.x,
+                thing.y,
+                thing.x + thing.width,
+                thing.y + thing.height,
+            ];
+            let c = changed.unwrap_or(own);
+            let area = [
+                own[0].min(c[0]),
+                own[1].min(c[1]),
+                own[2].max(c[2]),
+                own[3].max(c[3]),
+            ];
+            let (cw, ch) = (area[2] - area[0], area[3] - area[1]);
+            let mut rgba = vec![0u8; cw * ch * 4];
+            for (k, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (x, y) = (area[0] + k % cw, area[1] + k / cw);
+                let at = y * w + x;
+                if (own[0]..own[2]).contains(&x) && (own[1]..own[3]).contains(&y) {
+                    pixel[3] = thing.alpha[(y - own[1]) * thing.width + x - own[0]];
                 }
-                pixel[3] = thing.alpha[k];
+                let colour = &raw[at * 3..at * 3 + 3];
+                let changed = heal[at] != 0 || ground[at * 3..at * 3 + 3] != *colour;
+                if mode != Mode::Stay && (pixel[3] > 0 || changed) {
+                    pixel[..3].copy_from_slice(colour);
+                    if pixel[3] == 0 && colour == [0, 0, 0] {
+                        pixel[3] = 1;
+                    }
+                }
             }
             Cut {
-                x: thing.x as u32,
-                y: thing.y as u32,
-                width: thing.width as u32,
-                height: thing.height as u32,
+                x: area[0] as u32,
+                y: area[1] as u32,
+                width: cw as u32,
+                height: ch as u32,
                 depth: thing.depth,
                 left: left as u32,
                 right: right as u32,
@@ -175,6 +203,7 @@ pub fn plan(picture: &RgbImage, depth: &[f32], depth_width: u32, depth_height: u
         .collect();
     Plan {
         windows,
+        things: holes.len() as u32,
         width: w as u32,
         height: h as u32,
         ground,
@@ -192,6 +221,7 @@ pub fn finish(plan: Plan, healed: &[Vec<u8>]) -> Plates {
         mut ground,
         heal,
         cuts,
+        ..
     } = plan;
     if !windows.is_empty() {
         let corners: Vec<(usize, usize)> = windows
@@ -417,8 +447,8 @@ pub fn slide_solve(plates: &Plates, scene: &Scene, prev: Option<&State>) -> Stat
         for start in &starts {
             let mut shifts = start.clone();
             let mut total = vec![0u32; boxes.len()];
-            for k in 0..n {
-                row(k, pan + shifts[k])
+            for (k, shift) in shifts.iter().enumerate().take(n) {
+                row(k, pan + shift)
                     .iter()
                     .zip(&mut total)
                     .for_each(|(c, t)| *t += c);
@@ -481,7 +511,7 @@ pub fn slide_solve(plates: &Plates, scene: &Scene, prev: Option<&State>) -> Stat
     }
 }
 
-/// The frame at `s` from 0 to 1 between two states, as wide and as high as the screen. Every part moves on a straight line in whole pixels, and `s` 1 is the still of `b`.
+/// The frame at `s` from 0 to 1 between two states, as wide and as high as the screen. Every part moves on a straight line in whole pixels, and `s` 1 is the still of `b`. A frame in which no cut is shifted shows the picture that went into [`plan`], bit for bit.
 pub fn slide_frame(plates: &Plates, screen: (u32, u32), a: &State, b: &State, s: f32) -> RgbImage {
     let view = view(plates, screen.0, screen.1);
     let (a, b) = (held(plates, &view, a), held(plates, &view, b));
@@ -498,6 +528,9 @@ pub fn slide_frame(plates: &Plates, screen: (u32, u32), a: &State, b: &State, s:
             )
         })
         .collect();
+    let rest = parts
+        .iter()
+        .all(|&(k, left)| left == plates.cuts[k].x as i32 - x0);
     let mut out = vec![0u8; sw * view.height as usize * 3];
     out.par_chunks_mut((sw * 3).max(1))
         .enumerate()
@@ -516,13 +549,20 @@ pub fn slide_frame(plates: &Plates, screen: (u32, u32), a: &State, b: &State, s:
                 let (first, last) = (left.max(0), (left + cut.width as i32).min(sw as i32));
                 for x in first..last {
                     let source = (row * cut.width as usize + (x - left) as usize) * 4;
-                    let alpha = cut.rgba[source + 3] as u32;
+                    let pixel = &cut.rgba[source..source + 4];
+                    let alpha = if pixel == [0, 0, 0, 0] {
+                        0
+                    } else if rest {
+                        255
+                    } else {
+                        pixel[3] as u32
+                    };
                     if alpha == 0 {
                         continue;
                     }
                     let target = &mut line[x as usize * 3..x as usize * 3 + 3];
-                    for c in 0..3 {
-                        target[c] = ((target[c] as u32 * (255 - alpha)
+                    for (c, value) in target.iter_mut().enumerate() {
+                        *value = ((*value as u32 * (255 - alpha)
                             + cut.rgba[source + c] as u32 * alpha
                             + 127)
                             / 255) as u8;
@@ -542,14 +582,21 @@ fn png(pixels: &[u8], width: u32, height: u32, colour: image::ExtendedColorType)
     use image::ImageEncoder;
     let mut out = Vec::new();
     let encoder =
-        PngEncoder::new_with_quality(&mut out, CompressionType::Default, FilterType::Adaptive);
+        PngEncoder::new_with_quality(&mut out, CompressionType::Best, FilterType::Adaptive);
     if encoder.write_image(pixels, width, height, colour).is_err() {
         out.clear();
     }
     out
 }
 
-/// The plates as bytes: `SCSL`, the version, the sizes, the ground and each cut as PNG data and a checksum at the end.
+#[cfg(feature = "codecs")]
+fn under(cut: &Cut, i: usize, width: u32, height: u32) -> Option<usize> {
+    let x = cut.x as usize + i % cut.width as usize;
+    let y = cut.y as usize + i / cut.width as usize;
+    (x < width as usize && y < height as usize).then_some((y * width as usize + x) * 3)
+}
+
+/// The plates as bytes: `SCSL`, the version, the sizes, the ground and each cut as PNG data and a checksum at the end. A cut whose flag word is 1 holds black where its colour equals the ground under its place.
 #[cfg(feature = "codecs")]
 pub fn encode(plates: &Plates) -> Vec<u8> {
     let mut out = Vec::with_capacity(plates.ground.len() / 2);
@@ -583,8 +630,21 @@ pub fn encode(plates: &Plates) -> Vec<u8> {
         ] {
             word(&mut out, v);
         }
+        let mut lean = cut.rgba.clone();
+        let mut clash = false;
+        for (i, pixel) in lean.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let same = under(cut, i, plates.width, plates.height)
+                .is_some_and(|at| plates.ground[at..at + 3] == pixel[..3]);
+            if pixel[3] > 0 && same {
+                pixel[..3].fill(0);
+            } else if pixel[3] > 0 && pixel[..3] == [0, 0, 0] {
+                clash = true;
+                break;
+            }
+        }
+        word(&mut out, !clash as u32);
         let pixels = png(
-            &cut.rgba,
+            if clash { &cut.rgba } else { &lean },
             cut.width,
             cut.height,
             image::ExtendedColorType::Rgba8,
@@ -626,17 +686,17 @@ pub fn decode(bytes: &[u8]) -> Result<Plates, TablesError> {
     }
     let mut cuts = Vec::new();
     for _ in 0..count {
-        let mut words = [0u32; 8];
+        let mut words = [0u32; 9];
         for slot in &mut words {
             *slot = reader.u32()?;
         }
-        let [x, y, w, h, depth, left, right, length] = words;
+        let [x, y, w, h, depth, left, right, lean, length] = words;
         let rgba = picture(reader.take(length as usize)?)?.into_rgba8();
-        if (rgba.width(), rgba.height()) != (w, h) {
+        if (rgba.width(), rgba.height()) != (w, h) || lean > 1 {
             return Err(TablesError::Shape);
         }
         let depth = f32::from_bits(depth);
-        cuts.push(Cut {
+        let mut cut = Cut {
             x,
             y,
             width: w,
@@ -645,7 +705,16 @@ pub fn decode(bytes: &[u8]) -> Result<Plates, TablesError> {
             left,
             right,
             rgba: rgba.into_raw(),
-        });
+        };
+        for i in 0..(w as usize * h as usize) * lean as usize {
+            let Some(at) = under(&cut, i, width, height) else {
+                continue;
+            };
+            if cut.rgba[i * 4 + 3] > 0 && cut.rgba[i * 4..i * 4 + 3] == [0, 0, 0] {
+                cut.rgba[i * 4..i * 4 + 3].copy_from_slice(&ground.as_raw()[at..at + 3]);
+            }
+        }
+        cuts.push(cut);
     }
     Ok(Plates::new(width, height, ground.into_raw(), cuts))
 }
@@ -686,7 +755,7 @@ mod tests {
 
     fn bar(caps: (u32, u32)) -> Plates {
         let ground: Vec<u8> = (0..400 * 100)
-            .flat_map(|i| [(i % 400) as u8, (i % 400 >> 8) as u8, 7])
+            .flat_map(|i| [(i % 400) as u8, ((i % 400) >> 8) as u8, 7])
             .collect();
         let rgba: Vec<u8> = (0..50 * 100).flat_map(|_| [250, 251, 252, 255]).collect();
         let cut = Cut {
@@ -720,8 +789,8 @@ mod tests {
     }
 
     #[test]
-    fn near_bars_become_things_and_an_edge_bar_stays() {
-        let (picture, depth, gw, gh) = made(960, 540, &[(0, 120, 0.5), (400, 580, 0.9)]);
+    fn near_bars_become_things_and_an_edge_bar_slides_outward() {
+        let (picture, depth, gw, gh) = made(960, 540, &[(0, 200, 0.5), (400, 580, 0.9)]);
         let plan = plan(&picture, &depth, gw, gh);
         assert!(!plan.windows.is_empty());
         for window in &plan.windows {
@@ -735,9 +804,10 @@ mod tests {
         assert_eq!(plates.cuts.len(), 2);
         let (edge, near) = (&plates.cuts[0], &plates.cuts[1]);
         assert!(edge.depth < near.depth);
-        assert_eq!((edge.x, edge.left, edge.right), (0, 0, 0));
+        assert_eq!((edge.x, edge.right), (0, 0));
+        assert!(edge.left >= 32 && edge.left <= 176, "{}", edge.left);
         assert!(
-            near.x.abs_diff(400) <= 8 && (near.x + near.width).abs_diff(580) <= 8,
+            near.x.abs_diff(400) <= 64 && (near.x + near.width).abs_diff(580) <= 64,
             "{} {}",
             near.x,
             near.width
@@ -752,7 +822,7 @@ mod tests {
         let same = |x: usize, y: usize| {
             plates.ground[(y * 960 + x) * 3..][..3] == raw[(y * 960 + x) * 3..][..3]
         };
-        assert!((0..540).all(|y| (0..340).chain(640..960).all(|x| same(x, y))));
+        assert!((0..540).all(|y| (260..340).chain(640..960).all(|x| same(x, y))));
         assert!((0..540).any(|y| (400..580).any(|x| !same(x, y))));
     }
 
@@ -766,16 +836,12 @@ mod tests {
         } else {
             (1, 0)
         };
-        let gap = plates.cuts[b].x - (plates.cuts[a].x + plates.cuts[a].width);
-        assert!(
-            plates.cuts[a].right <= gap && plates.cuts[b].left <= gap,
-            "{gap}"
-        );
+        assert!(plates.cuts[a].right <= 80 && plates.cuts[b].left <= 80);
         assert!(plates.cuts[a].left >= 32 && plates.cuts[b].right >= 32);
         let (picture, depth, gw, gh) = made(960, 540, &[(820, 920, 0.9)]);
         let plates = plates_of(&picture, &depth, gw, gh);
         let cut = &plates.cuts[0];
-        assert!(cut.right <= 960 - (cut.x + cut.width) && cut.left <= cut.x);
+        assert!(cut.right <= 40 && cut.left <= 820);
         assert!(cut.left >= 32, "{}", cut.left);
     }
 
@@ -784,7 +850,7 @@ mod tests {
         let (picture, depth, gw, gh) = made(
             960,
             540,
-            &[(300, 440, 0.5), (460, 620, 0.9), (640, 780, 0.7)],
+            &[(120, 440, 0.5), (460, 620, 0.9), (640, 940, 0.7)],
         );
         let plates = plates_of(&picture, &depth, gw, gh);
         assert_eq!(plates.cuts.len(), 3);
@@ -996,6 +1062,33 @@ mod tests {
         assert_eq!(mid.get_pixel(106, 5).0, [250, 251, 252]);
         assert_eq!(mid.get_pixel(155, 5).0, [250, 251, 252]);
         assert_eq!(mid.get_pixel(156, 5).0, [180, 0, 7]);
+    }
+
+    #[test]
+    fn a_frame_at_rest_is_the_input() {
+        let (picture, depth, gw, gh) =
+            made(960, 540, &[(0, 200, 0.5), (400, 580, 0.9), (700, 790, 0.7)]);
+        let plates = plates_of(&picture, &depth, gw, gh);
+        assert!((0..3).all(|k| plates.slides(k)));
+        assert_ne!(&plates.ground, picture.as_raw());
+        let rest = State::default();
+        let whole = slide_frame(&plates, (960, 540), &rest, &rest, 1.0);
+        assert_eq!(whole.as_raw(), picture.as_raw());
+        for pan in [-30, 0, 30] {
+            let state = State {
+                pan,
+                shifts: vec![0; 3],
+            };
+            let frame = slide_frame(&plates, (900, 500), &state, &state, 0.4);
+            let crop = image::imageops::crop_imm(&picture, (30 - pan) as u32, 20, 900, 500);
+            assert_eq!(frame, crop.to_image(), "{pan}");
+        }
+        let moved = State {
+            pan: 0,
+            shifts: vec![0, 0, 32],
+        };
+        assert_ne!(slide_frame(&plates, (960, 540), &rest, &moved, 1.0), whole);
+        assert_eq!(slide_frame(&plates, (960, 540), &rest, &moved, 0.0), whole);
     }
 
     #[test]
