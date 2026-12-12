@@ -3,10 +3,14 @@
 //! [`Runner::open`] loads ONNX Runtime from a file the host names. [`Runner::depth`] runs Depth Anything V2 Small, [`Runner::heal`] runs the MI-GAN pipeline on the squares of a plan and [`Runner::make`] runs the whole chain. One model is in memory at a time and each model leaves memory when its step ends.
 
 use ort::environment::Environment;
-use ort::value::TensorElementType;
+use ort::session::Session;
+use ort::value::{TensorElementType, TensorRef};
+use scooch_core::slide::{self, Plates, Window, SQUARE};
+use scooch_core::RgbImage;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Instant;
 
 /// The most threads one model run uses, and the default.
 pub const THREADS: usize = 2;
@@ -197,4 +201,280 @@ fn pixels(planes: &[u8]) -> Vec<u8> {
         }
     }
     rgb
+}
+
+fn fits(windows: &[Window]) -> Result<(), Error> {
+    let area = (SQUARE * SQUARE) as usize;
+    match windows.iter().position(|w| w.rgb.len() != area * 3 || w.mask.len() != area) {
+        Some(i) => Err(Error::Picture(format!(
+            "square {i} holds {} colour bytes and {} mask bytes, and a square of {SQUARE} by {SQUARE} pixels holds {} and {area}",
+            windows[i].rgb.len(),
+            windows[i].mask.len(),
+            area * 3
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn names(inputs: &[(String, Option<TensorElementType>)]) -> String {
+    let parts: Vec<String> = inputs
+        .iter()
+        .map(|(name, kind)| match kind {
+            Some(kind) => format!("{name} of {kind}"),
+            None => format!("{name} of no tensor type"),
+        })
+        .collect();
+    if parts.is_empty() {
+        "no input".into()
+    } else {
+        parts.join(" and ")
+    }
+}
+
+fn check(
+    session: &Session,
+    title: &str,
+    path: &Path,
+    wanted: &[(&str, TensorElementType)],
+) -> Result<(), Error> {
+    let found: Vec<(String, Option<TensorElementType>)> = session
+        .inputs()
+        .iter()
+        .map(|input| (input.name().to_string(), input.dtype().tensor_type()))
+        .collect();
+    let same = found.len() == wanted.len()
+        && wanted
+            .iter()
+            .all(|(name, kind)| found.iter().any(|(n, k)| n == name && *k == Some(*kind)));
+    if same {
+        return Ok(());
+    }
+    let wanted: Vec<(String, Option<TensorElementType>)> = wanted
+        .iter()
+        .map(|(name, kind)| (name.to_string(), Some(*kind)))
+        .collect();
+    Err(Error::Inputs(format!(
+        "the {title} model at {} takes {} and the runner gives {}",
+        path.display(),
+        names(&found),
+        names(&wanted)
+    )))
+}
+
+impl Runner {
+    /// Loads ONNX Runtime from the file at `library` and keeps the paths of the depth model and the fill model. One process holds one library, so a later call with another library fails.
+    pub fn open(library: &Path, depth_model: &Path, fill_model: &Path) -> Result<Runner, Error> {
+        if !library.is_file() {
+            return Err(Error::Library(format!(
+                "ONNX Runtime was not found at {}",
+                library.display()
+            )));
+        }
+        for (title, path) in [("depth", depth_model), ("fill", fill_model)] {
+            if !path.is_file() {
+                return Err(Error::Model(format!(
+                    "the {title} model was not found at {}",
+                    path.display()
+                )));
+            }
+        }
+        let library = library
+            .canonicalize()
+            .unwrap_or_else(|_| library.to_path_buf());
+        let mut home = HOME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(first) = home.0.as_ref().filter(|first| **first != library) {
+            return Err(Error::Library(format!(
+                "ONNX Runtime is loaded from {} and one process holds one library, so {} stays unloaded",
+                first.display(),
+                library.display()
+            )));
+        }
+        let environment = match &home.1 {
+            Some(environment) => environment.clone(),
+            None => {
+                let builder = ort::init_from(&library)
+                    .map_err(|e| Error::Library(format!("ONNX Runtime did not load, {e}")))?;
+                home.0 = Some(library.clone());
+                let environment = builder
+                    .with_name("scooch")
+                    .with_telemetry(false)
+                    .build()
+                    .map_err(|e| {
+                        Error::Library(format!(
+                            "ONNX Runtime at {} did not start, {e}",
+                            library.display()
+                        ))
+                    })?;
+                home.1 = Some(environment.clone());
+                environment
+            }
+        };
+        Ok(Runner {
+            depth_model: depth_model.to_path_buf(),
+            fill_model: fill_model.to_path_buf(),
+            threads: THREADS,
+            environment,
+        })
+    }
+
+    /// The same runner with `threads` threads inside one model run, from 1 to [`THREADS`].
+    pub fn with_threads(mut self, threads: usize) -> Runner {
+        self.threads = threads.clamp(1, THREADS);
+        self
+    }
+
+    fn session(
+        &self,
+        title: &str,
+        path: &Path,
+        wanted: &[(&str, TensorElementType)],
+    ) -> Result<Session, Error> {
+        if !path.is_file() {
+            return Err(Error::Model(format!(
+                "the {title} model was not found at {}",
+                path.display()
+            )));
+        }
+        let fail = |e: &dyn fmt::Display| {
+            Error::Model(format!(
+                "the {title} model at {} did not load, {e}",
+                path.display()
+            ))
+        };
+        let session = Session::builder(&self.environment)
+            .map_err(|e| fail(&e))?
+            .with_intra_threads(self.threads)
+            .map_err(|e| fail(&e))?
+            .with_inter_threads(1)
+            .map_err(|e| fail(&e))?
+            .with_intra_op_spinning(false)
+            .map_err(|e| fail(&e))?
+            .with_memory_pattern(false)
+            .map_err(|e| fail(&e))?
+            .commit_from_file(path)
+            .map_err(|e| fail(&e))?;
+        check(&session, title, path, wanted)?;
+        Ok(session)
+    }
+
+    /// The depth grid of a picture. The picture is scaled to [`depth_size`] by the bicubic rule of Pillow and the depth model runs once.
+    pub fn depth(&self, picture: &RgbImage) -> Result<Depth, Error> {
+        let (width, height) = depth_size(picture.width(), picture.height()).ok_or_else(|| {
+            Error::Picture(format!(
+                "a picture of {} by {} pixels fits no depth run, the long side may be 4 times the short side at most",
+                picture.width(),
+                picture.height()
+            ))
+        })?;
+        let small = resize(
+            picture.as_raw(),
+            picture.width() as usize,
+            picture.height() as usize,
+            width as usize,
+            height as usize,
+        );
+        let area = (width * height) as usize;
+        let mut input = vec![0f32; area * 3];
+        for (i, pixel) in small.as_chunks::<3>().0.iter().enumerate() {
+            for c in 0..3 {
+                input[c * area + i] = (pixel[c] as f32 / 255.0 - MEAN[c]) / DEVIATION[c];
+            }
+        }
+        drop(small);
+        let mut session = self.session("depth", &self.depth_model, &DEPTH_INPUTS)?;
+        let fail = |e: &dyn fmt::Display| Error::Run(format!("the depth run failed, {e}"));
+        let shape = [1usize, 3, height as usize, width as usize];
+        let tensor = TensorRef::from_array_view((shape, input.as_slice())).map_err(|e| fail(&e))?;
+        let outputs = session
+            .run(vec![(DEPTH_INPUTS[0].0, tensor)])
+            .map_err(|e| fail(&e))?;
+        if outputs.len() == 0 {
+            return Err(fail(&"the model gave no output"));
+        }
+        let (_, values) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| fail(&e))?;
+        if values.len() != area {
+            return Err(fail(&format!(
+                "the model gave {} values for a grid of {width} by {height}",
+                values.len()
+            )));
+        }
+        Ok(Depth {
+            width,
+            height,
+            values: values.to_vec(),
+        })
+    }
+
+    /// One healed square of 512 by 512 RGB pixels per window, in the order of the windows, as [`scooch_core::slide::finish`] takes. A window with an empty mask comes back as it went in. The fill model loads only when a mask holds a pixel.
+    pub fn heal(&self, windows: &[Window]) -> Result<Vec<Vec<u8>>, Error> {
+        fits(windows)?;
+        if windows.iter().all(|w| w.mask.iter().all(|&m| m == 0)) {
+            return Ok(windows.iter().map(|w| w.rgb.clone()).collect());
+        }
+        let mut session = self.session("fill", &self.fill_model, &FILL_INPUTS)?;
+        let fail = |e: &dyn fmt::Display| Error::Run(format!("the fill run failed, {e}"));
+        let side = SQUARE as usize;
+        let mut image = vec![0u8; side * side * 3];
+        let mut healed = Vec::with_capacity(windows.len());
+        for window in windows {
+            if window.mask.iter().all(|&m| m == 0) {
+                healed.push(window.rgb.clone());
+                continue;
+            }
+            planes(&window.rgb, &mut image);
+            let mask = kept(&window.mask);
+            let image_tensor =
+                TensorRef::from_array_view(([1usize, 3, side, side], image.as_slice()))
+                    .map_err(|e| fail(&e))?;
+            let mask_tensor =
+                TensorRef::from_array_view(([1usize, 1, side, side], mask.as_slice()))
+                    .map_err(|e| fail(&e))?;
+            let outputs = session
+                .run(vec![
+                    (FILL_INPUTS[0].0, image_tensor),
+                    (FILL_INPUTS[1].0, mask_tensor),
+                ])
+                .map_err(|e| fail(&e))?;
+            if outputs.len() == 0 {
+                return Err(fail(&"the model gave no output"));
+            }
+            let (_, values) = outputs[0]
+                .try_extract_tensor::<u8>()
+                .map_err(|e| fail(&e))?;
+            if values.len() != image.len() {
+                return Err(fail(&format!(
+                    "the model gave {} bytes for a square of {} bytes",
+                    values.len(),
+                    image.len()
+                )));
+            }
+            healed.push(pixels(values));
+        }
+        Ok(healed)
+    }
+
+    /// The plates of a picture that covers the screen, through depth, [`scooch_core::slide::plan`], heal and [`scooch_core::slide::finish`]. The depth model leaves memory before the fill model loads.
+    pub fn make(&self, picture: &RgbImage) -> Result<(Plates, Timing), Error> {
+        let mut timing = Timing::default();
+        let mut clock = Instant::now();
+        let mut lap = || {
+            let seconds = clock.elapsed().as_secs_f32();
+            clock = Instant::now();
+            seconds
+        };
+        let depth = self.depth(picture)?;
+        timing.depth = lap();
+        let plan =
+            scooch_core::inside(|| slide::plan(picture, &depth.values, depth.width, depth.height));
+        drop(depth);
+        timing.plan = lap();
+        timing.squares = plan.windows.len();
+        let healed = self.heal(&plan.windows)?;
+        timing.heal = lap();
+        let plates = scooch_core::inside(|| slide::finish(plan, &healed));
+        timing.finish = lap();
+        Ok((plates, timing))
+    }
 }
