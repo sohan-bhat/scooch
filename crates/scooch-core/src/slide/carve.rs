@@ -16,6 +16,7 @@ const WHOLE: i32 = 320;
 const ORDER: f32 = 0.15;
 const SMOOTH: usize = 80;
 const TOGETHER: usize = 64;
+const OUTWARD: i32 = 176;
 
 /// The place a thing's cut can uncover. Row `k` belongs to picture row `y0 + k` and spans `left[k]` to `right[k]`, with `low` and `high` the smooth borders that stay outside the ragged span.
 pub struct Hole {
@@ -24,19 +25,28 @@ pub struct Hole {
     pub right: Vec<i32>,
     low: Vec<f32>,
     high: Vec<f32>,
-    slack: i32,
     reach: (i32, i32),
     inner: (i32, i32),
     depth: f32,
-    pinned: bool,
+    edges: (bool, bool),
 }
 
-/// How a thing's place is filled. `Two` holds the width of the strip at the left and at the right border, and `Whole` fills the place from one side.
+/// How a thing's place is filled. `Two` holds how far the strip at the left and at the right border runs into each row, `Whole` fills the place from one side, and `Edge` holds the one strip of a thing on a picture edge with the distance `back` to the background that strip repeats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Stay,
-    Two { left: i32, right: i32 },
-    Whole { from_right: bool },
+    Two {
+        left: i32,
+        right: i32,
+    },
+    Whole {
+        from_right: bool,
+    },
+    Edge {
+        width: i32,
+        back: i32,
+        at_right: bool,
+    },
 }
 
 fn filtered(values: &[f32], r: usize, greatest: bool) -> Vec<f32> {
@@ -108,9 +118,6 @@ impl Hole {
             right[k] = (right[k] + GROW as f32).min(w as f32);
         }
         let (low, high) = (border(&left, -1.0), border(&right, 1.0));
-        let over =
-            |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(p, q)| p - q).fold(0.0f32, f32::max);
-        let slack = over(&left, &low).max(over(&high, &right)).ceil() as i32;
         let reach = (
             left.iter().copied().fold(f32::MAX, f32::min) as i32,
             right.iter().copied().fold(f32::MIN, f32::max) as i32,
@@ -121,11 +128,10 @@ impl Hole {
             right: right.iter().map(|&v| v as i32).collect(),
             low,
             high,
-            slack,
             reach,
             inner: (thing.x as i32, (thing.x + thing.width) as i32),
             depth: thing.depth,
-            pinned: thing.pinned,
+            edges: thing.edges,
         })
     }
 
@@ -166,35 +172,54 @@ fn free(
 
 /// The fill of thing `i` and its largest clean shift to the left and to the right, in steps of 8 pixels. `whole` says which farther things are already filled whole, since those leave no trace in the ground.
 ///
-/// A cap is the least of four widths. Half of the thing's narrowest row less 40 pixels and the border slack, so both strips fit under the thing. The real background on the far side that holds no other thing in any row, plus the 72 pixel seam, less 40 pixels, the slack and 16 pixels of clearance. The room to the picture edge. And the gap to a thing whose depth lies within 0.15, where the order is unclear. A cap under 32 pixels is 0. A thing at most 320 pixels wide whose strips do not fit is filled whole from the side with more real background and slides at most its own width.
+/// A row at most 144 pixels wide is healed whole, and the other rows set the caps. A shift uncovers the strip at the border behind the thing, and that strip carries the real background of the far side. So a cap is the least of five widths. The real background beyond the far border that holds no other thing, less the gap between the ragged and the smooth near border, taken in the worst row, plus 16 pixels. The narrowest row less 40 pixels. Half of the widest row, the widest shift a person has judged. The room to the picture edge. And the gap to a thing whose depth lies within 0.15, where the order is unclear. When the two strips together do not fit under the narrowest row, the side with less background keeps its cap up to half of the row and the other side gets the rest. A cap under 32 pixels is 0.
+///
+/// A thing at most 320 pixels wide is filled whole from the side with more real background and slides at most its own width, when that gives more than two strips do.
+///
+/// A thing on one side edge of the picture slides only toward that edge. Its strip repeats the real background beside the thing, so its cap is the least of that background by the rule above, the narrowest row less 40 pixels, and 176 pixels, the widest repeat a person has judged. A thing on both side edges stays.
 pub fn decide(holes: &[Hole], whole: &[bool], i: usize, w: usize) -> (Mode, i32, i32) {
     let hole = &holes[i];
     let w = w as i32;
-    if hole.pinned {
+    if hole.edges.0 && hole.edges.1 {
         return (Mode::Stay, 0, 0);
     }
     let counts = |j: usize| j != i && !(j < i && whole[j]);
     let spans: Vec<(i32, i32)> = (0..hole.left.len()).map(|k| hole.outer(k, w)).collect();
-    let narrow = spans.iter().map(|(a, b)| b - a).min().unwrap_or(0);
+    let body: Vec<usize> = (0..hole.left.len())
+        .filter(|&k| hole.right[k] - hole.left[k] > 2 * SEAM)
+        .collect();
+    let narrow = body
+        .iter()
+        .map(|&k| hole.right[k] - hole.left[k])
+        .min()
+        .unwrap_or(0);
     let wide = spans.iter().map(|(a, b)| b - a).max().unwrap_or(0);
+    let room = |k: usize, rightward: bool| {
+        let from = if rightward { spans[k].1 } else { spans[k].0 };
+        free(holes, &counts, hole.y0 + k, from, rightward, w)
+    };
     let side = |rightward: bool| {
-        spans
-            .iter()
-            .enumerate()
-            .map(|(k, &(a, b))| {
-                free(
-                    holes,
-                    &counts,
-                    hole.y0 + k,
-                    if rightward { b } else { a },
-                    rightward,
-                    w,
-                )
-            })
+        (0..spans.len())
+            .map(|k| room(k, rightward))
             .min()
             .unwrap_or(0)
     };
-    let (free_left, free_right) = (side(false), side(true));
+    let slack = |k: usize, at_left: bool| {
+        if at_left {
+            (hole.left[k] - spans[k].0).max(0)
+        } else {
+            (spans[k].1 - hole.right[k]).max(0)
+        }
+    };
+    let real = |v: i32| v + SEAM - EXTRA - CLEAR;
+    let carried = |rightward: bool| {
+        real(
+            body.iter()
+                .map(|&k| room(k, rightward) - slack(k, rightward))
+                .min()
+                .unwrap_or(0),
+        )
+    };
     let (mut limit_left, mut limit_right) = (hole.inner.0, w - hole.inner.1);
     for (j, other) in holes.iter().enumerate() {
         let apart = other.y0 >= hole.y0 + hole.left.len() || hole.y0 >= other.y0 + other.left.len();
@@ -210,27 +235,54 @@ pub fn decide(holes: &[Hole], whole: &[bool], i: usize, w: usize) -> (Mode, i32,
         }
     }
     let snap = |v: i32| if v < LEAST { 0 } else { v / STEP * STEP };
-    let half = narrow / 2 - EXTRA - hole.slack;
-    let real = |room: i32| room + SEAM - EXTRA - hole.slack - CLEAR;
-    let left = snap(half.min(real(free_left)).min(limit_left));
-    let right = snap(half.min(real(free_right)).min(limit_right));
-    if left + right > 0 {
-        let strip = |cap: i32| if cap > 0 { cap + EXTRA + hole.slack } else { 0 };
-        return (
-            Mode::Two {
-                left: strip(right),
-                right: strip(left),
-            },
-            left,
-            right,
-        );
+    let reach = |cap: i32| if cap > 0 { cap + EXTRA } else { 0 };
+    let fit = narrow - EXTRA;
+    if hole.edges.0 || hole.edges.1 {
+        let at_right = hole.edges.1;
+        let ragged = body.iter().map(|&k| slack(k, at_right)).max().unwrap_or(0);
+        let beside = body.iter().map(|&k| room(k, !at_right)).min().unwrap_or(0);
+        let cap = snap(fit.min(real(beside - ragged)).min(OUTWARD));
+        let mode = Mode::Edge {
+            width: reach(cap),
+            back: reach(cap) + ragged,
+            at_right,
+        };
+        return match (cap, at_right) {
+            (0, _) => (Mode::Stay, 0, 0),
+            (_, true) => (mode, 0, cap),
+            (_, false) => (mode, cap, 0),
+        };
     }
-    let carried = (wide - 2 * SEAM).max(0) + CLEAR;
-    let (left, right) = (snap(wide.min(limit_left)), snap(wide.min(limit_right)));
-    if wide <= WHOLE && free_left.max(free_right) >= carried && left + right > 0 {
+    let most = fit.min(wide / 2);
+    let mut left = snap(carried(false).min(limit_left).min(most));
+    let mut right = snap(carried(true).min(limit_right).min(most));
+    if reach(left) + reach(right) > narrow {
+        let half = narrow / 2 - EXTRA;
+        if left <= half {
+            right = snap(narrow - reach(left) - EXTRA);
+        } else if right <= half {
+            left = snap(narrow - reach(right) - EXTRA);
+        } else {
+            (left, right) = (snap(half), snap(half));
+        }
+    }
+    let (free_left, free_right) = (side(false), side(true));
+    let across = (wide - 2 * SEAM).max(0) + CLEAR;
+    let (far_left, far_right) = (snap(wide.min(limit_left)), snap(wide.min(limit_right)));
+    if wide <= WHOLE && free_left.max(free_right) >= across && far_left + far_right > left + right {
         return (
             Mode::Whole {
                 from_right: free_right >= free_left,
+            },
+            far_left,
+            far_right,
+        );
+    }
+    if left + right > 0 {
+        return (
+            Mode::Two {
+                left: reach(right),
+                right: reach(left),
             },
             left,
             right,
@@ -239,32 +291,59 @@ pub fn decide(holes: &[Hole], whole: &[bool], i: usize, w: usize) -> (Mode, i32,
     (Mode::Stay, 0, 0)
 }
 
-/// Paints the strips of one hole into the ground and marks every pixel a model heals.
-pub fn carve(ground: &mut [u8], heal: &mut [u8], w: usize, h: usize, hole: &Hole, mode: Mode) {
-    match mode {
-        Mode::Stay => {}
-        Mode::Two { left, right } => {
-            if left > 0 {
-                strip(ground, heal, w, h, hole, false, Some(left));
-            }
-            if right > 0 {
-                strip(ground, heal, w, h, hole, true, Some(right));
-            }
-        }
-        Mode::Whole { from_right } => strip(ground, heal, w, h, hole, !from_right, None),
-    }
-}
-
-fn strip(
+/// Paints the strips of one hole into the ground and marks every pixel a model heals. Returns the box that holds every pixel the fill may change, as left, top, right and bottom.
+pub fn carve(
     ground: &mut [u8],
     heal: &mut [u8],
     w: usize,
     h: usize,
     hole: &Hole,
+    mode: Mode,
+) -> Option<[usize; 4]> {
+    let mut area = [usize::MAX, usize::MAX, 0, 0];
+    let mut paint = |flip: bool, width: Option<i32>, repeat: Option<i32>| {
+        strip(ground, heal, (w, h), hole, flip, width, repeat, &mut area)
+    };
+    match mode {
+        Mode::Stay => {}
+        Mode::Two { left, right } => {
+            if left > 0 {
+                paint(false, Some(left), None);
+            }
+            if right > 0 {
+                paint(true, Some(right), None);
+            }
+        }
+        Mode::Whole { from_right } => paint(!from_right, None, None),
+        Mode::Edge {
+            width,
+            back,
+            at_right,
+        } => paint(!at_right, Some(width), Some(back)),
+    }
+    (area[2] > area[0]).then_some(area)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn strip(
+    ground: &mut [u8],
+    heal: &mut [u8],
+    (w, h): (usize, usize),
+    hole: &Hole,
     flip: bool,
     width: Option<i32>,
+    repeat: Option<i32>,
+    area: &mut [usize; 4],
 ) {
     let wi = w as i32;
+    let mut cover = |xa: usize, xb: usize, ya: usize, yb: usize| {
+        *area = [
+            area[0].min(xa),
+            area[1].min(ya),
+            area[2].max(xb),
+            area[3].max(yb),
+        ];
+    };
     let rows = hole.left.len();
     let px = |u: i32| {
         if flip {
@@ -297,19 +376,30 @@ fn strip(
         let y = hole.y0 + k;
         let lsi = (lo[k].floor() as i32).max(0);
         let rse = (hi[k].ceil() as i32).min(wi);
-        let start = lsi.max(near_left[k] as i32 - CLIP);
+        let tip = width.is_some() && r[k] - l[k] <= 2 * SEAM;
+        let start = if tip {
+            l[k].max(0)
+        } else {
+            lsi.max(near_left[k] as i32 - CLIP)
+        };
         let end = match width {
-            Some(width) => (lsi + width).min(r[k]),
+            Some(_) if tip => r[k],
+            Some(width) => (l[k] + width).min(r[k]),
             None => rse.min(near_right[k] as i32 + CLIP),
         }
         .min(wi);
         if end <= start {
             continue;
         }
+        let (xa, xb) = (px(start).min(px(end - 1)), px(start).max(px(end - 1)) + 1);
+        cover(xa, xb, y, y + 1);
         let line = ground[y * w * 3..(y + 1) * w * 3].to_vec();
         let marks = heal[y * w..(y + 1) * w].to_vec();
         let cs = (lsi + SEAM).min(rse);
-        let shift = (hi[k] - cs as f32).max(0.0);
+        let shift = match repeat {
+            Some(back) => -(back as f32),
+            None => (hi[k] - cs as f32).max(0.0).round(),
+        };
         let stop = if width.is_none() {
             (rse - SEAM).max(cs)
         } else {
@@ -345,6 +435,16 @@ fn strip(
         };
         let blend =
             |a: [f32; 3], b: [f32; 3], t: f32| [0, 1, 2].map(|c| a[c] * (1.0 - t) + b[c] * t);
+        if tip {
+            let after = mean(end, 0.0);
+            let before = mean(start - 5, 0.0).or(after).unwrap_or([0.0; 3]);
+            let after = after.unwrap_or(before);
+            for u in start..end {
+                let t = ((u - start) as f32 + 0.5) / (end - start) as f32;
+                put(u, blend(before, after, t), true);
+            }
+            continue;
+        }
         let before = mean(lsi - 5, 0.0);
         if one_seam {
             let after = mean(rse, 0.0).or(before).unwrap_or([0.0; 3]);
@@ -428,7 +528,12 @@ fn strip(
     for (y, a, b) in edges {
         let (xa, xb) = if flip { (wi - b, wi - a) } else { (a, b) };
         let (xa, xb) = ((xa - BAND).max(0) as usize, (xb + BAND).min(wi) as usize);
-        for yy in y.saturating_sub(BAND as usize)..(y + BAND as usize + 1).min(h) {
+        let (ya, yb) = (
+            y.saturating_sub(BAND as usize),
+            (y + BAND as usize + 1).min(h),
+        );
+        cover(xa, xb, ya, yb);
+        for yy in ya..yb {
             heal[yy * w + xa..yy * w + xb].fill(1);
         }
     }

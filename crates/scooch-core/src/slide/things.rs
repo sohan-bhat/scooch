@@ -19,7 +19,7 @@ const SUB: usize = 4;
 const SPREAD: usize = 14;
 const BASE: f32 = 50.0;
 
-/// One near thing in picture pixels. `alpha` is the matte inside the box and `depth` the median nearness from 0 to 1.
+/// One near thing in picture pixels. `alpha` is the matte inside the box, `depth` the median nearness from 0 to 1 and `edges` whether the thing touches the left and the right edge of the picture.
 pub struct Thing {
     pub x: usize,
     pub y: usize,
@@ -27,7 +27,7 @@ pub struct Thing {
     pub height: usize,
     pub alpha: Vec<u8>,
     pub depth: f32,
-    pub pinned: bool,
+    pub edges: (bool, bool),
 }
 
 /// The mean over a square of `2 * r + 1` cells, with the square cut at the borders.
@@ -483,7 +483,7 @@ pub fn matte(
     let solid = |x: usize, y: usize| alpha[y * cw + x] > 127;
     let columns: Vec<usize> = (0..cw).filter(|&x| (0..ch).any(|y| solid(x, y))).collect();
     let low = (0..ch).rev().find(|&y| (0..cw).any(|x| solid(x, y)))? + 1;
-    let pinned = x0 + columns.first()? == 0 || x0 + columns.last()? + 1 >= pw;
+    let edges = (x0 + columns.first()? == 0, x0 + columns.last()? + 1 >= pw);
     if y0 + low + 5 < ph {
         fade_base(&mut alpha, cw, ch);
     }
@@ -508,7 +508,7 @@ pub fn matte(
         height,
         alpha: cut,
         depth,
-        pinned,
+        edges,
     })
 }
 
