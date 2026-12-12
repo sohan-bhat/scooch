@@ -478,3 +478,338 @@ impl Runner {
         Ok((plates, timing))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("scooch-plates-{}-{name}", std::process::id()));
+        std::fs::write(&path, b"no library and no model").unwrap();
+        path
+    }
+
+    fn runner() -> Runner {
+        let library = std::env::var_os("SCOOCH_ONNXRUNTIME")
+            .expect("SCOOCH_ONNXRUNTIME names the ONNX Runtime library file");
+        let models = PathBuf::from(
+            std::env::var_os("SCOOCH_MODELS")
+                .expect("SCOOCH_MODELS names the folder with both models"),
+        );
+        Runner::open(
+            Path::new(&library),
+            &models.join("model_quantized.onnx"),
+            &models.join("migan_pipeline_v2.onnx"),
+        )
+        .unwrap()
+    }
+
+    fn grain(x: u32, y: u32) -> u8 {
+        (x.wrapping_mul(73) ^ y.wrapping_mul(151))
+            .wrapping_mul(2_654_435_761)
+            .to_be_bytes()[0]
+            / 8
+    }
+
+    fn made(width: u32, height: u32) -> RgbImage {
+        let mut raw = Vec::with_capacity((width * height * 3) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let bar = (x * 8 / width) % 4 == 1 && y > height / 8;
+                let base = if bar {
+                    40
+                } else {
+                    120 + (y * 80 / height) as u8
+                };
+                raw.extend_from_slice(&[base + grain(x, y), base, base / 2 + grain(y, x)]);
+            }
+        }
+        RgbImage::from_raw(width, height, raw).unwrap()
+    }
+
+    fn weave(width: usize, height: usize) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(width * height * 3);
+        for y in 0..height {
+            for x in 0..width {
+                for c in 0..3 {
+                    raw.push(((x * 37 + y * 91 + c * 53 + x * y * 7) % 256) as u8);
+                }
+            }
+        }
+        raw
+    }
+
+    fn square() -> Window {
+        let side = SQUARE as usize;
+        let picture = made(SQUARE, SQUARE);
+        let mut mask = vec![0u8; side * side];
+        for y in 200..260 {
+            mask[y * side + 100..y * side + 140].fill(255);
+        }
+        Window {
+            x: 0,
+            y: 0,
+            rgb: picture.into_raw(),
+            mask,
+        }
+    }
+
+    #[test]
+    fn depth_sizes_follow_the_rule_of_the_python_runs() {
+        assert_eq!(depth_size(3200, 1800), Some((924, 518)));
+        assert_eq!(depth_size(2880, 1800), Some((826, 518)));
+        assert_eq!(depth_size(1800, 3200), Some((518, 924)));
+        assert_eq!(depth_size(518, 518), Some((518, 518)));
+        assert_eq!(depth_size(7, 7), Some((518, 518)));
+        assert_eq!(depth_size(525, 518), Some((532, 518)));
+        assert_eq!(depth_size(539, 518), Some((532, 518)));
+        assert_eq!(depth_size(4000, 1000), Some((2072, 518)));
+    }
+
+    #[test]
+    fn no_depth_size_for_an_empty_or_thin_picture() {
+        assert_eq!(depth_size(0, 1800), None);
+        assert_eq!(depth_size(3200, 0), None);
+        assert_eq!(depth_size(9000, 1000), None);
+        assert_eq!(depth_size(1000, 9000), None);
+    }
+
+    #[test]
+    fn a_smaller_picture_matches_pillow_byte_for_byte() {
+        let pillow = [
+            100, 130, 142, 122, 131, 149, 128, 134, 132, 110, 124, 141, 117, 128, 132, 131, 149,
+            100, 136, 133, 98, 123, 137, 124, 142, 138, 133, 145, 135, 124, 128, 128, 123, 138,
+            134, 132, 115, 149, 137, 128, 141, 142, 111, 148, 132, 118, 129, 113, 149, 128, 125,
+            123, 137, 114, 143, 113, 113, 125, 106, 145, 160, 154, 124, 135, 104, 131, 150, 120,
+            149, 110, 132, 123, 134, 129, 131, 118, 122, 143, 140, 101, 158, 127, 121, 146, 167,
+            106, 139, 146, 104, 112, 94, 154, 126, 131, 110, 162, 134, 132, 122, 142, 123, 146,
+            133, 124, 96,
+        ];
+        assert_eq!(resize(&weave(16, 12), 16, 12, 7, 5), pillow);
+    }
+
+    #[test]
+    fn a_larger_picture_matches_pillow_byte_for_byte() {
+        let pillow = [
+            0, 44, 97, 8, 61, 113, 36, 88, 144, 60, 112, 183, 88, 151, 214, 104, 178, 230, 27, 78,
+            143, 43, 102, 167, 75, 140, 179, 110, 170, 128, 141, 140, 140, 159, 104, 164, 88, 141,
+            194, 109, 162, 230, 142, 198, 218, 172, 239, 52, 205, 122, 40, 226, 6, 76, 151, 215,
+            91, 184, 149, 120, 191, 90, 139, 97, 135, 94, 105, 114, 113, 138, 83, 142, 186, 255,
+            17, 226, 134, 40, 216, 11, 82, 41, 57, 131, 31, 110, 173, 71, 145, 196,
+        ];
+        assert_eq!(resize(&weave(4, 3), 4, 3, 6, 5), pillow);
+    }
+
+    #[test]
+    fn a_picture_at_its_own_size_stays_as_it_was() {
+        assert_eq!(resize(&weave(9, 6), 9, 6, 9, 6), weave(9, 6));
+    }
+
+    #[test]
+    fn the_model_mask_marks_the_hole_with_zero() {
+        assert_eq!(kept(&[0, 255, 1, 0]), vec![255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn planes_and_pixels_undo_each_other() {
+        let rgb: Vec<u8> = (0..24).collect();
+        let mut split = vec![0u8; 24];
+        planes(&rgb, &mut split);
+        assert_eq!(&split[..8], &[0, 3, 6, 9, 12, 15, 18, 21]);
+        assert_eq!(&split[16..], &[2, 5, 8, 11, 14, 17, 20, 23]);
+        assert_eq!(pixels(&split), rgb);
+    }
+
+    #[test]
+    fn a_missing_library_fails_with_its_path() {
+        let gone = Path::new("no-such-folder/libonnxruntime.dylib");
+        let error = Runner::open(gone, gone, gone).unwrap_err();
+        assert_eq!(
+            error,
+            Error::Library(
+                "ONNX Runtime was not found at no-such-folder/libonnxruntime.dylib".into()
+            )
+        );
+        assert_eq!(
+            error.to_string(),
+            "ONNX Runtime was not found at no-such-folder/libonnxruntime.dylib"
+        );
+    }
+
+    #[test]
+    fn a_missing_model_fails_before_any_library_loads() {
+        let file = scratch("stands-in");
+        let gone = Path::new("no-such-folder/model.onnx");
+        let depth = Runner::open(&file, gone, &file).unwrap_err();
+        let fill = Runner::open(&file, &file, gone).unwrap_err();
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(
+            depth,
+            Error::Model("the depth model was not found at no-such-folder/model.onnx".into())
+        );
+        assert_eq!(
+            fill,
+            Error::Model("the fill model was not found at no-such-folder/model.onnx".into())
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_no_library_fails_without_a_panic() {
+        let file = scratch("no-library");
+        let error = Runner::open(&file, &file, &file).unwrap_err();
+        std::fs::remove_file(&file).unwrap();
+        assert!(matches!(error, Error::Library(_)), "{error}");
+    }
+
+    #[test]
+    fn a_square_of_another_size_is_named() {
+        let small = Window {
+            x: 0,
+            y: 0,
+            rgb: vec![0; 12],
+            mask: vec![0; 4],
+        };
+        let error = fits(&[square(), small]).unwrap_err();
+        assert_eq!(
+            error,
+            Error::Picture("square 1 holds 12 colour bytes and 4 mask bytes, and a square of 512 by 512 pixels holds 786432 and 262144".into())
+        );
+        assert_eq!(fits(&[square()]), Ok(()));
+    }
+
+    #[test]
+    fn input_names_read_as_a_sentence_part() {
+        let both = [
+            ("image".to_string(), Some(TensorElementType::Uint8)),
+            ("mask".to_string(), None),
+        ];
+        assert_eq!(names(&both), "image of u8 and mask of no tensor type");
+        assert_eq!(names(&[]), "no input");
+    }
+
+    #[test]
+    #[ignore = "needs ONNX Runtime and both models, with the paths in SCOOCH_ONNXRUNTIME and SCOOCH_MODELS"]
+    fn depth_gives_a_grid_of_the_model_size() {
+        let depth = runner().depth(&made(640, 360)).unwrap();
+        assert_eq!((depth.width, depth.height), (924, 518));
+        assert_eq!(depth.values.len(), 924 * 518);
+        assert!(depth.values.iter().all(|v| v.is_finite()));
+        let (low, high) = depth
+            .values
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(low, high), &v| {
+                (low.min(v), high.max(v))
+            });
+        assert!(high > low);
+    }
+
+    #[test]
+    #[ignore = "needs ONNX Runtime and both models, with the paths in SCOOCH_ONNXRUNTIME and SCOOCH_MODELS"]
+    fn heal_paints_the_hole_and_keeps_the_rest() {
+        let side = SQUARE as usize;
+        let mut holed = square();
+        for (pixel, _) in holed
+            .rgb
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(&holed.mask)
+            .filter(|(_, &m)| m != 0)
+        {
+            pixel.copy_from_slice(&[255, 0, 255]);
+        }
+        let plain = Window {
+            mask: vec![0; side * side],
+            ..square()
+        };
+        let healed = runner().heal(&[holed.clone(), plain.clone()]).unwrap();
+        assert_eq!(healed.len(), 2);
+        assert_eq!(healed[0].len(), side * side * 3);
+        assert_eq!(healed[1], plain.rgb);
+        let (mut inside, mut outside, mut holes) = (0u64, 0u64, 0u64);
+        for (i, &m) in holed.mask.iter().enumerate() {
+            let change: u64 = (0..3)
+                .map(|c| healed[0][i * 3 + c].abs_diff(holed.rgb[i * 3 + c]) as u64)
+                .sum();
+            if m != 0 {
+                inside += change;
+                holes += 1;
+            } else {
+                outside += change;
+            }
+        }
+        assert!(
+            inside / holes > 60,
+            "the hole changed by {} a pixel",
+            inside / holes
+        );
+        assert!(
+            outside < (side * side) as u64,
+            "the kept part changed by {outside} in all"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs ONNX Runtime and both models, with the paths in SCOOCH_ONNXRUNTIME and SCOOCH_MODELS"]
+    fn a_model_with_other_inputs_fails_with_their_names() {
+        let right = runner();
+        let swapped = Runner {
+            depth_model: right.fill_model.clone(),
+            fill_model: right.depth_model.clone(),
+            ..right
+        };
+        let depth = swapped.depth(&made(64, 64)).unwrap_err();
+        assert!(
+            matches!(&depth, Error::Inputs(text) if text.starts_with("the depth model at ") && text.ends_with(" takes image of u8 and mask of u8 and the runner gives pixel_values of f32")),
+            "{depth}"
+        );
+        let fill = swapped.heal(&[square()]).unwrap_err();
+        assert!(
+            matches!(&fill, Error::Inputs(text) if text.ends_with(" takes pixel_values of f32 and the runner gives image of u8 and mask of u8")),
+            "{fill}"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs ONNX Runtime and both models, with the paths in SCOOCH_ONNXRUNTIME and SCOOCH_MODELS"]
+    fn a_file_that_is_no_model_fails_as_a_model() {
+        let file = scratch("no-model");
+        let broken = Runner {
+            depth_model: file.clone(),
+            ..runner()
+        };
+        let error = broken.depth(&made(64, 64)).unwrap_err();
+        std::fs::remove_file(&file).unwrap();
+        assert!(
+            matches!(&error, Error::Model(text) if text.contains(" did not load, ")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs ONNX Runtime and both models, with the paths in SCOOCH_ONNXRUNTIME and SCOOCH_MODELS"]
+    fn a_second_library_is_refused() {
+        let first = runner();
+        let other = scratch("second-library");
+        let error = Runner::open(&other, &first.depth_model, &first.fill_model).unwrap_err();
+        std::fs::remove_file(&other).unwrap();
+        assert!(
+            matches!(&error, Error::Library(text) if text.contains("one process holds one library")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs ONNX Runtime and both models, with the paths in SCOOCH_ONNXRUNTIME and SCOOCH_MODELS"]
+    fn make_returns_plates_of_the_picture_size() {
+        let picture = made(1280, 720);
+        let (plates, timing) = runner().with_threads(1).make(&picture).unwrap();
+        assert_eq!((plates.width, plates.height), (1280, 720));
+        assert_eq!(plates.ground.len(), 1280 * 720 * 3);
+        assert!(timing.depth > 0.0);
+        if plates.cuts.is_empty() {
+            assert_eq!(plates.ground, picture.into_raw());
+        }
+    }
+}
